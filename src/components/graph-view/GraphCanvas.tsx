@@ -25,6 +25,16 @@ export function GraphCanvas({ nodes, edges, onNodeClick, activeNodeIds, zoomIn, 
   const prevZoomIn = useRef(zoomIn);
   const prevZoomOut = useRef(zoomOut);
 
+  // Refs para callbacks/estado leitor — leem o valor mais recente sem invalidar buildGraph.
+  // Sem isso, qualquer mudanca em onNodeClick (arrow inline no parent) ou activeNodeIds
+  // (Set recriado no parent) faria buildGraph rebuild completo: svg.selectAll('*').remove()
+  // + simulation reset + re-render de 1000+ elementos por interacao.
+  const onNodeClickRef = useRef(onNodeClick);
+  const activeNodeIdsRef = useRef(activeNodeIds);
+
+  useEffect(() => { onNodeClickRef.current = onNodeClick; }, [onNodeClick]);
+  useEffect(() => { activeNodeIdsRef.current = activeNodeIds; }, [activeNodeIds]);
+
   // Handle external zoom triggers
   useEffect(() => {
     if (!svgRef.current || !zoomRef.current) return;
@@ -173,28 +183,30 @@ export function GraphCanvas({ nodes, edges, onNodeClick, activeNodeIds, zoomIn, 
           });
       })
       .on('mouseleave', () => {
+        // Le valor atual via ref para evitar closure stale apos rebuild evitado.
+        const currentActive = activeNodeIdsRef.current;
         nodeGroup.select('circle').attr('opacity', (n: unknown) => {
           const node = n as SimNode;
-          return activeNodeIds === null || activeNodeIds.has(node.id) ? 1 : 0.12;
+          return currentActive === null || currentActive.has(node.id) ? 1 : 0.12;
         });
         nodeGroup.select('text').attr('opacity', (n: unknown) => {
           const node = n as SimNode;
-          return activeNodeIds === null || activeNodeIds.has(node.id) ? 1 : 0.12;
+          return currentActive === null || currentActive.has(node.id) ? 1 : 0.12;
         });
         edgeSelection
           .attr('stroke', EDGE_COLOR)
           .attr('stroke-width', 1)
           .attr('opacity', (e: unknown) => {
             const edge = e as SimEdge;
-            if (activeNodeIds === null) return 0.6;
+            if (currentActive === null) return 0.6;
             const sId = typeof edge.source === 'object' ? (edge.source as SimNode).id : edge.source;
             const tId = typeof edge.target === 'object' ? (edge.target as SimNode).id : edge.target;
-            return activeNodeIds.has(sId) && activeNodeIds.has(tId) ? 0.6 : 0.05;
+            return currentActive.has(sId) && currentActive.has(tId) ? 0.6 : 0.05;
           });
       });
 
-    // Click
-    nodeGroup.on('click', (_, d) => onNodeClick(d.id, d.type));
+    // Click — le callback atual via ref para nao invalidar buildGraph.
+    nodeGroup.on('click', (_, d) => onNodeClickRef.current(d.id, d.type));
 
     // Drag
     const drag = d3.drag<SVGGElement, SimNode>()
@@ -226,7 +238,11 @@ export function GraphCanvas({ nodes, edges, onNodeClick, activeNodeIds, zoomIn, 
     });
 
     return () => { simulation.stop(); };
-  }, [nodes, edges, onNodeClick, activeNodeIds]);
+    // IMPORTANTE: NAO incluir onNodeClick nem activeNodeIds aqui.
+    // Ambos sao lidos via ref (onNodeClickRef / activeNodeIdsRef) para
+    // evitar rebuild completo do grafo a cada filtro/busca/render do parent.
+    // O filtro visual (opacity por activeNodeIds) acontece no useEffect dedicado acima.
+  }, [nodes, edges]);
 
   useEffect(() => {
     if (!svgRef.current || nodes.length === 0) return;

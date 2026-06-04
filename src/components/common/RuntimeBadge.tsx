@@ -36,6 +36,18 @@ export function RuntimeBadge({ runtime }: RuntimeBadgeProps) {
           Codex
         </span>
       );
+    case 'zai':
+      return (
+        <span className={`${BASE} bg-cyan-600/20 text-cyan-400 border border-cyan-600/30`}>
+          Z.ai
+        </span>
+      );
+    case 'minimax-tp':
+      return (
+        <span className={`${BASE} bg-purple-600/20 text-purple-400 border border-purple-600/30`}>
+          MiniMax TokenPlan
+        </span>
+      );
     default:
       return (
         <span className={`${BASE} bg-zinc-800 text-zinc-500 border border-zinc-700`}>

@@ -22,14 +22,33 @@ import type { SprintStatus } from '@/stores/pipeline-store';
 import { useActiveProjectState } from '@/hooks/useActiveProjectState';
 import { AgentThinking } from '@/components/chat/AgentThinking';
 import { shortenModel } from '@/utils/model-display';
+import {
+  PIPELINE_PHASES,
+  FEATURE_PIPELINE_PHASES,
+  SECURITY_PIPELINE_PHASES,
+  ARCHITECTURE_REVIEW_PIPELINE_PHASES,
+  DEVELOPMENT_V2_PIPELINE_PHASES,
+} from '@/types/pipeline';
 
 // ---- Constants ----
 
 // Phases used in the live pipeline loop (currentPhase values during sprint execution).
-// Sets accept both development (13/14) and security (10/11) pipeline numbers so the
-// same component works for either pipeline type.
-const LOOP_CODER_PHASES = new Set([13, 10]);
-const LOOP_EVALUATOR_PHASES = new Set([14, 11]);
+// Os numeros do Coder/Evaluator sao derivados DINAMICAMENTE das tabelas de fases
+// por agentId, cobrindo todos os pipelines (dev/feature 13/14, security/arch 10/11,
+// development-v2 16/17) sem numeros magicos e imune a renumeracoes.
+const ALL_PHASE_TABLES = [
+  PIPELINE_PHASES,
+  FEATURE_PIPELINE_PHASES,
+  SECURITY_PIPELINE_PHASES,
+  ARCHITECTURE_REVIEW_PIPELINE_PHASES,
+  DEVELOPMENT_V2_PIPELINE_PHASES,
+];
+const LOOP_CODER_PHASES = new Set(
+  ALL_PHASE_TABLES.flatMap((t) => t.filter((p) => p.agentId === 'harness-coder').map((p) => p.number)),
+);
+const LOOP_EVALUATOR_PHASES = new Set(
+  ALL_PHASE_TABLES.flatMap((t) => t.filter((p) => p.agentId === 'harness-evaluator').map((p) => p.number)),
+);
 function isCoderPhase(phase: number | null): boolean {
   return phase !== null && LOOP_CODER_PHASES.has(phase);
 }
@@ -1111,10 +1130,10 @@ function SprintTabContent({
   // depois usuario mudou pra codex e re-rodou; sem esse guard o badge mostraria
   // 'sonnet' mesmo com codex em execucao).
   const coderPhaseMetric = metrics?.phases.find(
-    (p) => (p.phaseNumber === 13 || p.phaseNumber === 10) && p.sprintIndex === sprintIndex,
+    (p) => LOOP_CODER_PHASES.has(p.phaseNumber) && p.sprintIndex === sprintIndex,
   );
   const evaluatorPhaseMetric = metrics?.phases.find(
-    (p) => (p.phaseNumber === 14 || p.phaseNumber === 11) && p.sprintIndex === sprintIndex,
+    (p) => LOOP_EVALUATOR_PHASES.has(p.phaseNumber) && p.sprintIndex === sprintIndex,
   );
   const coderModel = coderPhaseMetric?.status === 'completed' ? coderPhaseMetric.model ?? null : null;
   const evaluatorModel = evaluatorPhaseMetric?.status === 'completed' ? evaluatorPhaseMetric.model ?? null : null;

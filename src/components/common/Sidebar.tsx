@@ -4,7 +4,6 @@ import {
   Bot,
   Zap,
   Server,
-  Clock,
   ScrollText,
   Settings,
   Brain,
@@ -15,17 +14,17 @@ import {
   Archive,
   Loader2,
   Flame,
-  Shield,
   KeyRound,
   Radio,
   BookOpen,
-  ListChecks,
+  Clock,
   GitBranch,
 } from 'lucide-react';
 import { useAppStore, type Page } from '@/stores/app-store';
 import { useChatStore } from '@/stores/chat-store';
 import { useAuthStore } from '@/stores/auth-store';
 import { PipelinesActiveSidebar } from './PipelinesActiveSidebar';
+import { BootInstallIndicator } from './BootInstallIndicator';
 
 function useSchedulerBadge() {
   const [count, setCount] = useState(0);
@@ -65,21 +64,19 @@ const navItems: NavItem[] = [
   { id: 'skills', label: 'Skills', icon: <Zap size={20} /> },
   { id: 'mcp', label: 'MCP Servers', icon: <Server size={20} /> },
   { id: 'scheduler', label: 'Scheduler', icon: <Clock size={20} /> },
-  { id: 'tasks', label: 'Tasks', icon: <ListChecks size={20} /> },
   { id: 'channels', label: 'Canais', icon: <Radio size={20} /> },
   { id: 'knowledge', label: 'Conhecimento', icon: <BookOpen size={20} /> },
   { id: 'pipeline', label: 'Pipeline', icon: <GitBranch size={20} /> },
   { id: 'memory', label: 'Cerebro', icon: <Brain size={20} /> },
   { id: 'logs', label: 'Logs', icon: <ScrollText size={20} /> },
   { id: 'usage', label: 'Codeburn', icon: <Flame size={20} /> },
-  { id: 'permissions', label: 'Permissoes', icon: <Shield size={20} /> },
   { id: 'vault', label: 'Vault', icon: <KeyRound size={20} /> },
   { id: 'settings', label: 'Settings', icon: <Settings size={20} /> },
 ];
 
 export function Sidebar() {
   const { currentPage, setPage, sidebarCollapsed, toggleSidebar } = useAppStore();
-  const { sessions, currentSessionId, startNewSession, selectSession, deleteSession, compactSession, isCompacting, isSdkCompacting, streamingSessionId } = useChatStore();
+  const { sessions, telegramSessions, currentSessionId, selectSession, deleteSession, compactSession, isCompacting, streamingSessionId } = useChatStore();
   const { onboardingCompleted } = useAuthStore();
   const schedulerBadge = useSchedulerBadge();
   const tasksBadge = useTasksBadge();
@@ -138,18 +135,25 @@ export function Sidebar() {
         )}
       </div>
 
-      {/* New Chat button */}
+      {/* New Chat button — dispara compactacao (dreaming + nova sessao) */}
       <div className="px-2 mb-1">
         <button
           onClick={() => {
-            startNewSession();
+            if (isCompacting) return;
             setPage('chat');
+            compactSession().then((r) => {
+              if (!r.success) {
+                alert(`Compactacao falhou: ${r.reason || r.error || 'erro desconhecido'}`);
+              }
+            });
           }}
+          disabled={isCompacting}
           className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium
-            bg-amber-600 hover:bg-amber-500 text-white transition-colors
+            bg-amber-600 hover:bg-amber-500 text-white transition-colors disabled:opacity-60 disabled:cursor-not-allowed
             ${sidebarCollapsed ? 'justify-center px-0' : ''}`}
+          title="Encerrar conversa atual (salva em memoria e inicia nova)"
         >
-          <Plus size={16} />
+          {isCompacting ? <Loader2 size={16} className="animate-spin" /> : <Plus size={16} />}
           {!sidebarCollapsed && 'Novo Chat'}
         </button>
       </div>
@@ -175,21 +179,13 @@ export function Sidebar() {
             >
               {item.icon}
               {!sidebarCollapsed && item.label}
-              {!sidebarCollapsed && item.id === 'scheduler' && schedulerBadge > 0 && (
+              {!sidebarCollapsed && item.id === 'scheduler' && (schedulerBadge + tasksBadge) > 0 && (
                 <span className="ml-auto px-1.5 py-0.5 text-[10px] font-semibold bg-amber-500/20 text-amber-400 rounded-full leading-none">
-                  {schedulerBadge}
+                  {schedulerBadge + tasksBadge}
                 </span>
               )}
-              {sidebarCollapsed && item.id === 'scheduler' && schedulerBadge > 0 && (
+              {sidebarCollapsed && item.id === 'scheduler' && (schedulerBadge + tasksBadge) > 0 && (
                 <span className="absolute top-0 right-0 w-2 h-2 bg-amber-500 rounded-full" />
-              )}
-              {!sidebarCollapsed && item.id === 'tasks' && tasksBadge > 0 && (
-                <span className="ml-auto px-1.5 py-0.5 text-[10px] font-semibold bg-red-500/20 text-red-400 rounded-full leading-none">
-                  {tasksBadge}
-                </span>
-              )}
-              {sidebarCollapsed && item.id === 'tasks' && tasksBadge > 0 && (
-                <span className="absolute top-0 right-0 w-2 h-2 bg-red-500 rounded-full" />
               )}
             </button>
           );
@@ -282,6 +278,35 @@ export function Sidebar() {
         </div>
       )}
 
+      {/* Telegram sessions — lista SEPARADA, read-only (so acompanhamento; nao mistura com o chat do desktop) */}
+      {showSessions && telegramSessions.length > 0 && (
+        <div className="px-2 py-1 border-t border-zinc-800 max-h-48 overflow-y-auto shrink-0">
+          <p className="text-[10px] uppercase text-zinc-600 font-medium px-3 py-1.5 tracking-wider flex items-center gap-1.5">
+            <Radio size={11} className="text-sky-400" /> Telegram
+          </p>
+          <div className="space-y-0.5">
+            {telegramSessions.slice(0, 10).map((session) => {
+              const isSelected = currentSessionId === session.id;
+              return (
+                <button
+                  key={session.id}
+                  onClick={() => selectSession(session.id)}
+                  className={`w-full flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-left transition-colors ${
+                    isSelected ? 'bg-zinc-800' : 'hover:bg-zinc-800/50'
+                  }`}
+                  title="Conversa do Telegram (somente leitura)"
+                >
+                  <span className="text-[9px] px-1 py-0.5 rounded bg-sky-500/15 text-sky-400 font-semibold shrink-0">TG</span>
+                  <span className={`text-xs truncate ${isSelected ? 'text-zinc-200' : 'text-zinc-400'}`}>
+                    {session.title || 'Conversa Telegram'}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Active pipelines summary */}
       {!sidebarCollapsed && <PipelinesActiveSidebar />}
 
@@ -289,7 +314,7 @@ export function Sidebar() {
       {!showSessions && <div className="flex-1" />}
 
       {/* SDK compaction indicator */}
-      {isSdkCompacting && (
+      {isCompacting && (
         <div className={`px-2 py-2 border-t border-zinc-800 ${sidebarCollapsed ? 'flex justify-center' : ''}`}>
           {sidebarCollapsed ? (
             <div className="w-2.5 h-2.5 rounded-full bg-amber-500 animate-pulse" title="Compactando conversa..." />
@@ -302,10 +327,16 @@ export function Sidebar() {
         </div>
       )}
 
+      {/* Open Design boot-install indicator (Sprint 1, SPEC L520-531) */}
+      <BootInstallIndicator collapsed={sidebarCollapsed} />
+
       {/* Footer */}
       {!sidebarCollapsed && appVersionLabel && (
-        <div className="px-4 py-3 text-xs text-zinc-600 border-t border-zinc-800">
-          {appVersionLabel}
+        <div className="px-4 py-3 border-t border-zinc-800 flex items-center gap-2 text-xs">
+          <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-400 font-mono">
+            {appVersionLabel}
+          </span>
+          <span className="italic text-zinc-500">Comunidade LionLabs</span>
         </div>
       )}
     </aside>

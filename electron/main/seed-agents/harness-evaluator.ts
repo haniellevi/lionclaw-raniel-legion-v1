@@ -19,10 +19,10 @@ export const harnessEvaluator: Omit<AgentConfig, 'sortOrder'> = {
   name: 'Harness Evaluator',
   description:
     'Avalia entregas do Harness Coder contra criterios de aceite. Cetico, objetivo e anti-alucinacao. Nunca inventa criterios novos.',
-  model: 'sonnet',
+  model: 'claude-sonnet-4-6',
   effort: 'high' as const,
   thinking: 'disabled' as const,
-  maxTurns: 20,
+  maxTurns: 80,
   maxToolRounds: 15,
   allowedTools: ['Read', 'Glob', 'Grep', 'Bash'],
   mcpServers: [],

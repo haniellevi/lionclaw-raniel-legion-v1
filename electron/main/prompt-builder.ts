@@ -147,7 +147,7 @@ function buildSubagentsSection(): string {
   const allAgents = getAllAgents().filter(a => a.isActive);
   if (allAgents.length === 0) return '';
 
-  const cloudAgents = allAgents.filter(a => a.runtime !== 'local');
+  const cloudAgents = allAgents.filter(a => a.runtime === 'cloud');
   const parts: string[] = [];
 
   // Cloud subagents (via SDK Task/Agent)
@@ -205,7 +205,7 @@ function buildSubagentsSection(): string {
   return parts.join('\n');
 }
 
-function buildRuntimeSection(): string {
+function buildRuntimeSection(model?: string): string {
   const now = new Date();
   const parts: string[] = [];
   parts.push('# Runtime');
@@ -213,7 +213,7 @@ function buildRuntimeSection(): string {
   parts.push(`- Hora: ${now.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`);
   parts.push(`- Timezone: ${Intl.DateTimeFormat().resolvedOptions().timeZone}`);
   parts.push(`- OS: ${os.platform()} ${os.release()}`);
-  parts.push(`- Modelo: ${getSetting('default_model') || 'sonnet'}`);
+  parts.push(`- Modelo: ${model || getSetting('default_model') || 'claude-sonnet-4-6'}`);
   parts.push(`- Home: ${os.homedir()}`);
   return parts.join('\n');
 }
@@ -291,6 +291,7 @@ function buildKnowledgeBaseSection(agentId: string, target: 'orchestrator' | 'su
 export function buildSystemPrompt(agentId?: string, options?: {
   mode?: PromptMode;
   isOnboarding?: boolean;
+  model?: string;
 }): string {
   const mode = options?.mode || 'full';
   const isOnboarding = options?.isOnboarding || false;
@@ -343,7 +344,7 @@ export function buildSystemPrompt(agentId?: string, options?: {
   const subagents = buildSubagentsSection();
   if (subagents) sections.push(subagents);
 
-  sections.push(buildRuntimeSection());
+  sections.push(buildRuntimeSection(options?.model));
 
   if (agentId) {
     const agentRules = buildAgentRulesSection(agentId);

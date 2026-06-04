@@ -22,11 +22,11 @@ export const architectureDecisionInterviewer: Omit<AgentConfig, 'sortOrder'> = {
   name: 'Architecture Decision Interviewer',
   description:
     'Fase 4 do pipeline architecture-review: entrevista pergunta-a-pergunta. Cada decisao fechada vira append em decisions.md. Sugere fechar quando cobriu o essencial.',
-  model: 'sonnet',
+  model: 'claude-sonnet-4-6',
   effort: 'high' as const,
   thinking: 'enabled' as const,
   thinkingBudget: 4000,
-  maxTurns: 100,
+  maxTurns: 80,
   maxToolRounds: 25,
   allowedTools: ['Read', 'Glob', 'Grep', 'Bash', 'Write', 'Edit'],
   mcpServers: [],

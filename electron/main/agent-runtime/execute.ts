@@ -21,6 +21,8 @@ import { cloudExecutor } from './cloud-executor';
 import { localExecutor } from './local-executor';
 import { externalExecutor } from './external-executor';
 import { codexExecutor } from './codex-executor';
+import { zaiExecutor } from './zai-executor';
+import { minimaxTokenplanExecutor } from './minimax-tokenplan-executor';
 import type { AgentExecutionRequest, AgentExecutionResult } from './types';
 
 const logger = createLogger('execute-agent');
@@ -85,6 +87,12 @@ export async function executeAgent(req: AgentExecutionRequest): Promise<AgentExe
 
       case 'codex':
         return await codexExecutor.run(wrappedReq, config);
+
+      case 'zai':
+        return await zaiExecutor.run(wrappedReq, config);
+
+      case 'minimax-tp':
+        return await minimaxTokenplanExecutor.run(wrappedReq, config);
 
       default: {
         // Exhaustiveness guard: if a new runtime is added to AgentConfig['runtime']

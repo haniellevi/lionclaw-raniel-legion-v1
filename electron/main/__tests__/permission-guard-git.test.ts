@@ -25,6 +25,7 @@ vi.mock('../logger', () => ({
 // ---- Mock db ----
 vi.mock('../db', () => ({
   insertAuditEntry: vi.fn(),
+  getPermissionBypass: vi.fn(() => true),
 }));
 
 // ---- Mock ask-question ----

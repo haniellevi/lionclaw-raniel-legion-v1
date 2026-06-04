@@ -17,7 +17,7 @@ export const specEnricher: Omit<AgentConfig, 'sortOrder'> = {
   name: 'SPEC Enricher',
   description:
     'Enriquece a SPEC com caminhos alternativos, edge cases, estados de UI e definicoes completas. Garante que nada sera inventado pelo desenvolvedor.',
-  model: 'sonnet',
+  model: 'claude-sonnet-4-6',
   effort: 'high' as const,
   thinking: 'enabled' as const,
   thinkingBudget: 12000,

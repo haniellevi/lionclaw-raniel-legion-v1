@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import { Loader2, Network, Sprout } from 'lucide-react';
 import type { GraphNode, GraphEdge, MgraphStats } from '@/types';
 import { fetchGraphData } from '@/components/graph-view/graph-parser';
@@ -55,8 +55,10 @@ export function GraphPage() {
     return unsub;
   }, [loadData]);
 
-  // Compute active node IDs based on filters + search
-  const activeNodeIds: Set<string> | null = (() => {
+  // Compute active node IDs based on filters + search.
+  // Memoizado: evita recriar a Set a cada render do GraphPage, o que
+  // dispararia o effect de opacity no GraphCanvas sem necessidade.
+  const activeNodeIds = useMemo<Set<string> | null>(() => {
     const hasTypeFilter = activeTypes.size < 5;
     const hasSearch = searchQuery.length > 0;
     if (!hasTypeFilter && !hasSearch) return null; // all visible
@@ -73,7 +75,13 @@ export function GraphPage() {
       ids.add(node.id);
     }
     return ids;
-  })();
+  }, [activeTypes, searchQuery, nodes]);
+
+  // Estavel: evita recriar a funcao a cada render, que invalidaria caches
+  // no GraphCanvas. setSelectedNode (useState setter) ja e estavel.
+  const handleNodeClick = useCallback((id: string, type: string) => {
+    setSelectedNode({ id, type });
+  }, []);
 
   const handleSeed = async () => {
     setSeeding(true);
@@ -146,7 +154,7 @@ export function GraphPage() {
           <GraphCanvas
             nodes={nodes}
             edges={edges}
-            onNodeClick={(id, type) => setSelectedNode({ id, type })}
+            onNodeClick={handleNodeClick}
             activeNodeIds={activeNodeIds}
             zoomIn={zoomInCount}
             zoomOut={zoomOutCount}

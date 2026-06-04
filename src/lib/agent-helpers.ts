@@ -30,6 +30,32 @@ export function resolveContextWindow(agent: AgentConfig): number | null {
 }
 
 /**
+ * Resolves the effective model string for an agent, taking runtime-specific config
+ * into account (Decision 1.A of SPEC-AGENTS-FILTERS-SYNC).
+ *
+ * Each runtime stores its working model differently:
+ * - 'codex'    → agent.codexConfig?.model    ?? agent.model
+ * - 'local'    → agent.localConfig?.model    ?? agent.model
+ * - 'external' → agent.externalConfig?.model ?? agent.model
+ * - other      → agent.model
+ *
+ * Used by SubAgentsPage filters so the dropdown lists the model that the agent
+ * actually runs with, not a stale top-level `agent.model` that may be overridden.
+ */
+export function getEffectiveModel(agent: AgentConfig): string {
+  switch (agent.runtime) {
+    case 'codex':
+      return agent.codexConfig?.model ?? agent.model;
+    case 'local':
+      return agent.localConfig?.model ?? agent.model;
+    case 'external':
+      return agent.externalConfig?.model ?? agent.model;
+    default:
+      return agent.model;
+  }
+}
+
+/**
  * Formats a context window token count into a human-readable string.
  *
  * Examples (per SPEC section 3.9.1 acceptance criteria):

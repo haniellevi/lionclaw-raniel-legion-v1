@@ -659,13 +659,25 @@ interface BM25Row {
   bm25_score: number;
 }
 
-function sanitizeFtsQuery(query: string): string {
-  return query.replace(/["*(){}[\]^~\\:]/g, ' ').trim();
+export function buildKnowledgeFtsQuery(query: string): string {
+  const terms = query
+    .normalize('NFKC')
+    .replace(/[^\p{L}\p{N}_]+/gu, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 32);
+
+  if (terms.length === 0) return '';
+
+  return terms
+    .map((term) => `"${term.replace(/"/g, '""')}"`)
+    .join(' OR ');
 }
 
 function searchKnowledgeBM25(agentId: string, query: string, topK: number): BM25Row[] {
-  const sanitized = sanitizeFtsQuery(query);
-  if (!sanitized) return [];
+  const ftsQuery = buildKnowledgeFtsQuery(query);
+  if (!ftsQuery) return [];
 
   const db = getDb();
   try {
@@ -677,9 +689,9 @@ function searchKnowledgeBM25(agentId: string, query: string, topK: number): BM25
         AND agent_id = ?
       ORDER BY bm25_score ASC
       LIMIT ?
-    `).all(sanitized, agentId, topK) as BM25Row[];
+    `).all(ftsQuery, agentId, topK) as BM25Row[];
   } catch (err) {
-    logger.warn({ err, query: sanitized }, 'BM25 knowledge search failed');
+    logger.warn({ err, query, ftsQuery }, 'BM25 knowledge search failed');
     return [];
   }
 }

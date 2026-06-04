@@ -1,5 +1,7 @@
 import { createLogger } from './logger';
 import { getSecret, setSecret, deleteSecret } from './secrets-vault';
+import { HIGGSFIELD_SESSION_SECRET_KEY } from './higgsfield-auth';
+import { BLOTATO_API_KEY_SECRET } from './blotato-auth';
 
 const logger = createLogger('vault-registry');
 
@@ -32,6 +34,15 @@ const VAULT_ENTRIES: Omit<VaultEntry, 'configured'>[] = [
     required: false,
     placeholder: 'xi-...',
     docsUrl: 'https://elevenlabs.io/app/settings/api-keys',
+  },
+  {
+    key: 'CARTESIA_API_KEY',
+    label: 'Cartesia API Key',
+    description: 'Chave da Cartesia para TTS de baixa latencia no chat ao vivo.',
+    service: 'cartesia',
+    required: false,
+    placeholder: 'sk_car_...',
+    docsUrl: 'https://play.cartesia.ai/keys',
   },
   {
     key: 'OPENAI_API_KEY',
@@ -77,6 +88,24 @@ const VAULT_ENTRIES: Omit<VaultEntry, 'configured'>[] = [
     required: false,
     placeholder: 'AIza...',
     docsUrl: 'https://aistudio.google.com/apikey',
+  },
+  {
+    key: HIGGSFIELD_SESSION_SECRET_KEY,
+    label: 'Higgsfield MCP',
+    description: 'Sessao OAuth da Higgsfield usada pelo MCP remoto para geracao de imagens, videos e analise de criativos.',
+    service: 'higgsfield',
+    required: false,
+    placeholder: 'Autentique pelo botao Conectar.',
+    docsUrl: 'https://higgsfield.ai/mcp',
+  },
+  {
+    key: BLOTATO_API_KEY_SECRET,
+    label: 'Blotato API Key',
+    description: 'Chave da Blotato para publicacao em redes sociais (Instagram, TikTok, etc) via MCP remoto. Se rotacionar, desative e reative o MCP para o spawn ler a nova chave.',
+    service: 'blotato',
+    required: false,
+    placeholder: 'blt_...',
+    docsUrl: 'https://blotato.com/settings/api',
   },
   {
     key: 'COHERE_API_KEY',
@@ -128,6 +157,14 @@ export async function checkVaultSecret(key: string): Promise<boolean> {
   return configured;
 }
 
+export function invalidateVaultStatusCache(key?: string): void {
+  if (key) {
+    statusCache.delete(key);
+    return;
+  }
+  statusCache = new Map();
+}
+
 export function registerVaultEntry(entry: Omit<VaultEntry, 'configured'>): void {
   const exists = VAULT_ENTRIES.find(e => e.key === entry.key);
   if (!exists) {
@@ -157,5 +194,76 @@ export function registerExternalProviderVaultEntries(): void {
     required: false,
     placeholder: 'sk-...',
     docsUrl: 'https://platform.openai.com/api-keys',
+  });
+
+  // SPEC-005 Sprint 1: new direct provider vault entries
+  registerVaultEntry({
+    key: 'HARNESS_KIMI_KEY',
+    label: 'Kimi (Moonshot) API Key',
+    description: 'Chave da API Moonshot Kimi para SubAgents.',
+    service: 'kimi',
+    required: false,
+    placeholder: 'sk-...',
+    docsUrl: 'https://platform.moonshot.ai/console/api-keys',
+  });
+
+  registerVaultEntry({
+    key: 'HARNESS_DEEPSEEK_KEY',
+    label: 'DeepSeek API Key',
+    description: 'Chave da API DeepSeek para SubAgents.',
+    service: 'deepseek',
+    required: false,
+    placeholder: 'sk-...',
+    docsUrl: 'https://platform.deepseek.com/api_keys',
+  });
+
+  registerVaultEntry({
+    key: 'HARNESS_QWEN_KEY',
+    label: 'Qwen (DashScope) API Key',
+    description: 'Chave da API Alibaba DashScope (Qwen) para SubAgents.',
+    service: 'qwen',
+    required: false,
+    placeholder: 'sk-...',
+    docsUrl: 'https://help.aliyun.com/zh/model-studio/get-api-key',
+  });
+
+  registerVaultEntry({
+    key: 'HARNESS_MINIMAX_PAYG_KEY',
+    label: 'MiniMax (Pay-as-you-go) API Key',
+    description: 'Chave da API MiniMax (pay-as-you-go) para SubAgents.',
+    service: 'minimax-payg',
+    required: false,
+    placeholder: '...',
+    docsUrl: 'https://platform.minimax.io/document/Quick%20Start',
+  });
+
+  // SPEC-005 Sprint 4 + fix: vault entry para Gemini Agent Platform.
+  // Esta entry e a MESMA key onde o handler `provider:connect` (vertex-ai) ja
+  // armazena o secret via setSecret('ORCHESTRATOR_VERTEX_API_KEY', apiKey).
+  // Registrar aqui permite o AgentForm e VaultPage operarem via setVaultSecret /
+  // getVaultEntries sem o erro "Chave desconhecida". O secret continua compartilhado
+  // entre Settings > Vertex Gemini e SubAgents Gemini.
+  registerVaultEntry({
+    key: 'ORCHESTRATOR_VERTEX_API_KEY',
+    label: 'Vertex / Gemini Agent Platform API Key',
+    description: 'Chave Google Cloud usada por SubAgents Gemini e pelo orquestrador Vertex no chat. Compartilhada entre Settings > Vertex Gemini e AgentForm.',
+    service: 'gemini-agent-platform',
+    required: false,
+    placeholder: '...',
+    docsUrl: 'https://aistudio.google.com/apikey',
+  });
+
+  // SPEC-006 Sprint 1: vault entry para MiniMax TokenPlan.
+  // Esta entry e a MESMA key onde o handler `provider:connect` (minimax) ja
+  // armazena o secret via setSecret('ORCHESTRATOR_MINIMAX_API_KEY', apiKey).
+  // Compartilhada entre Settings > Provedores externos (chat) e SubAgents MiniMax TokenPlan.
+  registerVaultEntry({
+    key: 'ORCHESTRATOR_MINIMAX_API_KEY',
+    label: 'MiniMax TokenPlan API Key',
+    description: 'Chave MiniMax compartilhada entre Settings > Provedores externos (chat) e SubAgents MiniMax TokenPlan.',
+    service: 'minimax-tp',
+    required: false,
+    placeholder: '...',
+    docsUrl: 'https://platform.minimax.io/document/Quick%20Start',
   });
 }

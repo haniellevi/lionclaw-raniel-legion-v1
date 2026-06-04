@@ -2,7 +2,7 @@ import { BrowserWindow } from 'electron';
 import crypto from 'crypto';
 import path from 'path';
 import { createLogger } from './logger';
-import { insertAuditEntry } from './db';
+import { insertAuditEntry, getPermissionBypass } from './db';
 import { sendAskQuestion } from './ask-question';
 import type { ConfirmAction } from '../../src/types';
 import type { CanUseTool } from '@anthropic-ai/claude-agent-sdk';
@@ -96,6 +96,20 @@ const DESTRUCTIVE_BASH_PATTERNS: Array<{ pattern: RegExp; risk: ConfirmAction['r
 
 const SENSITIVE_WRITE_PATTERNS = [/\.(env|pem|key|crt|p12)$/];
 
+/**
+ * Tools built-in que o guard precisa AVALIAR (Bash destrutivo, escrita em
+ * arquivo sensivel). Os callers de chat (claude-sdk, claude-compat-sdk) NAO
+ * podem coloca-las em `allowedTools` do SDK: estar em allowedTools = auto-aprovar
+ * SEM consultar o canUseTool, o que pularia o guard inteiro (e o toggle de
+ * bypass). Mantendo-as FORA de allowedTools, elas continuam disponiveis (a
+ * disponibilidade vem da opcao `tools`, nao de allowedTools) e sao roteadas
+ * para o canUseTool/guard, onde o setting permission:bypass decide.
+ *
+ * Tools MCP (mcp__*) ja nao entram em allowedTools (getEnabledTools so retorna
+ * built-ins), entao ja sao roteadas para o guard sem precisar de filtro.
+ */
+export const GUARD_GATED_TOOLS: string[] = ['Bash', 'Write', 'Edit'];
+
 export function createPermissionGuard(getWindow: () => BrowserWindow | null, options?: { isOnboarding?: boolean }) {
   return async (toolName: string, toolInput: Record<string, unknown>): Promise<ToolDecision> => {
     // During onboarding, block ALL file/system tools
@@ -178,7 +192,7 @@ export function createPermissionGuard(getWindow: () => BrowserWindow | null, opt
       }
       for (const { pattern, risk } of DESTRUCTIVE_BASH_PATTERNS) {
         if (pattern.test(command)) {
-          return requestConfirmation(getWindow, {
+          return confirmUnlessBypass(getWindow, {
             tool: toolName,
             description: `Executar comando: ${command.substring(0, 100)}`,
             input: toolInput,
@@ -202,7 +216,7 @@ export function createPermissionGuard(getWindow: () => BrowserWindow | null, opt
 
       for (const pattern of SENSITIVE_WRITE_PATTERNS) {
         if (pattern.test(filePath)) {
-          return requestConfirmation(getWindow, {
+          return confirmUnlessBypass(getWindow, {
             tool: toolName,
             description: `Escrever em arquivo sensivel: ${filePath}`,
             input: toolInput,
@@ -243,7 +257,7 @@ export function createPermissionGuard(getWindow: () => BrowserWindow | null, opt
 
       for (const pattern of DESTRUCTIVE_MCP_PATTERNS) {
         if (pattern.test(actualToolName)) {
-          return requestConfirmation(getWindow, {
+          return confirmUnlessBypass(getWindow, {
             tool: toolName,
             description: `Acao MCP destrutiva: ${actualToolName}`,
             input: toolInput,
@@ -254,7 +268,7 @@ export function createPermissionGuard(getWindow: () => BrowserWindow | null, opt
 
       for (const pattern of MEDIUM_RISK_MCP_PATTERNS) {
         if (pattern.test(actualToolName)) {
-          return requestConfirmation(getWindow, {
+          return confirmUnlessBypass(getWindow, {
             tool: toolName,
             description: `Acao MCP: ${actualToolName}`,
             input: toolInput,
@@ -270,6 +284,28 @@ export function createPermissionGuard(getWindow: () => BrowserWindow | null, opt
     // Default: allow non-destructive tools
     return { behavior: 'allow', updatedInput: toolInput };
   };
+}
+
+/**
+ * Gate de acao destrutiva, ciente do toggle de bypass.
+ *
+ * Ponto unico onde o setting `permission:bypass` e consultado: com bypass
+ * ligado (default) a acao e auto-aprovada sem popup; com bypass desligado
+ * delega para requestConfirmation (popup ConfirmDialog). Lido em runtime, sem
+ * cache, para o toggle ter efeito imediato sem restart.
+ *
+ * Compartilhado por claude-sdk, claude-compat-sdk e lion-sdk (todos chegam
+ * aqui via createPermissionGuard). NAO cobre o ramo de git (bloqueio direto,
+ * regra independente) nem onboarding/AskUserQuestion (politicas ortogonais).
+ */
+async function confirmUnlessBypass(
+  getWindow: () => BrowserWindow | null,
+  action: Omit<ConfirmAction, 'id'>,
+): Promise<ToolDecision> {
+  if (getPermissionBypass()) {
+    return { behavior: 'allow', updatedInput: action.input as Record<string, unknown> };
+  }
+  return requestConfirmation(getWindow, action);
 }
 
 async function requestConfirmation(

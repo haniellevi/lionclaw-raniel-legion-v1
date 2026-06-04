@@ -1,10 +1,12 @@
-import { useState, useEffect } from 'react';
-import { Bot, Plus, Pencil, Trash2, Power, PowerOff } from 'lucide-react';
+import { useState, useEffect, useMemo } from 'react';
+import { Bot, Plus, Pencil, Trash2, Power, PowerOff, Search, RefreshCw } from 'lucide-react';
 import type { AgentConfig } from '@/types';
 import { AgentFormModal } from '@/components/agents/AgentFormModal';
 import { DeleteAgentDialog } from '@/components/agents/DeleteAgentDialog';
+import { SyncAgentsModal } from '@/components/agents/SyncAgentsModal';
 import { PROVIDER_PRESETS } from '@/lib/provider-presets';
-import { resolveContextWindow, formatContextWindow } from '@/lib/agent-helpers';
+import { resolveContextWindow, formatContextWindow, getEffectiveModel } from '@/lib/agent-helpers';
+import { categoryLabel, sortCategories, normalizeCategory, categoryKind } from '@/lib/agent-categories';
 
 const BADGE_BG = '#F97316';
 const BADGE_FG = '#FFFFFF';
@@ -59,6 +61,40 @@ function RuntimeBadge({ agent }: { agent: AgentConfig }) {
     );
   }
 
+  if (agent.runtime === 'zai') {
+    return (
+      <div className="flex items-center gap-1">
+        <span
+          title={`Z.ai / ${agent.model}`}
+          className={`${BADGE_CLASS} bg-cyan-600/20 text-cyan-400 border border-cyan-600/30`}
+          style={undefined}
+        >
+          Z.ai
+        </span>
+        <span className="px-1.5 py-0.5 bg-zinc-800 rounded text-[10px] text-zinc-400">
+          {agent.model}
+        </span>
+      </div>
+    );
+  }
+
+  if (agent.runtime === 'minimax-tp') {
+    return (
+      <div className="flex items-center gap-1">
+        <span
+          title={`MiniMax TokenPlan / ${agent.model}`}
+          className={`${BADGE_CLASS} bg-purple-600/20 text-purple-400 border border-purple-600/30`}
+          style={undefined}
+        >
+          MiniMax TokenPlan
+        </span>
+        <span className="px-1.5 py-0.5 bg-zinc-800 rounded text-[10px] text-zinc-400">
+          {agent.model}
+        </span>
+      </div>
+    );
+  }
+
   if (agent.runtime === 'codex' && agent.codexConfig) {
     const { model } = agent.codexConfig;
     return (
@@ -85,9 +121,61 @@ export function SubAgentsPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [formModal, setFormModal] = useState<{ mode: 'create' | 'edit'; agent?: AgentConfig } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<AgentConfig | null>(null);
+  const [activeKind, setActiveKind] = useState<'all' | 'workflow' | 'library'>('all');
   const [activeSquad, setActiveSquad] = useState<string>('all');
+  const [searchName, setSearchName] = useState('');
+  const [filterModel, setFilterModel] = useState<string>('all');
+  const [syncModalOpen, setSyncModalOpen] = useState(false);
 
-  const squads = Array.from(new Set(agents.map((a) => a.squad).filter(Boolean))) as string[];
+  // Categorias presentes (normalizadas: 'Backend' e 'backend' colapsam), na ordem canonica.
+  const presentSquads = useMemo(
+    () => sortCategories(Array.from(new Set(agents.map((a) => normalizeCategory(a.squad)).filter(Boolean)))),
+    [agents],
+  );
+  // Contagem por tipo (nivel 1 das abas).
+  const kindCounts = useMemo(() => {
+    let workflow = 0, library = 0;
+    for (const a of agents) {
+      if (!a.squad) { library++; continue; }
+      if (categoryKind(a.squad) === 'workflow') workflow++; else library++;
+    }
+    return { workflow, library };
+  }, [agents]);
+  // Sub-categorias do tipo ativo (nivel 2).
+  const subSquads = useMemo(
+    () => (activeKind === 'all' ? [] : presentSquads.filter((sq) => categoryKind(sq) === activeKind)),
+    [presentSquads, activeKind],
+  );
+
+  const selectKind = (kind: 'all' | 'workflow' | 'library') => {
+    setActiveKind(kind);
+    setActiveSquad('all');
+  };
+
+  const availableModels = useMemo(
+    () => Array.from(new Set(agents.map((a) => getEffectiveModel(a)).filter(Boolean))).sort(),
+    [agents],
+  );
+
+  const filtered = useMemo(() => {
+    const trimmedQuery = searchName.trim().toLowerCase();
+    return agents
+      .filter((a) => {
+        if (activeKind === 'all') return true;
+        const kindOf = a.squad ? categoryKind(a.squad) : 'library';
+        if (kindOf !== activeKind) return false;
+        if (activeSquad === 'all') return true;
+        return normalizeCategory(a.squad) === activeSquad;
+      })
+      .filter((a) => filterModel === 'all' || getEffectiveModel(a) === filterModel)
+      .filter((a) => {
+        if (!trimmedQuery) return true;
+        return (
+          a.name.toLowerCase().includes(trimmedQuery) ||
+          (a.description ?? '').toLowerCase().includes(trimmedQuery)
+        );
+      });
+  }, [agents, activeKind, activeSquad, filterModel, searchName]);
 
   const loadAgents = async () => {
     setIsLoading(true);
@@ -133,57 +221,127 @@ export function SubAgentsPage() {
     <div className="flex-1 overflow-y-auto p-6">
       <div className="max-w-4xl mx-auto">
         {/* Header */}
-        <div className="flex items-center justify-between mb-6">
+        <div className="flex items-center justify-between mb-4">
           <div>
             <h1 className="text-xl font-semibold text-zinc-100">SubAgents</h1>
             <p className="text-sm text-zinc-500 mt-1">Agentes especializados do LionClaw</p>
           </div>
-          <button
-            onClick={() => setFormModal({ mode: 'create' })}
-            className="flex items-center gap-2 bg-amber-600 hover:bg-amber-500 text-white rounded-lg px-4 py-2 text-sm font-medium transition-colors"
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setSyncModalOpen(true)}
+              className="flex items-center gap-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-lg px-4 py-2 text-sm font-medium transition-colors border border-zinc-700"
+              title="Sincronizar agentes com o orquestrador atual"
+            >
+              <RefreshCw size={16} />
+              Sincronizar com orquestrador
+            </button>
+            <button
+              onClick={() => setFormModal({ mode: 'create' })}
+              className="flex items-center gap-2 bg-amber-600 hover:bg-amber-500 text-white rounded-lg px-4 py-2 text-sm font-medium transition-colors"
+            >
+              <Plus size={16} />
+              Novo Agente
+            </button>
+          </div>
+        </div>
+
+        {/* Filters: name search + model dropdown */}
+        <div className="flex flex-col sm:flex-row gap-2 mb-4">
+          <div className="relative flex-1">
+            <Search
+              size={14}
+              className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 pointer-events-none"
+            />
+            <input
+              type="text"
+              value={searchName}
+              onChange={(e) => setSearchName(e.target.value)}
+              placeholder="Buscar por nome ou descricao..."
+              className="w-full bg-zinc-900 border border-zinc-800 rounded-lg pl-9 pr-3 py-2 text-sm text-zinc-200 placeholder:text-zinc-500 focus:outline-none focus:border-amber-500/50 transition-colors"
+            />
+          </div>
+          <select
+            value={filterModel}
+            onChange={(e) => setFilterModel(e.target.value)}
+            className="bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-2 text-sm text-zinc-200 focus:outline-none focus:border-amber-500/50 transition-colors min-w-[200px]"
           >
-            <Plus size={16} />
-            Novo Agente
-          </button>
+            <option value="all">Todos os modelos</option>
+            {availableModels.map((model) => (
+              <option key={model} value={model}>
+                {model}
+              </option>
+            ))}
+          </select>
         </div>
 
         {/* Squad tabs */}
-        {squads.length > 0 && (
-          <div className="flex items-center gap-1 mb-5 border-b border-zinc-800">
-            <button
-              onClick={() => setActiveSquad('all')}
-              className={`px-4 py-2 text-xs font-medium transition-colors border-b-2 -mb-px ${
-                activeSquad === 'all'
-                  ? 'border-amber-500 text-amber-400'
-                  : 'border-transparent text-zinc-500 hover:text-zinc-300'
-              }`}
-            >
-              Todos
-              <span className="ml-1.5 text-[10px] opacity-60">{agents.length}</span>
-            </button>
-            {squads.map((sq) => {
-              const count = agents.filter((a) => a.squad === sq).length;
-              return (
+        {presentSquads.length > 0 && (
+          <div className="mb-5">
+            {/* Nivel 1: tipo (Todos / Workflow / Biblioteca) */}
+            <div className="flex items-center gap-1 border-b border-zinc-800">
+              {([
+                { key: 'all', label: 'Todos', count: agents.length },
+                { key: 'workflow', label: 'Workflow', count: kindCounts.workflow },
+                { key: 'library', label: 'Biblioteca', count: kindCounts.library },
+              ] as const).map((tab) => (
                 <button
-                  key={sq}
-                  onClick={() => setActiveSquad(sq)}
-                  className={`px-4 py-2 text-xs font-medium transition-colors border-b-2 -mb-px ${
-                    activeSquad === sq
+                  key={tab.key}
+                  onClick={() => selectKind(tab.key)}
+                  className={`shrink-0 whitespace-nowrap px-4 py-2 text-xs font-medium transition-colors border-b-2 -mb-px ${
+                    activeKind === tab.key
                       ? 'border-amber-500 text-amber-400'
                       : 'border-transparent text-zinc-500 hover:text-zinc-300'
                   }`}
                 >
-                  {sq}
-                  <span className="ml-1.5 text-[10px] opacity-60">{count}</span>
+                  {tab.label}
+                  <span className="ml-1.5 text-[10px] opacity-60">{tab.count}</span>
                 </button>
-              );
-            })}
+              ))}
+            </div>
+            {/* Nivel 2: sub-categorias do tipo ativo */}
+            {activeKind !== 'all' && subSquads.length > 0 && (
+              <div className="flex items-center gap-1.5 mt-3 flex-wrap">
+                <button
+                  onClick={() => setActiveSquad('all')}
+                  className={`whitespace-nowrap px-3 py-1 rounded-full text-[11px] font-medium transition-colors border ${
+                    activeSquad === 'all'
+                      ? 'bg-amber-500/15 text-amber-400 border-amber-500/30'
+                      : 'text-zinc-500 hover:text-zinc-300 border-zinc-800'
+                  }`}
+                >
+                  Todas
+                  <span className="ml-1.5 opacity-60">{kindCounts[activeKind]}</span>
+                </button>
+                {subSquads.map((sq) => {
+                  const count = agents.filter((a) => normalizeCategory(a.squad) === sq).length;
+                  return (
+                    <button
+                      key={sq}
+                      onClick={() => setActiveSquad(sq)}
+                      className={`whitespace-nowrap px-3 py-1 rounded-full text-[11px] font-medium transition-colors border ${
+                        activeSquad === sq
+                          ? 'bg-amber-500/15 text-amber-400 border-amber-500/30'
+                          : 'text-zinc-500 hover:text-zinc-300 border-zinc-800'
+                      }`}
+                    >
+                      {categoryLabel(sq)}
+                      <span className="ml-1.5 opacity-60">{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
         {/* Agent cards */}
+        {filtered.length === 0 ? (
+          <div className="text-center py-12 text-sm text-zinc-500 border border-dashed border-zinc-800 rounded-xl">
+            Nenhum agente encontrado com esses filtros
+          </div>
+        ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {agents.filter((a) => activeSquad === 'all' || a.squad === activeSquad).map((agent) => (
+          {filtered.map((agent) => (
             <div
               key={agent.id}
               className={`bg-zinc-900 border rounded-xl p-4 transition-colors ${
@@ -205,6 +363,8 @@ export function SubAgentsPage() {
                         <span className="text-green-400">{agent.localConfig?.provider} - {agent.localConfig?.model}</span>
                       ) : agent.runtime === 'external' ? (
                         <span style={{ color: '#C2410C' }}>{agent.externalConfig?.model}</span>
+                      ) : agent.runtime === 'zai' ? (
+                        <span className="text-cyan-400">{agent.model}</span>
                       ) : (
                         agent.model
                       )}
@@ -269,6 +429,7 @@ export function SubAgentsPage() {
             </div>
           ))}
         </div>
+        )}
       </div>
 
       {/* Modals */}
@@ -276,7 +437,7 @@ export function SubAgentsPage() {
         <AgentFormModal
           mode={formModal.mode}
           agent={formModal.agent}
-          existingSquads={squads}
+          existingSquads={presentSquads}
           onSave={handleSave}
           onClose={() => setFormModal(null)}
         />
@@ -289,6 +450,14 @@ export function SubAgentsPage() {
           onCancel={() => setDeleteTarget(null)}
         />
       )}
+
+      <SyncAgentsModal
+        open={syncModalOpen}
+        onClose={() => setSyncModalOpen(false)}
+        filteredAgentIds={filtered.map((a) => a.id)}
+        totalAgents={agents.length}
+        onComplete={loadAgents}
+      />
     </div>
   );
 }

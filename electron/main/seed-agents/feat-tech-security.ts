@@ -7,10 +7,10 @@ export const featTechSecurity: Omit<AgentConfig, 'sortOrder'> = {
   name: 'Feature Tech Security',
   description:
     'Analisa auth, middlewares de seguranca e RLS existentes no repo, propoe ajustes coerentes com o modelo atual. Salva decisoes na secao Security do PRD.md.',
-  model: 'sonnet',
+  model: 'claude-sonnet-4-6',
   effort: 'high' as const,
   thinking: 'adaptive' as const,
-  maxTurns: 40,
+  maxTurns: 80,
   maxToolRounds: 20,
   allowedTools: ['Read', 'Edit', 'Glob', 'Grep'],
   mcpServers: [],

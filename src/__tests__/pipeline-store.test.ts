@@ -13,6 +13,8 @@ vi.mock('zustand/middleware', async () => {
 
 // Mock window.lionclaw + localStorage so the store module (que usa zustand
 // persist middleware) consegue ser importado em ambiente de teste Node.
+let nextReadPhaseDocumentResult: unknown = { error: 'mock' };
+
 beforeAll(() => {
   const noop = () => () => {};
   // localStorage shim — vitest roda em Node, sem `window.localStorage` nativo.
@@ -66,7 +68,7 @@ beforeAll(() => {
         getResetPreview: async () => null,
         readPhaseArtifact: async () => null,
         getSprintHistory: async () => [],
-        readPhaseDocument: async () => ({ error: 'mock' }),
+        readPhaseDocument: async () => nextReadPhaseDocumentResult,
       },
       tasks: {
         getPendingDueCount: async () => 0,
@@ -83,11 +85,63 @@ import { usePipelineStore } from '@/stores/pipeline-store';
 
 // Reset store between tests
 beforeEach(() => {
+  nextReadPhaseDocumentResult = { error: 'mock' };
   usePipelineStore.setState({
     projects: [],
     activeProjectId: null,
     projectStates: new Map(),
     _lastTouchedAt: new Map(),
+  });
+});
+
+describe('phase document preview state', () => {
+  it('closes the active document in the per-project state', () => {
+    usePipelineStore.setState({ activeProjectId: 'doc-proj' });
+    const store = usePipelineStore.getState();
+    store._setProjectState('doc-proj', {
+      activeDocument: { path: '/tmp/open-design-prompt.md', content: '# Prompt' },
+    });
+
+    usePipelineStore.getState().closeDocument();
+
+    const after = usePipelineStore.getState();
+    expect(after.activeDocument).toBeNull();
+    expect(after.projectStates.get('doc-proj')?.activeDocument).toBeNull();
+  });
+
+  it('opens phase documents in the per-project state read by the pipeline view', async () => {
+    nextReadPhaseDocumentResult = { path: '/tmp/PRD.md', content: '# PRD' };
+    usePipelineStore.setState({ activeProjectId: 'doc-proj' });
+    const store = usePipelineStore.getState();
+    store._setProjectState('doc-proj', {
+      phaseDocuments: { 7: { path: '/tmp/PRD.md', label: 'Ver PRD' } },
+    });
+
+    await usePipelineStore.getState().openPhaseDocument(7);
+
+    const activeDocument = usePipelineStore.getState().projectStates.get('doc-proj')?.activeDocument;
+    expect(activeDocument).toEqual({ path: '/tmp/PRD.md', content: '# PRD' });
+  });
+
+  it('clears the split document preview when the phase changes', () => {
+    const store = usePipelineStore.getState();
+    usePipelineStore.setState({ activeProjectId: 'doc-proj', currentPhase: 4 });
+    store._setProjectState('doc-proj', {
+      currentPhase: 4,
+      activeDocument: { path: '/tmp/open-design-prompt.md', content: '# Prompt' },
+      phaseDocuments: { 4: { path: '/tmp/open-design-prompt.md', label: 'Ver Prompt OD' } },
+    });
+
+    usePipelineStore.getState()._handlePhaseChanged({
+      projectId: 'doc-proj',
+      phase: 5,
+      status: 'running',
+      awaitingUser: false,
+    });
+
+    const projectState = usePipelineStore.getState().projectStates.get('doc-proj');
+    expect(projectState?.activeDocument).toBeNull();
+    expect(projectState?.phaseDocuments[4]?.label).toBe('Ver Prompt OD');
   });
 });
 
@@ -228,5 +282,49 @@ describe('defensive: events without projectId', () => {
       expect(usePipelineStore.getState().projectStates.get(id)).toBeDefined();
       expect(usePipelineStore.getState().projectStates.get(id)?.currentPhase).toBe(ps.currentPhase);
     }
+  });
+});
+
+describe('openProject rehydrate', () => {
+  it('clears stale streaming buffers when backend project is no longer running', async () => {
+    const pipelineApi = window.lionclaw.pipeline;
+    const originalGetProject = pipelineApi.getProject;
+    const originalGetPhaseMessages = pipelineApi.getPhaseMessages;
+
+    pipelineApi.getProject = async () => ({
+      id: 'stale-project',
+      name: 'Stale project',
+      projectPath: '/tmp/stale-project',
+      specPath: '/tmp/stale-project/SPEC.md',
+      status: 'idle',
+      currentPhase: 3,
+      pipelineType: 'development-v2',
+      awaitingUser: true,
+      createdAt: '2026-05-25T00:00:00.000Z',
+      updatedAt: '2026-05-25T00:00:00.000Z',
+      sprints: [],
+    });
+    pipelineApi.getPhaseMessages = async () => [
+      { role: 'assistant', content: 'Relatorio pronto para aprovacao.' },
+    ];
+
+    const store = usePipelineStore.getState();
+    store._setProjectState('stale-project', {
+      currentPhase: 3,
+      isStreaming: true,
+      streamContent: 'texto parcial',
+      currentToolCalls: [{ tool: 'Read', input: { file: 'stories.md' } }],
+    });
+
+    await usePipelineStore.getState().openProject('stale-project');
+
+    const entry = usePipelineStore.getState().projectStates.get('stale-project');
+    expect(entry?.isStreaming).toBe(false);
+    expect(entry?.streamContent).toBe('');
+    expect(entry?.currentToolCalls).toEqual([]);
+    expect(entry?.awaitingUser).toBe(true);
+
+    pipelineApi.getProject = originalGetProject;
+    pipelineApi.getPhaseMessages = originalGetPhaseMessages;
   });
 });

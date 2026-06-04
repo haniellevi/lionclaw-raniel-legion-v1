@@ -18,7 +18,6 @@ function resolvePhaseDisplayStatus(
     if (metrics.status === 'completed') return 'completed';
     if (metrics.status === 'failed') return 'failed';
     if (metrics.status === 'skipped') return 'skipped';
-    if (metrics.status === 'running') return 'running';
   }
 
   if (currentPhase === null) return 'pending';
@@ -27,6 +26,7 @@ function resolvePhaseDisplayStatus(
   if (phaseNum === currentPhase) {
     if (phaseStatus === 'failed') return 'failed';
     if (phaseStatus === 'skipped') return 'skipped';
+    if (metrics?.status === 'running') return 'running';
     return 'running';
   }
   return 'pending';

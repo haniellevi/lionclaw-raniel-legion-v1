@@ -68,6 +68,7 @@ async function getAccessToken(storeUrl: string, clientId: string, clientSecret: 
 
 const API_VERSION = '2024-01';
 const ANALYTICS_API_VERSION = '2025-10';
+const WRITE_API_VERSION = '2025-01';
 
 function baseUrl(storeUrl: string): string {
   return `https://${storeUrl}/admin/api/${API_VERSION}`;
@@ -437,6 +438,257 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
+      name: 'create_product',
+      description:
+        'Criar um novo produto na loja Shopify. Por seguranca, o padrao e status="DRAFT" (rascunho, invisivel ao cliente). Use status="ACTIVE" apenas com confirmacao explicita.',
+      inputSchema: {
+        type: 'object' as const,
+        properties: {
+          title: {
+            type: 'string',
+            description: 'Titulo do produto (obrigatorio).',
+          },
+          descriptionHtml: {
+            type: 'string',
+            description: 'Descricao do produto em HTML.',
+          },
+          vendor: {
+            type: 'string',
+            description: 'Vendor/marca do produto.',
+          },
+          productType: {
+            type: 'string',
+            description: 'Tipo do produto (ex: "Vestido", "Calca").',
+          },
+          tags: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Lista de tags.',
+          },
+          status: {
+            type: 'string',
+            enum: ['DRAFT', 'ACTIVE', 'ARCHIVED'],
+            description: 'Status do produto. Padrao: DRAFT (recomendado para loja em producao).',
+          },
+          price: {
+            type: 'string',
+            description: 'Preco da variante unica (modo simples). Use ponto como separador decimal. Ex: "99.90". Nao use junto com "variants".',
+          },
+          compareAtPrice: {
+            type: 'string',
+            description: 'Preco "de" (riscado) da variante unica. Use ponto como separador decimal.',
+          },
+          sku: {
+            type: 'string',
+            description: 'SKU da variante unica (modo simples).',
+          },
+          options: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Nomes das opcoes do produto (modo multi-variante). Ex: ["Tamanho"] ou ["Tamanho","Cor"]. Use junto com "variants".',
+          },
+          variants: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                values: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'Valores das opcoes, na mesma ordem de "options". Ex: ["P","Vermelho"].',
+                },
+                price: { type: 'string', description: 'Preco da variante. Ex: "99.90".' },
+                compareAtPrice: { type: 'string', description: 'Preco "de" da variante.' },
+                sku: { type: 'string', description: 'SKU da variante.' },
+                weight_grams: { type: 'number', description: 'Peso da variante em gramas. Se omitido, usa default_weight_grams do produto.' },
+              },
+              required: ['values', 'price'],
+            },
+            description: 'Lista de variantes (modo multi-variante). Cada variante precisa de "values" (na ordem de "options") e "price".',
+          },
+          default_weight_grams: {
+            type: 'number',
+            description: 'Peso padrao em gramas aplicado a TODAS as variantes que nao definirem weight_grams proprio. Use 150 pra produtos The Notte por padrao.',
+          },
+          images: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                url: { type: 'string', description: 'URL publica da imagem (Shopify baixa e hospeda). Aceita PNG, JPG, WEBP, GIF.' },
+                alt: { type: 'string', description: 'Texto alternativo da imagem.' },
+              },
+              required: ['url'],
+            },
+            description: 'Imagens do produto. A Shopify serve automaticamente em WebP/AVIF pros browsers compativeis, independente do formato fonte.',
+          },
+          category: {
+            type: 'string',
+            description: 'ID da Shopify Taxonomy Category (formato "gid://shopify/TaxonomyCategory/aa-1-2-3") ou apenas o handle final (ex: "aa-1-2-3"). Opcional.',
+          },
+          metafields: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                namespace: { type: 'string', description: 'Namespace do metafield (ex: "custom").' },
+                key: { type: 'string', description: 'Chave do metafield.' },
+                value: { type: 'string', description: 'Valor (sempre string; objetos/arrays devem vir como JSON serializado).' },
+                type: { type: 'string', description: 'Tipo do metafield. Ex: "single_line_text_field", "multi_line_text_field", "number_integer", "boolean", "json", "color", "list.single_line_text_field".' },
+              },
+              required: ['namespace', 'key', 'value', 'type'],
+            },
+            description: 'Metafields para gravar no produto. Cada item precisa de namespace, key, value e type.',
+          },
+        },
+        required: ['title'],
+      },
+    },
+    {
+      name: 'update_product',
+      description:
+        'Atualizar um produto existente na Shopify via productSet (mutation atomica). Passe o ID e apenas os campos que quer alterar. Cuidado: passar "variants" SOBRESCREVE a lista atual de variantes do produto (productSet e declarativo).',
+      inputSchema: {
+        type: 'object' as const,
+        properties: {
+          id: {
+            type: 'string',
+            description: 'ID do produto. Aceita ID numerico ("10104822202654") ou GID ("gid://shopify/Product/10104822202654").',
+          },
+          title: { type: 'string', description: 'Novo titulo.' },
+          descriptionHtml: { type: 'string', description: 'Nova descricao HTML.' },
+          vendor: { type: 'string', description: 'Novo vendor.' },
+          productType: { type: 'string', description: 'Novo product type.' },
+          tags: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Lista de tags. SUBSTITUI as tags atuais (nao append).',
+          },
+          status: {
+            type: 'string',
+            enum: ['DRAFT', 'ACTIVE', 'ARCHIVED'],
+            description: 'Novo status.',
+          },
+          price: { type: 'string', description: 'Preco unico (modo variante simples).' },
+          compareAtPrice: { type: 'string', description: 'Preco "de" da variante unica.' },
+          sku: { type: 'string', description: 'SKU da variante unica.' },
+          options: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Nomes das opcoes (modo multi-variante). Use junto com "variants".',
+          },
+          variants: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                values: { type: 'array', items: { type: 'string' } },
+                price: { type: 'string' },
+                compareAtPrice: { type: 'string' },
+                sku: { type: 'string' },
+                weight_grams: { type: 'number', description: 'Peso da variante em gramas. Se omitido, usa default_weight_grams.' },
+              },
+              required: ['values', 'price'],
+            },
+            description: 'Lista completa de variantes (SUBSTITUI as atuais). Cada uma precisa de "values" e "price".',
+          },
+          default_weight_grams: {
+            type: 'number',
+            description: 'Peso padrao em gramas aplicado a TODAS as variantes que nao definirem weight_grams proprio.',
+          },
+          images: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                url: { type: 'string' },
+                alt: { type: 'string' },
+              },
+              required: ['url'],
+            },
+            description: 'Imagens (SUBSTITUI a galeria atual). Para apenas adicionar imagens, use as imagens existentes + as novas.',
+          },
+          category: {
+            type: 'string',
+            description: 'ID da Shopify Taxonomy Category (GID ou handle).',
+          },
+          metafields: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                namespace: { type: 'string' },
+                key: { type: 'string' },
+                value: { type: 'string' },
+                type: { type: 'string' },
+              },
+              required: ['namespace', 'key', 'value', 'type'],
+            },
+            description: 'Metafields a gravar (upsert por namespace+key).',
+          },
+        },
+        required: ['id'],
+      },
+    },
+    {
+      name: 'list_metafield_definitions',
+      description: 'Lista todas as definicoes de metafields da loja (com namespace, key, type, descricao). Use para descobrir os metafields fixos antes de gravar produtos.',
+      inputSchema: {
+        type: 'object' as const,
+        properties: {
+          owner_type: {
+            type: 'string',
+            enum: ['PRODUCT', 'PRODUCTVARIANT', 'CUSTOMER', 'ORDER', 'COLLECTION'],
+            description: 'Tipo do owner. Padrao: PRODUCT.',
+          },
+        },
+      },
+    },
+    {
+      name: 'list_publications',
+      description: 'Lista todos os canais de venda (publications) da loja. Use para descobrir IDs antes de publicar produtos.',
+      inputSchema: {
+        type: 'object' as const,
+        properties: {},
+      },
+    },
+    {
+      name: 'list_locations',
+      description: 'Lista todas as locations (estoques/lojas fisicas) da loja Shopify. Use para descobrir IDs antes de ativar inventory.',
+      inputSchema: {
+        type: 'object' as const,
+        properties: {},
+      },
+    },
+    {
+      name: 'publish_product',
+      description: 'Vincula um produto a todos os canais de venda da loja, ativa inventory em todas as locations e opcionalmente define uma quantidade padrao de estoque em cada variante. NAO altera o status do produto (DRAFT continua DRAFT). Idempotente.',
+      inputSchema: {
+        type: 'object' as const,
+        properties: {
+          id: {
+            type: 'string',
+            description: 'ID do produto (numerico ou GID).',
+          },
+          publication_ids: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'IDs (GID) das publications onde publicar. Opcional - se omitir, publica em TODAS.',
+          },
+          location_ids: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'IDs (GID) das locations onde ativar inventory. Opcional - se omitir, ativa em TODAS.',
+          },
+          default_quantity: {
+            type: 'number',
+            description: 'Quantidade padrao de estoque a setar em cada variante em cada location apos ativar inventory. Use 1 para produtos novos. Omitir = nao mexer no estoque.',
+          },
+        },
+        required: ['id'],
+      },
+    },
+    {
       name: 'analytics_query',
       description: 'Executar consulta ShopifyQL para relatorios e analytics da loja. O unico dataset disponivel e "sales". Exemplos validos: "FROM sales SHOW total_sales GROUP BY month SINCE -1y", "FROM sales SHOW net_sales, orders GROUP BY day SINCE -30d", "FROM sales SHOW average_order_value GROUP BY month SINCE -6m", "FROM sales SHOW total_sales GROUP BY product_title SINCE -3m ORDER BY total_sales DESC LIMIT 10".',
       inputSchema: {
@@ -748,6 +1000,682 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               ),
             },
           ],
+        };
+      }
+
+      case 'create_product':
+      case 'update_product': {
+        const isUpdate = name === 'update_product';
+
+        // ID obrigatorio em update
+        let productGid: string | undefined;
+        if (isUpdate) {
+          const rawId = a.id as string | undefined;
+          if (!rawId) throw new Error('O campo "id" e obrigatorio em update_product.');
+          productGid = rawId.startsWith('gid://')
+            ? rawId
+            : `gid://shopify/Product/${rawId.split('/').pop()}`;
+        }
+
+        const title = a.title as string | undefined;
+        if (!isUpdate && (!title || title.trim() === '')) {
+          throw new Error('O campo "title" e obrigatorio em create_product.');
+        }
+
+        let status: string | undefined;
+        if (a.status !== undefined) {
+          status = (a.status as string).toUpperCase();
+          if (!['DRAFT', 'ACTIVE', 'ARCHIVED'].includes(status)) {
+            throw new Error(`Status invalido: ${status}. Use DRAFT, ACTIVE ou ARCHIVED.`);
+          }
+        } else if (!isUpdate) {
+          status = 'DRAFT';
+        }
+
+        // Variantes: modo simples (price/sku/compareAtPrice) ou multi (variants[])
+        const hasSingle = a.price !== undefined || a.sku !== undefined || a.compareAtPrice !== undefined;
+        const hasMulti = Array.isArray(a.variants) && (a.variants as unknown[]).length > 0;
+
+        if (hasSingle && hasMulti) {
+          throw new Error(
+            'Use APENAS "price/sku/compareAtPrice" (variante unica) OU "variants" (multi). Nao misture os dois.',
+          );
+        }
+
+        // Monta input do productSet (mutation atomica que cria/atualiza produto + opcoes + variantes)
+        const setInput: Record<string, unknown> = {};
+        if (productGid) setInput.id = productGid;
+        if (title !== undefined) setInput.title = title;
+        if (status !== undefined) setInput.status = status;
+        if (a.descriptionHtml !== undefined) setInput.descriptionHtml = a.descriptionHtml as string;
+        if (a.vendor !== undefined) setInput.vendor = a.vendor as string;
+        if (a.productType !== undefined) setInput.productType = a.productType as string;
+        if (a.tags !== undefined) setInput.tags = a.tags as string[];
+
+        // Category (Shopify Taxonomy)
+        if (a.category !== undefined) {
+          const rawCat = (a.category as string).trim();
+          setInput.category = rawCat.startsWith('gid://')
+            ? rawCat
+            : `gid://shopify/TaxonomyCategory/${rawCat}`;
+        }
+
+        // Metafields
+        if (Array.isArray(a.metafields) && (a.metafields as unknown[]).length > 0) {
+          const rawMetafields = a.metafields as Array<{
+            namespace: string;
+            key: string;
+            value: string;
+            type: string;
+          }>;
+          for (const mf of rawMetafields) {
+            if (!mf.namespace || !mf.key || mf.value === undefined || !mf.type) {
+              throw new Error('Cada metafield precisa de namespace, key, value e type.');
+            }
+          }
+          setInput.metafields = rawMetafields.map(mf => ({
+            namespace: mf.namespace,
+            key: mf.key,
+            value: mf.value,
+            type: mf.type,
+          }));
+        }
+
+        if (hasMulti) {
+          const optionNames = (a.options as string[] | undefined) || ['Title'];
+          const rawVariants = a.variants as Array<{
+            values: string[];
+            price: string;
+            compareAtPrice?: string;
+            sku?: string;
+            weight_grams?: number;
+          }>;
+          const defaultWeightGrams = typeof a.default_weight_grams === 'number' ? (a.default_weight_grams as number) : undefined;
+          for (const v of rawVariants) {
+            if (!Array.isArray(v.values) || v.values.length !== optionNames.length) {
+              throw new Error(
+                `Cada variante precisa de "values" com ${optionNames.length} valor(es), na ordem de "options" (${optionNames.join(', ')}).`,
+              );
+            }
+            if (!v.price) {
+              throw new Error('Cada variante precisa de "price".');
+            }
+          }
+
+          // productOptions com valores unicos por opcao
+          setInput.productOptions = optionNames.map((nm, idx) => {
+            const uniqueValues = Array.from(new Set(rawVariants.map(v => v.values[idx])));
+            return {
+              name: nm,
+              values: uniqueValues.map(v => ({ name: v })),
+            };
+          });
+
+          setInput.variants = rawVariants.map(v => {
+            const variantInput: Record<string, unknown> = {
+              optionValues: v.values.map((val, idx) => ({
+                optionName: optionNames[idx],
+                name: val,
+              })),
+              price: v.price,
+            };
+            if (v.compareAtPrice) variantInput.compareAtPrice = v.compareAtPrice;
+            // inventoryItem: sempre tracked=true; sku/weight quando fornecidos
+            const invItem: Record<string, unknown> = { tracked: true };
+            if (v.sku) invItem.sku = v.sku;
+            const weightGrams = typeof v.weight_grams === 'number' ? v.weight_grams : defaultWeightGrams;
+            if (typeof weightGrams === 'number') {
+              invItem.measurement = {
+                weight: { value: weightGrams, unit: 'GRAMS' },
+              };
+            }
+            variantInput.inventoryItem = invItem;
+            return variantInput;
+          });
+        } else if (hasSingle) {
+          // Variante unica: productSet exige productOptions + optionValues mesmo no default
+          setInput.productOptions = [{ name: 'Title', values: [{ name: 'Default Title' }] }];
+          const variantInput: Record<string, unknown> = {
+            optionValues: [{ optionName: 'Title', name: 'Default Title' }],
+          };
+          if (a.price !== undefined) variantInput.price = a.price as string;
+          if (a.compareAtPrice !== undefined) variantInput.compareAtPrice = a.compareAtPrice as string;
+          const invItem: Record<string, unknown> = { tracked: true };
+          if (a.sku !== undefined) invItem.sku = a.sku as string;
+          const dw = typeof a.default_weight_grams === 'number' ? (a.default_weight_grams as number) : undefined;
+          if (typeof dw === 'number') {
+            invItem.measurement = { weight: { value: dw, unit: 'GRAMS' } };
+          }
+          variantInput.inventoryItem = invItem;
+          setInput.variants = [variantInput];
+        }
+
+        // Imagens via files: Shopify baixa de URL publica e hospeda na CDN
+        const rawImages = Array.isArray(a.images) ? a.images as Array<{ url: string; alt?: string }> : [];
+        if (rawImages.length > 0) {
+          setInput.files = rawImages.map(img => {
+            if (!img.url || typeof img.url !== 'string') {
+              throw new Error('Cada imagem precisa de "url" valida.');
+            }
+            const fileInput: Record<string, unknown> = {
+              contentType: 'IMAGE',
+              originalSource: img.url,
+            };
+            if (img.alt) fileInput.alt = img.alt;
+            return fileInput;
+          });
+        }
+
+        const gql = `
+          mutation productSet($input: ProductSetInput!) {
+            productSet(synchronous: true, input: $input) {
+              product {
+                id
+                title
+                status
+                handle
+                vendor
+                productType
+                tags
+                onlineStoreUrl
+                category {
+                  id
+                  name
+                  fullName
+                }
+                options {
+                  name
+                  values
+                }
+                variants(first: 100) {
+                  edges {
+                    node {
+                      id
+                      title
+                      price
+                      compareAtPrice
+                      sku
+                      selectedOptions { name value }
+                    }
+                  }
+                }
+                media(first: 20) {
+                  edges {
+                    node {
+                      id
+                      mediaContentType
+                      status
+                      alt
+                      ... on MediaImage {
+                        image { url width height }
+                      }
+                    }
+                  }
+                }
+                metafields(first: 50) {
+                  edges {
+                    node {
+                      id
+                      namespace
+                      key
+                      value
+                      type
+                    }
+                  }
+                }
+              }
+              userErrors {
+                field
+                message
+              }
+            }
+          }
+        `;
+
+        const data = await shopifyGraphQL(gql, { input: setInput }, storeUrl, accessToken, WRITE_API_VERSION) as {
+          productSet: {
+            product: {
+              id: string;
+              title: string;
+              status: string;
+              handle: string;
+              vendor: string;
+              productType: string;
+              tags: string[];
+              onlineStoreUrl: string | null;
+              category: { id: string; name: string; fullName: string } | null;
+              options: Array<{ name: string; values: string[] }>;
+              variants: {
+                edges: Array<{
+                  node: {
+                    id: string;
+                    title: string;
+                    price: string;
+                    compareAtPrice: string | null;
+                    sku: string | null;
+                    selectedOptions: Array<{ name: string; value: string }>;
+                  };
+                }>;
+              };
+              media: {
+                edges: Array<{
+                  node: {
+                    id: string;
+                    mediaContentType: string;
+                    status: string;
+                    alt: string | null;
+                    image: { url: string; width: number; height: number } | null;
+                  };
+                }>;
+              };
+              metafields: {
+                edges: Array<{
+                  node: {
+                    id: string;
+                    namespace: string;
+                    key: string;
+                    value: string;
+                    type: string;
+                  };
+                }>;
+              };
+            } | null;
+            userErrors: Array<{ field: string[]; message: string }>;
+          };
+        };
+
+        const { product, userErrors } = data.productSet;
+
+        if (userErrors && userErrors.length > 0) {
+          return {
+            content: [{
+              type: 'text' as const,
+              text: `Erro ao ${isUpdate ? 'atualizar' : 'criar'} produto: ${JSON.stringify(userErrors, null, 2)}`,
+            }],
+            isError: true,
+          };
+        }
+
+        if (!product) {
+          return {
+            content: [{
+              type: 'text' as const,
+              text: `Produto nao foi ${isUpdate ? 'atualizado' : 'criado'} (resposta vazia da Shopify).`,
+            }],
+            isError: true,
+          };
+        }
+
+        const numericId = product.id.split('/').pop();
+        const adminUrl = `https://${storeUrl}/admin/products/${numericId}`;
+        const variants = product.variants.edges.map(({ node }) => ({
+          id: node.id.split('/').pop(),
+          gid: node.id,
+          title: node.title,
+          price: node.price,
+          compare_at_price: node.compareAtPrice,
+          sku: node.sku,
+          options: node.selectedOptions.reduce<Record<string, string>>((acc, o) => {
+            acc[o.name] = o.value;
+            return acc;
+          }, {}),
+        }));
+
+        const media = (product.media?.edges || []).map(({ node }) => ({
+          id: node.id,
+          tipo: node.mediaContentType,
+          status: node.status,
+          alt: node.alt,
+          url: node.image?.url ?? null,
+          width: node.image?.width ?? null,
+          height: node.image?.height ?? null,
+        }));
+
+        const metafields = (product.metafields?.edges || []).map(({ node }) => ({
+          id: node.id,
+          namespace: node.namespace,
+          key: node.key,
+          value: node.value,
+          type: node.type,
+        }));
+
+        return {
+          content: [{
+            type: 'text' as const,
+            text: JSON.stringify({
+              [isUpdate ? 'atualizado' : 'criado']: true,
+              id: numericId,
+              gid: product.id,
+              title: product.title,
+              status: product.status,
+              handle: product.handle,
+              vendor: product.vendor,
+              product_type: product.productType,
+              tags: product.tags,
+              category: product.category
+                ? { id: product.category.id, name: product.category.name, full_name: product.category.fullName }
+                : null,
+              options: product.options,
+              variants,
+              variants_count: variants.length,
+              media,
+              media_count: media.length,
+              metafields,
+              metafields_count: metafields.length,
+              admin_url: adminUrl,
+            }, null, 2),
+          }],
+        };
+      }
+
+      case 'list_metafield_definitions': {
+        const ownerType = (a.owner_type as string) || 'PRODUCT';
+        const gql = `
+          query listDefs($ownerType: MetafieldOwnerType!) {
+            metafieldDefinitions(first: 100, ownerType: $ownerType) {
+              edges {
+                node {
+                  id
+                  name
+                  namespace
+                  key
+                  description
+                  type { name category }
+                  ownerType
+                  pinnedPosition
+                }
+              }
+            }
+          }
+        `;
+        const data = await shopifyGraphQL(gql, { ownerType }, storeUrl, accessToken, WRITE_API_VERSION) as {
+          metafieldDefinitions: {
+            edges: Array<{ node: {
+              id: string;
+              name: string;
+              namespace: string;
+              key: string;
+              description: string | null;
+              type: { name: string; category: string };
+              ownerType: string;
+              pinnedPosition: number | null;
+            } }>;
+          };
+        };
+        const items = data.metafieldDefinitions.edges.map(({ node }) => ({
+          id: node.id,
+          name: node.name,
+          namespace: node.namespace,
+          key: node.key,
+          full_key: `${node.namespace}.${node.key}`,
+          description: node.description,
+          type: node.type.name,
+          category: node.type.category,
+          owner_type: node.ownerType,
+          pinned: node.pinnedPosition !== null,
+          pinned_position: node.pinnedPosition,
+        }));
+        return {
+          content: [{ type: 'text' as const, text: JSON.stringify({ total: items.length, definitions: items }, null, 2) }],
+        };
+      }
+
+      case 'list_publications': {
+        const gql = `
+          query listPublications {
+            publications(first: 25) {
+              edges {
+                node {
+                  id
+                  name
+                  supportsFuturePublishing
+                }
+              }
+            }
+          }
+        `;
+        const data = await shopifyGraphQL(gql, {}, storeUrl, accessToken, WRITE_API_VERSION) as {
+          publications: { edges: Array<{ node: { id: string; name: string; supportsFuturePublishing: boolean } }> };
+        };
+        const items = data.publications.edges.map(({ node }) => ({
+          id: node.id,
+          name: node.name,
+          supports_future_publishing: node.supportsFuturePublishing,
+        }));
+        return {
+          content: [{ type: 'text' as const, text: JSON.stringify({ total: items.length, publications: items }, null, 2) }],
+        };
+      }
+
+      case 'list_locations': {
+        const gql = `
+          query listLocations {
+            locations(first: 25) {
+              edges {
+                node {
+                  id
+                  name
+                  isActive
+                  fulfillsOnlineOrders
+                  shipsInventory
+                }
+              }
+            }
+          }
+        `;
+        const data = await shopifyGraphQL(gql, {}, storeUrl, accessToken, WRITE_API_VERSION) as {
+          locations: { edges: Array<{ node: { id: string; name: string; isActive: boolean; fulfillsOnlineOrders: boolean; shipsInventory: boolean } }> };
+        };
+        const items = data.locations.edges.map(({ node }) => ({
+          id: node.id,
+          name: node.name,
+          is_active: node.isActive,
+          fulfills_online_orders: node.fulfillsOnlineOrders,
+          ships_inventory: node.shipsInventory,
+        }));
+        return {
+          content: [{ type: 'text' as const, text: JSON.stringify({ total: items.length, locations: items }, null, 2) }],
+        };
+      }
+
+      case 'publish_product': {
+        const rawId = a.id as string;
+        const productGid = rawId.startsWith('gid://')
+          ? rawId
+          : `gid://shopify/Product/${rawId}`;
+
+        // 1. Descobrir publications + locations alvo (passadas ou todas)
+        let pubIds = a.publication_ids as string[] | undefined;
+        let locIds = a.location_ids as string[] | undefined;
+
+        if (!pubIds || pubIds.length === 0) {
+          const pubData = await shopifyGraphQL(
+            `query { publications(first: 25) { edges { node { id } } } }`,
+            {},
+            storeUrl,
+            accessToken,
+            WRITE_API_VERSION,
+          ) as { publications: { edges: Array<{ node: { id: string } }> } };
+          pubIds = pubData.publications.edges.map(e => e.node.id);
+        }
+
+        if (!locIds || locIds.length === 0) {
+          const locData = await shopifyGraphQL(
+            `query { locations(first: 25, includeInactive: false) { edges { node { id isActive } } } }`,
+            {},
+            storeUrl,
+            accessToken,
+            WRITE_API_VERSION,
+          ) as { locations: { edges: Array<{ node: { id: string; isActive: boolean } }> } };
+          locIds = locData.locations.edges.filter(e => e.node.isActive).map(e => e.node.id);
+        }
+
+        // 2. Buscar variants (inventoryItem.id) do produto
+        const prodData = await shopifyGraphQL(
+          `query getProductVariants($id: ID!) {
+            product(id: $id) {
+              id
+              title
+              variants(first: 100) {
+                edges {
+                  node {
+                    id
+                    inventoryItem { id }
+                  }
+                }
+              }
+            }
+          }`,
+          { id: productGid },
+          storeUrl,
+          accessToken,
+          WRITE_API_VERSION,
+        ) as {
+          product: {
+            id: string;
+            title: string;
+            variants: { edges: Array<{ node: { id: string; inventoryItem: { id: string } } }> };
+          } | null;
+        };
+
+        if (!prodData.product) {
+          return {
+            content: [{ type: 'text' as const, text: `Produto nao encontrado: ${productGid}` }],
+            isError: true,
+          };
+        }
+
+        const inventoryItemIds = prodData.product.variants.edges.map(e => e.node.inventoryItem.id);
+
+        // 3. publishablePublish em todas publications (de uma vez)
+        const publishGql = `
+          mutation publishablePublish($id: ID!, $input: [PublicationInput!]!) {
+            publishablePublish(id: $id, input: $input) {
+              publishable { ... on Product { id } }
+              userErrors { field message }
+            }
+          }
+        `;
+        const publishRes = await shopifyGraphQL(
+          publishGql,
+          { id: productGid, input: pubIds.map(pid => ({ publicationId: pid })) },
+          storeUrl,
+          accessToken,
+          WRITE_API_VERSION,
+        ) as { publishablePublish: { userErrors: Array<{ field: string[]; message: string }> } };
+
+        const publishErrors = publishRes.publishablePublish.userErrors;
+
+        // 4. inventoryActivate para cada (inventoryItem, location)
+        const activateGql = `
+          mutation inventoryActivate($inventoryItemId: ID!, $locationId: ID!) {
+            inventoryActivate(inventoryItemId: $inventoryItemId, locationId: $locationId) {
+              inventoryLevel { id }
+              userErrors { field message }
+            }
+          }
+        `;
+        const activateErrors: Array<{ inventoryItemId: string; locationId: string; message: string }> = [];
+        let activatedCount = 0;
+        for (const invId of inventoryItemIds) {
+          for (const locId of locIds) {
+            try {
+              const res = await shopifyGraphQL(
+                activateGql,
+                { inventoryItemId: invId, locationId: locId },
+                storeUrl,
+                accessToken,
+                WRITE_API_VERSION,
+              ) as { inventoryActivate: { userErrors: Array<{ field: string[]; message: string }> } };
+              const errs = res.inventoryActivate.userErrors;
+              if (errs.length > 0) {
+                for (const err of errs) {
+                  // ignora ja-ativado
+                  if (!err.message.toLowerCase().includes('already')) {
+                    activateErrors.push({ inventoryItemId: invId, locationId: locId, message: err.message });
+                  }
+                }
+              } else {
+                activatedCount++;
+              }
+            } catch (e) {
+              activateErrors.push({
+                inventoryItemId: invId,
+                locationId: locId,
+                message: e instanceof Error ? e.message : String(e),
+              });
+            }
+          }
+        }
+
+        // 5. Setar quantidade padrao (opcional) — apos ativar inventory
+        const defaultQty = typeof a.default_quantity === 'number' ? (a.default_quantity as number) : undefined;
+        let quantitiesSet = 0;
+        const quantityErrors: Array<{ inventoryItemId: string; locationId: string; message: string }> = [];
+
+        if (defaultQty !== undefined) {
+          const setQtyGql = `
+            mutation inventorySetQuantities($input: InventorySetQuantitiesInput!) {
+              inventorySetQuantities(input: $input) {
+                userErrors { field message }
+              }
+            }
+          `;
+          const quantities = inventoryItemIds.flatMap(invId =>
+            locIds!.map(locId => ({ inventoryItemId: invId, locationId: locId, quantity: defaultQty }))
+          );
+          try {
+            const res = await shopifyGraphQL(
+              setQtyGql,
+              {
+                input: {
+                  name: 'available',
+                  reason: 'correction',
+                  ignoreCompareQuantity: true,
+                  quantities,
+                },
+              },
+              storeUrl,
+              accessToken,
+              WRITE_API_VERSION,
+            ) as { inventorySetQuantities: { userErrors: Array<{ field: string[]; message: string }> } };
+            const errs = res.inventorySetQuantities.userErrors;
+            if (errs.length > 0) {
+              for (const err of errs) {
+                quantityErrors.push({ inventoryItemId: '', locationId: '', message: err.message });
+              }
+            } else {
+              quantitiesSet = quantities.length;
+            }
+          } catch (e) {
+            quantityErrors.push({
+              inventoryItemId: '',
+              locationId: '',
+              message: e instanceof Error ? e.message : String(e),
+            });
+          }
+        }
+
+        return {
+          content: [{
+            type: 'text' as const,
+            text: JSON.stringify({
+              product_id: productGid,
+              product_title: prodData.product.title,
+              publications: { total: pubIds.length, errors: publishErrors },
+              inventory: {
+                variants: inventoryItemIds.length,
+                locations: locIds.length,
+                activated: activatedCount,
+                errors: activateErrors,
+              },
+              quantities: defaultQty !== undefined ? {
+                default_quantity: defaultQty,
+                set_count: quantitiesSet,
+                errors: quantityErrors,
+              } : null,
+            }, null, 2),
+          }],
         };
       }
 

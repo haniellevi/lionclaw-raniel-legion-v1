@@ -20,18 +20,7 @@ import { reconcileSeedAgent } from '../db';
 import { getLionClawHome } from '../paths';
 import { resolveAgentQueryConfig } from '../agent-config-resolver';
 import { createLogger } from '../logger';
-import {
-  HARNESS_SEED_AGENTS,
-  PIPELINE_SPEC_SEED_AGENTS,
-  ENRICH_SEED_AGENTS,
-  PIPELINE_SEED_AGENTS,
-  TECH_SEED_AGENTS,
-  SECURITY_SEED_AGENTS,
-  FEATURE_SEED_AGENTS,
-  DEV_SEED_AGENTS,
-  SKILL_CREATOR_AGENTS,
-  ARCHITECTURE_REVIEW_SEED_AGENTS,
-} from './index';
+import { ALL_SEED_AGENTS } from './index';
 
 const logger = createLogger('seed-agents-ensure');
 
@@ -70,22 +59,13 @@ export async function ensureSeedAgent(seed: SeedAgent): Promise<void> {
 /**
  * Reconcila TODOS os seed agents conhecidos no DB e materializa snapshots.
  * Substitui as 8 funcoes ensure*Agents() antigas por uma unica chamada de boot.
+ *
+ * Consome `ALL_SEED_AGENTS` do registry (`./index`) — fonte unica de verdade.
+ * Drift entre `ensure.ts` e `index.ts` deixou de ser possivel.
  */
 export async function ensureAllSeedAgents(): Promise<void> {
-  const allSeeds: SeedAgent[] = [
-    ...SKILL_CREATOR_AGENTS,
-    ...HARNESS_SEED_AGENTS,
-    ...PIPELINE_SPEC_SEED_AGENTS,
-    ...ENRICH_SEED_AGENTS,
-    ...DEV_SEED_AGENTS,
-    ...PIPELINE_SEED_AGENTS,
-    ...TECH_SEED_AGENTS,
-    ...SECURITY_SEED_AGENTS,
-    ...FEATURE_SEED_AGENTS,
-    ...ARCHITECTURE_REVIEW_SEED_AGENTS,
-  ];
-  for (const seed of allSeeds) {
+  for (const seed of ALL_SEED_AGENTS) {
     await ensureSeedAgent(seed);
   }
-  logger.info({ count: allSeeds.length }, 'Ensured all seed agents');
+  logger.info({ count: ALL_SEED_AGENTS.length }, 'Ensured all seed agents');
 }

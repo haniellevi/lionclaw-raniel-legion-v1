@@ -18,13 +18,18 @@ const PHASE_DOC_LABELS: Record<number, string> = {
 
 interface PhaseDocumentButtonProps {
   phase: number;
+  label?: string;
   onClick: () => void;
 }
 
 // ---- Component ----
 
-export function PhaseDocumentButton({ phase, onClick }: PhaseDocumentButtonProps) {
-  const label = PHASE_DOC_LABELS[phase];
+export function PhaseDocumentButton({
+  phase,
+  label: labelOverride,
+  onClick,
+}: PhaseDocumentButtonProps) {
+  const label = labelOverride ?? PHASE_DOC_LABELS[phase];
 
   // Only render if the phase has a document label mapping
   if (!label) return null;

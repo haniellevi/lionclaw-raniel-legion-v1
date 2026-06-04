@@ -17,11 +17,11 @@ export const sprintValidator: Omit<AgentConfig, 'sortOrder'> = {
   name: 'Sprint Validator',
   description:
     'Valida plano de sprints contra a SPEC: cobertura completa, dependencias corretas, sizing realista, criterios verificaveis e hints suficientes para o Coder.',
-  model: 'sonnet',
+  model: 'claude-sonnet-4-6',
   effort: 'high' as const,
   thinking: 'enabled' as const,
   thinkingBudget: 12000,
-  maxTurns: 40,
+  maxTurns: 80,
   maxToolRounds: 20,
   allowedTools: ['Read', 'Glob', 'Grep', 'Write', 'Edit'],
   mcpServers: [],

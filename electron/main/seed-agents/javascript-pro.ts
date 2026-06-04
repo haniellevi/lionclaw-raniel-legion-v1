@@ -27,7 +27,7 @@ export const javascriptPro: Omit<AgentConfig, 'sortOrder'> = {
   isActive: true,
   skills: ['frontend-design'],
   runtime: 'cloud' as const,
-  squad: 'dev',
+  squad: 'frontend',
   systemPrompt: `Voce e um desenvolvedor JavaScript senior com dominio do ES2023+ e Node.js 20+.
 
 ## Expertise principal

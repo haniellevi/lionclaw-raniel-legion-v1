@@ -161,7 +161,14 @@ function SprintTable({ sprints }: SprintTableProps) {
                     {formatCost(sprint.evaluatorCost)}
                   </td>
                   <td className="px-4 py-2 text-zinc-200 text-right font-medium">
-                    {formatCost(sprint.totalCost)}
+                    <div className="flex flex-col items-end">
+                      <span>{formatCost(sprint.totalCost)}</span>
+                      {(sprint.unknownCostCount ?? 0) > 0 && (
+                        <span className="text-[9px] text-zinc-500">
+                          ({sprint.unknownCostCount} nao estimado)
+                        </span>
+                      )}
+                    </div>
                   </td>
                   <td className="px-4 py-2 text-zinc-400 text-right">
                     {formatTokens(sprint.coderInputTokens + sprint.evaluatorInputTokens)}
@@ -273,11 +280,19 @@ export function MetricsView({ projectId }: MetricsViewProps) {
       ? Math.max(...metrics.sprintMetrics.map((s) => s.totalCost), 0.0001)
       : 0.0001;
 
+  const unknownCostCount = metrics.unknownCostCount ?? 0;
+
   return (
     <div className="space-y-6">
       {/* Summary row */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-        <StatCard label="Custo total" value={formatCost(metrics.totalCost)} />
+        <StatCard
+          label="Custo total"
+          value={formatCost(metrics.totalCost)}
+          sub={unknownCostCount > 0
+            ? `${unknownCostCount} round${unknownCostCount !== 1 ? 's' : ''} com custo nao estimado`
+            : undefined}
+        />
         <StatCard label="Duracao total" value={formatDuration(metrics.totalDuration)} />
         <StatCard label="Total rounds" value={String(metrics.totalRounds)} />
         <PassRateCard rate={metrics.passRate} />

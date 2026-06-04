@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import type { LionClawAPI, StreamChunk, ConfirmAction, AskQuestionRequest, AskQuestionResponse, AuditEntry, PipelineStreamChunk, PipelinePhaseChangedEvent, PipelineNotesUpdatedEvent, PipelineSprintCompleteEvent, PipelineProjectUpdatedEvent, ChatAttachment, IngestionProgress, IngestJob, PipelineConversationPhases, PipelinePhaseArtifact } from '../../src/types';
+import type { LionClawAPI, StreamChunk, ConfirmAction, AskQuestionRequest, AskQuestionResponse, AuditEntry, PipelineStreamChunk, PipelinePhaseChangedEvent, PipelineNotesUpdatedEvent, PipelineSprintCompleteEvent, PipelineProjectUpdatedEvent, ChatAttachment, IngestionProgress, IngestJob, PipelineConversationPhases, PipelinePhaseArtifact, SyncAgentsToOrchestratorRequest } from '../../src/types';
 import type { PipelineAuditAgentProgressEvent, RepoManifest } from '../../src/types/pipeline';
 
 const api: LionClawAPI = {
@@ -45,6 +45,8 @@ const api: LionClawAPI = {
     create: (agent) => ipcRenderer.invoke('agents:create', agent),
     update: (id, agent) => ipcRenderer.invoke('agents:update', id, agent),
     delete: (id) => ipcRenderer.invoke('agents:delete', id),
+    syncToOrchestrator: (req?: SyncAgentsToOrchestratorRequest) =>
+      ipcRenderer.invoke('agents:sync-to-orchestrator', req ?? {}),
   },
   skills: {
     list: () => ipcRenderer.invoke('skills:list'),
@@ -134,6 +136,8 @@ const api: LionClawAPI = {
     getSettings: () => ipcRenderer.invoke('tools:get-settings'),
     setEnabled: (tool: string, enabled: boolean) => ipcRenderer.invoke('tools:set-enabled', tool, enabled),
     getEnabled: () => ipcRenderer.invoke('tools:get-enabled'),
+    getBypass: () => ipcRenderer.invoke('tools:get-bypass'),
+    setBypass: (enabled: boolean) => ipcRenderer.invoke('tools:set-bypass', enabled),
   },
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),
@@ -207,9 +211,36 @@ const api: LionClawAPI = {
       value: string,
     ) => ipcRenderer.invoke('vault:register-and-set', entry, value),
   },
+  higgsfield: {
+    authStatus: () => ipcRenderer.invoke('higgsfield:auth-status'),
+    connect: (options?: { force?: boolean }) => ipcRenderer.invoke('higgsfield:connect', options),
+    disconnect: () => ipcRenderer.invoke('higgsfield:disconnect'),
+  },
   provider: {
     testConnection: (providerName: string, baseUrl: string, apiKeyRef: string) =>
       ipcRenderer.invoke('provider:test-connection', providerName, baseUrl, apiKeyRef),
+    testOpenAiCompatible: (payload: {
+      baseUrl: string;
+      apiKey: string;
+      preset?: string;
+    }) => ipcRenderer.invoke('provider:test-openai-compatible', payload),
+    // SPEC-001 §15 / S12: orchestrator provider lifecycle.
+    listStatuses: () => ipcRenderer.invoke('provider:list-statuses'),
+    check: (payload: { runtime: string; provider: string }) =>
+      ipcRenderer.invoke('provider:check', payload),
+    connect: (payload: {
+      provider: string;
+      apiKey?: string;
+      baseUrl?: string;
+      preset?: string;
+    }) => ipcRenderer.invoke('provider:connect', payload),
+    disconnect: (payload: { provider: string }) =>
+      ipcRenderer.invoke('provider:disconnect', payload),
+    // SPEC-003 §7.3 / §8: explicit Vertex Gemini connectivity test bridge.
+    testVertexAi: (payload: {
+      apiKey?: string;
+      model?: string;
+    }) => ipcRenderer.invoke('provider:test-vertex-ai', payload),
   },
   image: {
     generate: (prompt: string, options?: { aspectRatio?: string }) =>
@@ -219,9 +250,22 @@ const api: LionClawAPI = {
   },
   voice: {
     transcribe: (audioBase64: string) => ipcRenderer.invoke('voice:transcribe', audioBase64),
+    getTranscriptionModelStatus: (model: string) =>
+      ipcRenderer.invoke('voice:get-transcription-model-status', model),
+    downloadTranscriptionModel: (model: string) =>
+      ipcRenderer.invoke('voice:download-transcription-model', model),
+    getTranscriptionRuntimeStatus: () =>
+      ipcRenderer.invoke('voice:get-transcription-runtime-status'),
+    installTranscriptionRuntime: () =>
+      ipcRenderer.invoke('voice:install-transcription-runtime'),
     speak: (text: string, voiceId?: string) => ipcRenderer.invoke('voice:speak', text, voiceId),
+    speakLive: (text: string) => ipcRenderer.invoke('voice:speak-live', text),
+    speakCartesia: (text: string, voiceId?: string) =>
+      ipcRenderer.invoke('voice:speak-cartesia', text, voiceId),
     readAudioFile: (path: string) => ipcRenderer.invoke('voice:read-audio-file', path),
     listVoices: () => ipcRenderer.invoke('voice:list-voices'),
+    listCartesiaVoices: (options?: { q?: string; language?: string; limit?: number }) =>
+      ipcRenderer.invoke('voice:list-cartesia-voices', options),
   },
   channels: {
     list: () => ipcRenderer.invoke('channels:list'),
@@ -458,7 +502,7 @@ const api: LionClawAPI = {
     getSecurityAgentStatus: (projectId: string) =>
       ipcRenderer.invoke('pipeline:get-security-agent-status', projectId),
     getAuditAgentsState: (projectId: string) =>
-      ipcRenderer.invoke('pipeline:get-audit-agents-state', projectId) as Promise<{ agents: Array<{ agentId: string; agentName: string; status: string; findingsCount?: number; costUsd: number; durationMs: number; model: string | null; startedAt?: string | null; completedAt?: string | null; toolCallsCount: number }> } | { error: string }>,
+      ipcRenderer.invoke('pipeline:get-audit-agents-state', projectId) as Promise<{ agents: Array<{ agentId: string; agentName: string; status: string; findingsCount?: number; costUsd: number; durationMs: number; model: string | null; runtime: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | null; startedAt?: string | null; completedAt?: string | null; filesAnalyzed: number; additionalFilesAfterStart: number; toolCallsCount: number }> } | { error: string }>,
     deleteProject: (projectId: string) =>
       ipcRenderer.invoke('pipeline:delete-project', projectId),
     listProjects: () =>
@@ -616,6 +660,61 @@ const api: LionClawAPI = {
       ipcRenderer.on('codex:windows-prep-skipped', wrapped);
       return () => ipcRenderer.removeListener('codex:windows-prep-skipped', wrapped);
     },
+  },
+  openDesign: {
+    preflight: (projectId: string) => ipcRenderer.invoke('open-design:preflight', projectId),
+    setup: (projectId: string, config: Record<string, unknown>) => ipcRenderer.invoke('open-design:setup', projectId, config),
+    start: (projectId: string) => ipcRenderer.invoke('open-design:start', projectId),
+    stop: (projectId: string) => ipcRenderer.invoke('open-design:stop', projectId),
+    restart: (projectId: string) => ipcRenderer.invoke('open-design:restart', projectId),
+    status: (projectId: string) => ipcRenderer.invoke('open-design:status', projectId),
+    buildInitialPrompt: (projectId: string) => ipcRenderer.invoke('open-design:build-initial-prompt', projectId),
+    injectInitialPrompt: (projectId: string) => ipcRenderer.invoke('open-design:inject-initial-prompt', projectId),
+    snapshot: (projectId: string) => ipcRenderer.invoke('open-design:snapshot', projectId),
+    // Sprint 4 (SPEC L858-869): `openDesign.lock` REMOVIDO do preload publico.
+    // Lock e interno do PipelineEngine. Renderer/DevTools nao podem bypassar.
+    // Use `window.lionclaw.pipeline.approve(projectId, { action: 'lock-and-continue' })`
+    // na fase 4 do pipeline development-v2.
+    getLockedSnapshot: (projectId: string) => ipcRenderer.invoke('open-design:get-locked-snapshot', projectId),
+    readLockedHtml: (projectId: string) => ipcRenderer.invoke('open-design:read-locked-html', projectId),
+    destructiveUnlock: (projectId: string, confirmation: string) =>
+      ipcRenderer.invoke('open-design:destructive-unlock', projectId, confirmation),
+    openArtifact: (projectId: string) => ipcRenderer.invoke('open-design:open-artifact', projectId),
+    // Sprint 3: WebContentsView bridge
+    setViewBounds: (bounds: { x: number; y: number; width: number; height: number }) =>
+      ipcRenderer.invoke('open-design:set-view-bounds', bounds),
+    showView: (url: string, bounds: { x: number; y: number; width: number; height: number }) =>
+      ipcRenderer.invoke('open-design:show-view', url, bounds),
+    hideView: () => ipcRenderer.invoke('open-design:hide-view'),
+    // Sprint 1: boot installer (global)
+    bootInstallStatus: () => ipcRenderer.invoke('open-design:boot-install-status'),
+    bootInstallRetry: () => ipcRenderer.invoke('open-design:boot-install-retry'),
+    // Sprint 2 (SPEC L591-737): session config + bootstrap.
+    getSessionConfig: (projectId: string) =>
+      ipcRenderer.invoke('open-design:get-session-config', projectId),
+    setSessionConfig: (
+      projectId: string,
+      cfg: import('../../src/types/open-design').OpenDesignSessionConfig,
+    ) => ipcRenderer.invoke('open-design:set-session-config', projectId, cfg),
+    ensureSession: (projectId: string) =>
+      ipcRenderer.invoke('open-design:ensure-session', projectId),
+    onBootInstallStream: (handler: (event: import('../../src/types/open-design').BootInstallStreamEvent) => void): (() => void) => {
+      const wrapped = (_event: unknown, payload: unknown): void => {
+        handler(payload as import('../../src/types/open-design').BootInstallStreamEvent);
+      };
+      ipcRenderer.on('open-design:boot-install-stream', wrapped);
+      return (): void => { ipcRenderer.removeListener('open-design:boot-install-stream', wrapped); };
+    },
+    onBootstrapProgress: (handler: (event: import('../../src/types/open-design').OpenDesignBootstrapProgressEvent) => void): (() => void) => {
+      const wrapped = (_event: unknown, payload: unknown): void => {
+        handler(payload as import('../../src/types/open-design').OpenDesignBootstrapProgressEvent);
+      };
+      ipcRenderer.on('open-design:bootstrap-progress', wrapped);
+      return (): void => { ipcRenderer.removeListener('open-design:bootstrap-progress', wrapped); };
+    },
+  },
+  pricing: {
+    calculate: (input) => ipcRenderer.invoke('pricing:calculate', input),
   },
 };
 

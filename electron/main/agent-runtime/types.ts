@@ -90,6 +90,23 @@ export interface AgentExecutionResult {
     apiRequests: number;
     costUsd: number;
     durationMs: number;
+    /**
+     * SPEC-005: whether the cost estimate is reliable.
+     * Absent = treat as 'known' (all existing executors omit this field).
+     * Set to 'unknown' by new external executors when pricing is unavailable.
+     */
+    costStatus?: 'known' | 'unknown';
+    /**
+     * SPEC-005: whether the provider reported token usage in the response.
+     * Absent = treat as 'reported'. Set to 'not_reported' when the provider
+     * omits the usage field (cost cannot be computed in that case).
+     */
+    tokenStatus?: 'reported' | 'not_reported';
+    /**
+     * SPEC-005: machine-readable reason why costStatus is 'unknown'.
+     * Undefined when costStatus is 'known'.
+     */
+    costUnknownReason?: 'unknown-pricing' | 'no-usage-reported';
   };
   model: string;
   runtime: AgentConfig['runtime'];
@@ -112,12 +129,19 @@ export interface AgentExecutionResult {
   /**
    * SPEC-codex-windows-fix.md Camada 4: telemetria namespaced por runtime.
    * Mantido opcional pra nao poluir resultados de runtimes que nao tem o conceito.
+   *
+   * SPEC-006 Sprint 2: adicionado `costEstimationKind` (campo opcional aditivo).
+   * Preenchido apenas por runtimes de assinatura (minimax-tp) para sinalizar que
+   * o costUsd e uma estimativa equivalente pay-as-you-go, nao cobranca direta.
+   * Demais executors (cloud/codex/local/external/zai) deixam undefined.
    */
   metadata?: {
     codex?: {
       applyPatchFailures?: number;
       applyPatchFailureSamples?: Array<{ source: string; text: string; ts: number }>;
     };
+    /** SPEC-006: marca custo como estimativa equivalente PAYG (subscription runtimes). */
+    costEstimationKind?: 'subscription-equivalent-payg';
   };
 }
 

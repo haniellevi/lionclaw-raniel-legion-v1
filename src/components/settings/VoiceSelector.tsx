@@ -51,8 +51,9 @@ export function VoiceSelector({ selectedVoiceId, onSelect }: VoiceSelectorProps)
 
     setPlayingId(voice.voice_id);
     window.lionclaw.voice.speak('Ola! Eu sou uma voz da ElevenLabs. Prazer em conhecer voce!', voice.voice_id)
-      .then(audioBase64 => {
-        const audio = new Audio(`data:audio/mpeg;base64,${audioBase64}`);
+      .then(result => {
+        const mimeType = result.format === 'opus' ? 'audio/ogg' : 'audio/mpeg';
+        const audio = new Audio(`data:${mimeType};base64,${result.base64}`);
         audio.onended = () => setPlayingId(null);
         audio.play().catch(() => setPlayingId(null));
         setAudioRef(audio);
@@ -79,7 +80,7 @@ export function VoiceSelector({ selectedVoiceId, onSelect }: VoiceSelectorProps)
 
   return (
     <div className="space-y-1.5 max-h-64 overflow-y-auto">
-      <p className="text-xs text-zinc-500 mb-2">Voz padrao para respostas</p>
+      <p className="text-xs text-zinc-500 mb-2">Voz padrao</p>
       {voices.map(voice => (
         <div
           key={voice.voice_id}

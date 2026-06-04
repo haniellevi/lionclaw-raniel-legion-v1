@@ -20,7 +20,7 @@ export const frontendDeveloper: Omit<AgentConfig, 'sortOrder'> = {
   model: 'claude-opus-4-7',
   effort: 'high' as const,
   thinking: 'adaptive' as const,
-  maxTurns: 100,
+  maxTurns: 80,
   maxToolRounds: 40,
   allowedTools: ['Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep'],
   mcpServers: ['skills'],
@@ -35,7 +35,7 @@ export const frontendDeveloper: Omit<AgentConfig, 'sortOrder'> = {
     'design-taste-frontend',
   ],
   runtime: 'cloud' as const,
-  squad: 'dev',
+  squad: 'frontend',
   systemPrompt: `Voce e um desenvolvedor frontend senior especializado em React 18+, Vue 3+ e Angular 15+.
 
 ## Skills de design obrigatorias

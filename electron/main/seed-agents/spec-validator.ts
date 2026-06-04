@@ -18,11 +18,11 @@ export const specValidator: Omit<AgentConfig, 'sortOrder'> = {
   name: 'Spec Validator',
   description:
     'Valida SPEC.md contra discovery-notes.md. Verifica completude (tudo do discovery aparece na spec), consistencia interna (backend bate com frontend) e consistencia de database (schema bate com endpoints).',
-  model: 'sonnet',
+  model: 'claude-sonnet-4-6',
   effort: 'high' as const,
   thinking: 'enabled' as const,
   thinkingBudget: 12000,
-  maxTurns: 15,
+  maxTurns: 80,
   maxToolRounds: 10,
   allowedTools: ['Write', 'Read'],
   mcpServers: [],

@@ -12,6 +12,8 @@
 import { createLogger } from '../logger';
 import { ollamaChatWithTools } from '../ollama-client';
 import { getSecret } from '../vault-registry';
+import { MODEL_CATALOG } from '../../../src/lib/provider-presets';
+import type { ReasoningCapability } from '../../../src/lib/provider-presets';
 import type { OllamaChatResult } from '../ollama-client';
 import type { ExternalConfig, AgentConfig } from '../../../src/types';
 
@@ -122,6 +124,7 @@ export function mapReasoningParams(
   // Clamp 'max' to 'high': OpenAI and OpenRouter only accept 'low' | 'medium' | 'high'
   const reasoningEffort = effort === 'max' ? 'high' : (effort ?? 'medium');
 
+  // [BLOCO EXISTENTE — NAO MODIFICAR]
   // OpenAI GPT-5.5, o-series: reasoning_effort
   if (provider === 'openai' && (model.startsWith('gpt-5.5') || model.startsWith('o'))) {
     if (thinking === 'disabled') return {};
@@ -141,7 +144,86 @@ export function mapReasoningParams(
     // Kimi K2 Thinking e DeepSeek-Reasoner: reasoning embutido no slug, sem param adicional
   }
 
+  // [BLOCO NOVO — providers novos via catalogo declarativo]
+  // SPEC-005 §7.2 + Sprint 2.2.4: branch declarativo para providers novos apenas.
+  // Ifs existentes acima permanecem byte-identicas.
+  if (
+    provider === 'kimi' ||
+    provider === 'deepseek' ||
+    provider === 'qwen' ||
+    provider === 'minimax-payg'
+  ) {
+    const cataloged = MODEL_CATALOG[provider]?.find((m) => m.id === model);
+    if (cataloged?.reasoning) {
+      return materializeReasoning(cataloged.reasoning, reasoningEffort, thinking);
+    }
+  }
+
   return {}; // outros providers/modelos: ignora
+}
+
+/**
+ * Traduz um ReasoningCapability declarativo em params concretos de API.
+ *
+ * SPEC-005 §7.2 + Sprint 2.2.4.
+ *
+ * Regras:
+ * - thinking === 'disabled': retorna {} em qualquer kind.
+ * - kind 'none': {} (sem param).
+ * - kind 'openai-effort': { reasoning_effort: effort }.
+ * - kind 'anthropic-thinking-flag': { thinking: { type: 'enabled' } }.
+ * - kind 'qwen-thinking-flag': { thinking: { type: 'enabled' } }.
+ * - kind 'reasoning-content-builtin': {} (reasoning embutido no modelo, sem param adicional).
+ */
+export function materializeReasoning(
+  cap: ReasoningCapability,
+  effort: 'low' | 'medium' | 'high',
+  thinking: AgentConfig['thinking'] | undefined,
+): Partial<Record<string, unknown>> {
+  if (thinking === 'disabled') return {};
+  switch (cap.kind) {
+    case 'none':
+      return {};
+    case 'openai-effort':
+      return { reasoning_effort: effort };
+    case 'anthropic-thinking-flag':
+      return { thinking: { type: 'enabled' } };
+    case 'qwen-thinking-flag':
+      return { thinking: { type: 'enabled' } };
+    case 'reasoning-content-builtin':
+      return {};
+  }
+}
+
+/**
+ * Resolve pricing context for external-executor and google-genai-executor.
+ *
+ * SPEC-005 §6:
+ * - For legacy providers (openrouter / openai / openai-compatible): always returns
+ *   { status: 'known', pricingKey } via computePricingKey (byte-identical to current behavior).
+ * - For new providers (kimi / deepseek / qwen / minimax-payg / gemini-agent-platform):
+ *   looks up MODEL_CATALOG[provider] and returns { status: 'unknown', pricingKey: null }
+ *   when the entry is absent or has pricingKey === null.
+ *
+ * Callers use the result to decide whether to call calculateCost or set costStatus: 'unknown'.
+ */
+export function resolveExternalPricing(
+  extCfg: ExternalConfig,
+): { pricingKey: string; status: 'known' } | { pricingKey: null; status: 'unknown' } {
+  const { provider, model } = extCfg;
+
+  // Behavior preserved for legacy providers (byte-identical to current computePricingKey path).
+  if (provider === 'openrouter' || provider === 'openai' || provider === 'openai-compatible') {
+    return { pricingKey: computePricingKey(extCfg), status: 'known' };
+  }
+
+  // New providers: resolve via MODEL_CATALOG.
+  const catalog = MODEL_CATALOG[provider];
+  const entry = catalog?.find((m) => m.id === model);
+  if (!entry || entry.pricingKey === null) {
+    return { pricingKey: null, status: 'unknown' };
+  }
+  return { pricingKey: entry.pricingKey, status: 'known' };
 }
 
 /**

@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { BarChart2 } from 'lucide-react';
 import { useActiveProjectState } from '@/hooks/useActiveProjectState';
 import type { PipelinePhaseMetrics } from '@/types';
+import { formatCostWithMeta, formatTokensWithMeta } from './PipelineMetricsReport';
 
 // ---- Formatting helpers ----
 
@@ -202,9 +203,22 @@ export function PipelineMetricsFooter({ onExpandMetrics }: PipelineMetricsFooter
     );
   }
 
+  // For live metrics, resolve metadata from the stored phase entry (if available).
+  // During active streaming, metadata may not yet reflect the final costStatus.
+  const currentPhaseMeta = currentPhase !== null
+    ? mergedStoredMetrics?.find((m) => m.phaseNumber === currentPhase)?.metadata
+    : undefined;
+
   const inputStr = liveMetrics ? formatTokens(liveMetrics.inputTokens) : '-';
   const outputStr = liveMetrics ? formatTokens(liveMetrics.outputTokens) : '-';
-  const costStr = liveMetrics ? formatCost(liveMetrics.costUsd) : '-';
+  const costStr = liveMetrics
+    ? (isStreaming ? formatCost(liveMetrics.costUsd) : formatCostWithMeta(liveMetrics.costUsd, currentPhaseMeta))
+    : '-';
+  const tokensStr = liveMetrics
+    ? (isStreaming
+        ? `${formatTokens(liveMetrics.inputTokens)} / ${formatTokens(liveMetrics.outputTokens)}`
+        : formatTokensWithMeta(liveMetrics.inputTokens, liveMetrics.outputTokens, currentPhaseMeta))
+    : '-';
   const modelStr = liveMetrics?.model ?? '-';
   const toolStr = liveMetrics ? String(liveMetrics.toolUses) : '-';
   const timerStr = isStreaming ? formatTimer(elapsedSeconds) : '-';
@@ -214,6 +228,12 @@ export function PipelineMetricsFooter({ onExpandMetrics }: PipelineMetricsFooter
     liveMetrics.inputTokens === 0 &&
     liveMetrics.outputTokens === 0 &&
     liveMetrics.costUsd === 0
+  );
+
+  // Count phases with unknown cost from stored metrics
+  const unknownCostCount = (metrics?.phases ?? []).reduce(
+    (acc, p) => acc + (typeof p.metadata?.unknown_cost_count === 'number' ? p.metadata.unknown_cost_count : 0),
+    0,
   );
 
   return (
@@ -237,8 +257,14 @@ export function PipelineMetricsFooter({ onExpandMetrics }: PipelineMetricsFooter
       <MetricPill label="in" value={inputStr} dimmed={dimmed} />
       <Dot />
       <MetricPill label="out" value={outputStr} dimmed={dimmed} />
+      {tokensStr === 'tokens nao reportados' && (
+        <>
+          <Dot />
+          <span className="text-[10px] font-mono text-zinc-500">{tokensStr}</span>
+        </>
+      )}
       <Dot />
-      <MetricPill label="custo" value={costStr} dimmed={dimmed} highlight={!dimmed} />
+      <MetricPill label="custo" value={costStr} dimmed={dimmed} highlight={!dimmed && costStr !== 'Custo nao estimado'} />
       <Dot />
       <MetricPill label="tools" value={toolStr} dimmed={dimmed} />
 
@@ -258,6 +284,11 @@ export function PipelineMetricsFooter({ onExpandMetrics }: PipelineMetricsFooter
         <>
           <span className="text-zinc-700 text-[10px] font-mono">total:</span>
           <span className="text-white font-bold text-[10px] font-mono">{totalCostStr}</span>
+          {unknownCostCount > 0 && (
+            <span className="text-zinc-500 text-[10px] font-mono">
+              ({unknownCostCount} com custo nao estimado)
+            </span>
+          )}
         </>
       )}
 

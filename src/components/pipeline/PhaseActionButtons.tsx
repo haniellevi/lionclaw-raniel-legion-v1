@@ -33,10 +33,12 @@ function FeedbackInput({ value, onChange, placeholder }: FeedbackInputProps) {
 // ---- Phases that use Aprovar (conversational phases across pipelines) ----
 // Dev pipeline conversations: 1, 3, 5, 6, 7, 8, 9, 10, 12
 // Security pipeline conversations: 4, 5, 7, 9
-// Union below; including phase 4 is harmless for dev (it is auto and never sets
-// awaitingUser=true, so the button stays hidden there).
-// The 'awaiting-dev-confirmation' status renders DevConfirmationButtons instead when triggered.
-const APPROVAL_PHASES = new Set([1, 3, 4, 5, 6, 7, 8, 9, 10, 12]);
+// Architecture-review conversations: 2, 4, 6, 7, 9
+// Development-v2 conversations: 1, 3, 5, 8, 9, 10, 11, 13, 15
+// Union below — incluir uma fase que outro pipeline usa como auto/loop eh
+// inofensivo: a fase auto/loop nunca seta awaitingUser=true entao o botao
+// fica escondido naturalmente.
+const APPROVAL_PHASES = new Set([1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
 
 // ---- Approval button ----
 
@@ -276,7 +278,7 @@ export function PhaseActionButtons({
     );
   }
 
-  // ---- Conversational phases (1, 3, 5-10) — Aprovar ----
+  // ---- Conversational phases — Aprovar ----
   // Show Approve button whenever the agent is not streaming and there is at least
   // one assistant message. The [PHASE_COMPLETE] marker (agentCompleted) is no
   // longer a hard gate — it is used only for the hint text.

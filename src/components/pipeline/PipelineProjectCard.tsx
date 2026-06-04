@@ -11,10 +11,11 @@ import { usePipelineStore } from '@/stores/pipeline-store';
 // each project, without having to open them.
 
 const PIPELINE_TYPE_BADGE: Record<PipelineType, { label: string; color: string }> = {
-  development:           { label: 'DEV',      color: 'bg-blue-500/15 text-blue-300 border border-blue-500/30' },
-  security:              { label: 'SEC',      color: 'bg-red-500/15 text-red-300 border border-red-500/30' },
-  feature:               { label: 'FEAT',     color: 'bg-purple-500/15 text-purple-300 border border-purple-500/30' },
-  'architecture-review': { label: 'ARCH',     color: 'bg-amber-500/15 text-amber-300 border border-amber-500/30' },
+  development:            { label: 'DEV',      color: 'bg-blue-500/15 text-blue-300 border border-blue-500/30' },
+  'development-v2':       { label: 'DEV 2.0',  color: 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30' },
+  security:               { label: 'SEC',      color: 'bg-red-500/15 text-red-300 border border-red-500/30' },
+  feature:                { label: 'FEAT',     color: 'bg-purple-500/15 text-purple-300 border border-purple-500/30' },
+  'architecture-review':  { label: 'ARCH',     color: 'bg-amber-500/15 text-amber-300 border border-amber-500/30' },
 };
 
 // ---- Phase name helper ----

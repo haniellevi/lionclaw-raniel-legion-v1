@@ -255,6 +255,388 @@ exports[`IPC channel payload snapshots > harness:agent-stream > NESTED shape —
 }
 `;
 
+exports[`IPC channel payload snapshots > open-design channels (registry) > boot install status shape (failed) 1`] = `
+{
+  "error": "pnpm install exited with code 1",
+  "failedAt": "2026-05-11T10:05:00.000Z",
+  "kind": "failed",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > boot install status shape (installing) 1`] = `
+{
+  "kind": "installing",
+  "runner": "corepack",
+  "startedAt": "2026-05-11T10:00:00.000Z",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > boot install status shape (ready) 1`] = `
+{
+  "finishedAt": "2026-05-11T10:05:00.000Z",
+  "kind": "ready",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > boot install stream event shapes 1`] = `
+[
+  {
+    "kind": "start",
+    "runner": "corepack",
+  },
+  {
+    "chunk": "Progress: resolved 1234/2000
+",
+    "kind": "stdout",
+  },
+  {
+    "chunk": " WARN deprecated
+",
+    "kind": "stderr",
+  },
+  {
+    "code": 0,
+    "kind": "exit",
+    "signal": null,
+  },
+  {
+    "kind": "error",
+    "message": "spawn ENOENT",
+  },
+]
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > build-initial-prompt error response shape 1`] = `
+{
+  "error": "Discovery file not found: /path/discovery.md",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > build-initial-prompt ok response shape 1`] = `
+{
+  "ok": true,
+  "prompt": "## Prompt
+...",
+  "promptPath": "/projects/demo/.lionclaw/runs/run-abc/open-design/input/open-design-initial-prompt.md",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > destructive-unlock invalid confirmation error shape (Sprint 5) 1`] = `
+{
+  "error": "invalid-confirmation",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > destructive-unlock ok response shape (Sprint 5 — 16th channel) 1`] = `
+{
+  "archivePath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/revisions/rev-1715000000000-abc123",
+  "designRevisionId": "rev-1715000000000-abc123",
+  "ok": true,
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > ensure-session error response shape (Sprint 2) 1`] = `
+{
+  "error": "boot install not ready (kind=installing); aguarde o motor de design concluir a preparacao",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > ensure-session ok response shape (Sprint 2 — BootstrapResult) 1`] = `
+{
+  "bootstrappedAt": "2026-05-11T10:00:00.000Z",
+  "conversationId": "conv_xyz",
+  "initialPromptHash": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+  "initialPromptSentAt": "2026-05-11T10:00:00.000Z",
+  "openDesignProjectId": "lionclaw-runabc",
+  "webUrl": "http://127.0.0.1:5175/projects/lionclaw-runabc?host=lionclaw&locale=pt-BR",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > get-locked-snapshot not-locked error shape (Sprint 5) 1`] = `
+{
+  "error": "not-locked",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > get-locked-snapshot ok response shape (Sprint 5) 1`] = `
+{
+  "lockedAt": "2026-05-10T00:00:00.000Z",
+  "ok": true,
+  "paths": {
+    "artifactHtmlPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/artifact/index.html",
+    "contractPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-contract.json",
+    "manifestPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/manifest.json",
+    "snapshotDir": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest",
+  },
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > inject-initial-prompt clipboard mode response shape 1`] = `
+{
+  "mode": "clipboard",
+  "ok": true,
+  "prompt": "## Prompt
+...",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > lock error response shape (Sprint 5) 1`] = `
+{
+  "error": "snapshot failed: Could not obtain artifact",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > lock ok response shape (Sprint 4 — internal lock(), now with 6 paths) 1`] = `
+{
+  "artifactHtmlPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/artifact/index.html",
+  "briefPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-brief.md",
+  "contractPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-contract.json",
+  "lockReportPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-lock-report.md",
+  "lockedAt": "2026-05-10T00:00:00.000Z",
+  "manifestPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/manifest.json",
+  "ok": true,
+  "reportPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-lock-report.md",
+  "snapshotDir": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > lock rejected response shape (Sprint 4 — internal lock()) 1`] = `
+{
+  "lockReportPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-lock-report.md",
+  "ok": false,
+  "report": {
+    "ok": false,
+    "problems": [
+      {
+        "hint": "O design tentou criar/exigir "nova tela", que viola a regra pos-lock. Remova no Open Design ou cancele este run.",
+        "item": "Tela "Relatorios" (screen-reports)",
+        "rule": "10.2.3",
+      },
+    ],
+  },
+  "reportPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-lock-report.md",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > open-artifact not-locked error shape 1`] = `
+{
+  "error": "not-locked",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > open-artifact ok response shape 1`] = `
+{
+  "htmlPath": "/projects/demo/.lionclaw/runs/run-abc/open-design/snapshots/latest/artifact/index.html",
+  "ok": true,
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > open-design:lock public IPC handler returns fixed error (Sprint 4) 1`] = `
+{
+  "error": "Use pipeline:approve na fase 4; open-design:lock e interno do PipelineEngine",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > pipeline:phase-changed destructive-unlock restarted payload shape (Sprint 5) 1`] = `
+{
+  "awaitingUser": true,
+  "metadata": {
+    "archivePath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/revisions/rev-1715000000000-abc123",
+    "designRevisionId": "rev-1715000000000-abc123",
+    "designRevisionRestarted": true,
+  },
+  "phase": 4,
+  "phaseName": "Open Design Studio",
+  "projectId": "proj_dev_v2",
+  "status": "running",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > pipeline:phase-changed lock rejected payload shape (Sprint 5) 1`] = `
+{
+  "awaitingUser": true,
+  "metadata": {
+    "openDesignLockRejected": true,
+    "rejectedLockPhase": 5,
+    "reportPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-lock-report.md",
+  },
+  "phase": 4,
+  "phaseName": "Open Design Studio",
+  "projectId": "proj_dev_v2",
+  "status": "running",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > preflight result shape (deps-missing) 1`] = `
+{
+  "ok": false,
+  "reason": "node_modules ausente no vendor. boot-installer cuida disso em background.",
+  "status": "deps-missing",
+  "vendorRoot": "/app/vendor/open-design",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > preflight result shape (ready) 1`] = `
+{
+  "ok": true,
+  "status": "ready",
+  "vendorRoot": "/app/vendor/open-design",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > preflight result shape (vendor-missing) 1`] = `
+{
+  "ok": false,
+  "reason": "vendor/open-design ausente em /app/vendor/open-design. Rode \`git status\` e recupere o vendor.",
+  "status": "vendor-missing",
+  "vendorRoot": "/app/vendor/open-design",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > session config shape (Sprint 2) 1`] = `
+{
+  "agentId": "claude",
+  "configuredAt": "2026-05-11T00:00:00.000Z",
+  "designSystemId": "lc-default",
+  "locale": "pt-BR",
+  "mcpServerIds": [],
+  "memoryEnabled": false,
+  "model": "claude-opus-4-7",
+  "reasoning": "high",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > set-session-config error response shape (Sprint 2 — secret policy) 1`] = `
+{
+  "error": "OpenDesignSessionConfig: chave proibida em "apiKey". Nomes contendo "token"/"apiKey" ou terminando em "key" sao bloqueados (use o Vault do LionClaw ou .od/media-config.json para credenciais).",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > set-session-config ok response shape (Sprint 2) 1`] = `
+{
+  "ok": true,
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > snapshot error response shape 1`] = `
+{
+  "error": "Could not obtain artifact: OD daemon unavailable and no filesystem artifact found",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > snapshot ok response shape 1`] = `
+{
+  "hashes": {
+    "contractSha256": "def456cafebabe",
+    "htmlSha256": "abc123deadbeef",
+  },
+  "ok": true,
+  "paths": {
+    "artifactHtmlPath": "/projects/demo/.lionclaw/runs/run-abc/open-design/snapshots/latest/artifact/index.html",
+    "contractPath": "/projects/demo/.lionclaw/runs/run-abc/open-design/snapshots/latest/design-contract.json",
+    "manifestPath": "/projects/demo/.lionclaw/runs/run-abc/open-design/snapshots/latest/manifest.json",
+    "snapshotDir": "/projects/demo/.lionclaw/runs/run-abc/open-design/snapshots/latest",
+  },
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > start result shape (error) 1`] = `
+{
+  "error": "Open Design daemon did not become healthy in time",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > start result shape (ok) 1`] = `
+{
+  "daemonUrl": "http://127.0.0.1:7457",
+  "ok": true,
+  "webUrl": "http://127.0.0.1:5175",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > status result shape (running) 1`] = `
+{
+  "daemonPort": 7457,
+  "daemonUrl": "http://127.0.0.1:7457",
+  "running": true,
+  "webPort": 5175,
+  "webUrl": "http://127.0.0.1:5175",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > status result shape (stopped) 1`] = `
+{
+  "daemonPort": null,
+  "daemonUrl": null,
+  "running": false,
+  "webPort": null,
+  "webUrl": null,
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design view bridge > hide-view error response 1`] = `
+{
+  "error": "Error: webview module not loaded",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design view bridge > hide-view ok response 1`] = `
+{
+  "ok": true,
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design view bridge > set-view-bounds error response 1`] = `
+{
+  "error": "Error: webview module not loaded",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design view bridge > set-view-bounds ok response 1`] = `
+{
+  "ok": true,
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design view bridge > set-view-bounds request shape (bounds only) 1`] = `
+{
+  "height": 800,
+  "width": 1200,
+  "x": 240,
+  "y": 48,
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design view bridge > show-view error response (module error) 1`] = `
+{
+  "error": "Error: webview module not loaded",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design view bridge > show-view error response (no-main-window) 1`] = `
+{
+  "error": "no-main-window",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design view bridge > show-view ok response 1`] = `
+{
+  "ok": true,
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design view bridge > show-view request shape (url + bounds) 1`] = `
+{
+  "bounds": {
+    "height": 800,
+    "width": 1200,
+    "x": 240,
+    "y": 48,
+  },
+  "url": "http://127.0.0.1:5175",
+}
+`;
+
 exports[`IPC channel payload snapshots > pipeline:audit-agent-progress > completed progress (with findings) 1`] = `
 {
   "additionalFilesAfterStart": 5,
@@ -478,5 +860,67 @@ exports[`IPC channel payload snapshots > pipeline:stream > tool_call chunk from 
   "projectId": "proj_456",
   "tool": "Grep",
   "type": "tool_call",
+}
+`;
+
+exports[`IPC channel payload snapshots > pricing:calculate > request shape — claude sonnet 1`] = `
+{
+  "cacheCreationTokens": 0,
+  "cacheReadTokens": 800,
+  "inputTokens": 12500,
+  "model": "claude-sonnet-4-6",
+  "outputTokens": 3200,
+  "provider": "anthropic",
+  "runtime": "claude-sdk",
+}
+`;
+
+exports[`IPC channel payload snapshots > pricing:calculate > request shape — local ollama 1`] = `
+{
+  "inputTokens": 5000,
+  "model": "llama3:8b",
+  "outputTokens": 800,
+  "provider": "ollama",
+  "runtime": "lion-sdk",
+}
+`;
+
+exports[`IPC channel payload snapshots > pricing:calculate > request shape — openai-compat custom (sem pricing) 1`] = `
+{
+  "inputTokens": 8000,
+  "model": "my-private-model",
+  "outputTokens": 1500,
+  "presetId": "custom",
+  "provider": "openai-compatible",
+  "runtime": "lion-sdk",
+}
+`;
+
+exports[`IPC channel payload snapshots > pricing:calculate > request shape — openai-compat preset kimi 1`] = `
+{
+  "inputTokens": 8000,
+  "model": "moonshot-v1-32k",
+  "outputTokens": 1500,
+  "presetId": "kimi",
+  "provider": "openai-compatible",
+  "runtime": "lion-sdk",
+}
+`;
+
+exports[`IPC channel payload snapshots > pricing:calculate > response shape — custo positivo 1`] = `
+{
+  "costUsd": 0.01234,
+}
+`;
+
+exports[`IPC channel payload snapshots > pricing:calculate > response shape — custom sem pricing (costUsd null) 1`] = `
+{
+  "costUsd": null,
+}
+`;
+
+exports[`IPC channel payload snapshots > pricing:calculate > response shape — local provider (costUsd 0) 1`] = `
+{
+  "costUsd": 0,
 }
 `;

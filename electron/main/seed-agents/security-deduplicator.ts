@@ -18,7 +18,7 @@ export const securityDeduplicator: Omit<AgentConfig, 'sortOrder'> = {
   effort: 'medium' as const,
   thinking: 'enabled' as const,
   thinkingBudget: 6000,
-  maxTurns: 10,
+  maxTurns: 80,
   maxToolRounds: 8,
   allowedTools: ['Read', 'Write', 'Edit'],
   mcpServers: [],

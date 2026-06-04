@@ -8,7 +8,7 @@ import { setActiveAgentId } from './knowledge-state';
 import { extractAndProcessOnboardingData } from './onboarding';
 import { calculateCost } from './pricing';
 import { getApiKey, getSecret } from './secrets-vault';
-import { createPermissionGuard } from './permission-guard';
+import { createPermissionGuard, GUARD_GATED_TOOLS } from './permission-guard';
 import { getMCPConfigForAgent } from './mcp-manager';
 import { resolveAgentQueryConfig } from './agent-config-resolver';
 import { getDisabledSDKMcps } from './mcp-discovery';
@@ -23,6 +23,26 @@ import crypto from 'crypto';
 import type { StreamChunk, AuditEntry, AgentConfig, ArtifactData } from '../../src/types';
 import { ensureInitialSessionTitle, generateSessionTitle } from './title-generator';
 import { messageQueue } from './message-queue';
+import { resolveOrchestratorSelection, type OrchestratorSelection } from './orchestrator-selection';
+import {
+  executeClaudeCompatSdkQuery,
+  isClaudeCompatQueryActive,
+  resetClaudeCompatSdkSessionState,
+  stopClaudeCompatQuery,
+} from './claude-compat-sdk';
+import {
+  executeCodexSdkQuery,
+  isCodexSdkQueryActive,
+  resetCodexSdkSessionState,
+  stopCodexSdkQuery,
+} from './codex-sdk';
+import {
+  executeLionSdkQuery,
+  isLionSdkQueryActive,
+  resetLionSdkSessionState,
+  stopLionSdkQuery,
+} from './lion-sdk';
+import { recordCompletedMainChatTurn } from './dreaming-turn-engine';
 
 const logger = createLogger('orchestrator');
 
@@ -50,10 +70,34 @@ const backgroundLane: SdkLane = {
 
 // Serializes background queries so Telegram and scheduler don't overlap
 let backgroundQueueChain: Promise<void> = Promise.resolve();
+let desktopQueueProcessorId = 0;
+const STALE_QUEUE_GRACE_MS = 30_000;
+
+function hasActiveDesktopRuntimeQuery(): boolean {
+  return (
+    desktopLane.currentAbortController !== null ||
+    isClaudeCompatQueryActive() ||
+    isCodexSdkQueryActive() ||
+    isLionSdkQueryActive()
+  );
+}
+
+function abandonDesktopQueueProcessor(reason: string): void {
+  desktopQueueProcessorId++;
+  messageQueue.isProcessing = false;
+  logger.warn({ reason }, 'Desktop message queue processor abandoned');
+}
 
 /** Reset SDK session state for desktop lane. Called by ipc-handlers after clearing session files. */
 export function resetSdkSessionState(): void {
   desktopLane.sdkActiveSessionId = null;
+  resetClaudeCompatSdkSessionState();
+  resetCodexSdkSessionState();
+  resetLionSdkSessionState();
+  messageQueue.clear();
+  if (messageQueue.isProcessing) {
+    abandonDesktopQueueProcessor('reset-sdk-session-state');
+  }
 }
 
 // ---- Message Queue Integration ----
@@ -75,15 +119,29 @@ export function submitMessage(
 
   if (!messageQueue.isProcessing) {
     processQueue(getWindow);
+    return;
+  }
+
+  if (
+    messageQueue.processingDurationMs > STALE_QUEUE_GRACE_MS &&
+    !hasActiveDesktopRuntimeQuery()
+  ) {
+    logger.warn(
+      { queueLength: messageQueue.length, processingDurationMs: messageQueue.processingDurationMs },
+      'Recovering stale desktop message queue processor',
+    );
+    abandonDesktopQueueProcessor('stale-without-active-runtime');
+    processQueue(getWindow);
   }
 }
 
 async function processQueue(getWindow: () => BrowserWindow | null): Promise<void> {
   if (messageQueue.isProcessing) return;
+  const processorId = ++desktopQueueProcessorId;
   messageQueue.isProcessing = true;
 
   try {
-    while (messageQueue.length > 0) {
+    while (desktopQueueProcessorId === processorId && messageQueue.length > 0) {
       const item = messageQueue.dequeue()!;
       logger.info(
         { queueLength: messageQueue.length, message: item.message.substring(0, 80) },
@@ -92,7 +150,9 @@ async function processQueue(getWindow: () => BrowserWindow | null): Promise<void
       await executeQuery(item.message, item.options, getWindow, desktopLane);
     }
   } finally {
-    messageQueue.isProcessing = false;
+    if (desktopQueueProcessorId === processorId) {
+      messageQueue.isProcessing = false;
+    }
   }
 }
 
@@ -140,11 +200,56 @@ export interface QueryOptions {
   }>;
 }
 
+/**
+ * SPEC-001 §8 router. Dispatches the desktop main-chat lane through
+ * resolveOrchestratorSelection to one of four runtime executors:
+ *   - claude-sdk        -> executeClaudeSdkQuery (preserved verbatim from the
+ *                          pre-SPEC executeQuery body; see Rule #1 in §2).
+ *   - claude-compat-sdk -> executeClaudeCompatSdkQuery (S10).
+ *   - codex-sdk         -> executeCodexSdkQuery (S9).
+ *   - lion-sdk          -> executeLionSdkQuery (S11).
+ *
+ * Background lane (Telegram + Scheduler) bypasses the resolver and stays on
+ * the Claude SDK path (Rule #7).
+ */
 export async function executeQuery(
   message: string,
   options: QueryOptions,
   getWindow: () => BrowserWindow | null,
   lane: SdkLane = desktopLane,
+): Promise<void> {
+  if (lane !== desktopLane) {
+    return executeClaudeSdkQuery(message, options, getWindow, lane);
+  }
+
+  let selection: Awaited<ReturnType<typeof resolveOrchestratorSelection>>;
+  try {
+    selection = await resolveOrchestratorSelection({
+      surface: 'main-chat',
+      requestedModel: options.model,
+      agentModel: options.agentId ? getAgent(options.agentId)?.model : undefined,
+    });
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    logger.error({ err }, 'Orchestrator selection failed');
+    sendStream(getWindow, options.silent, { type: 'error', error });
+    return;
+  }
+
+  switch (selection.runtime) {
+    case 'claude-sdk':        return executeClaudeSdkQuery(message, options, getWindow, lane, selection);
+    case 'claude-compat-sdk': return executeClaudeCompatSdkQuery(message, options, getWindow, selection);
+    case 'codex-sdk':         return executeCodexSdkQuery(message, options, getWindow, selection);
+    case 'lion-sdk':          return executeLionSdkQuery(message, options, getWindow, selection);
+  }
+}
+
+export async function executeClaudeSdkQuery(
+  message: string,
+  options: QueryOptions,
+  getWindow: () => BrowserWindow | null,
+  lane: SdkLane = desktopLane,
+  selection?: OrchestratorSelection,
 ): Promise<void> {
   const apiKey = await getApiKey();
   if (!apiKey) {
@@ -200,7 +305,31 @@ export async function executeQuery(
   }
 
   const agent = options.agentId ? getAllAgents().find((a) => a.id === options.agentId) : undefined;
-  const model = agent?.model || options.model || getSetting('default_model') || 'sonnet';
+  const model =
+    agent?.model ||
+    selection?.model ||
+    options.model ||
+    getSetting('default_model') ||
+    'claude-sonnet-4-6';
+
+  // Reasoning effort do orquestrador. Escopo: SOMENTE esta funcao (runtime
+  // claude-sdk) -- compat/codex/lion sao funcoes separadas e nao recebem.
+  // 'high' e o default documentado do SDK (behavior-preserving). 'max' e o
+  // tier mais alto disponivel no 0.2.74.
+  const orchestratorEffort =
+    (getSetting('orchestrator_effort') as 'low' | 'medium' | 'high' | 'max' | undefined) ||
+    'high';
+
+  logger.info(
+    {
+      model,
+      source: selection?.source ?? 'background-lane',
+      agentModel: agent?.model ?? null,
+      orchestratorModel: selection?.model ?? null,
+      lane: lane.name,
+    },
+    'Claude SDK model resolved',
+  );
 
   // Track which agent is active so the knowledge-base MCP subprocess can resolve the agent scope
   if (options.agentId) {
@@ -212,6 +341,7 @@ export async function executeQuery(
   const fullSystemPrompt = buildSystemPrompt(options.agentId, {
     mode: 'full',
     isOnboarding,
+    model,
   });
 
   const permissionGuard = createPermissionGuard(getWindow, { isOnboarding });
@@ -365,6 +495,7 @@ export async function executeQuery(
       options: {
         cwd: lane === backgroundLane ? getBackgroundCwd() : getAgentCwd(isOnboarding),
         model,
+        effort: orchestratorEffort,
         includePartialMessages: true,
         systemPrompt: isOnboarding
           ? fullSystemPrompt
@@ -380,10 +511,18 @@ export async function executeQuery(
               env: { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' },
             }
           : {
-              // Tools come from user settings (configurable in Settings > Ferramentas)
-              allowedTools: getEnabledTools(),
-              permissionMode: 'bypassPermissions' as const,
-              allowDangerouslySkipPermissions: true,
+              // Tools come from user settings (configurable in Settings > Ferramentas).
+              // GUARD_GATED_TOOLS (Bash/Write/Edit) ficam FORA de allowedTools
+              // para serem roteadas ao canUseTool/guard (estar em allowedTools
+              // auto-aprovaria sem consultar o guard). Continuam disponiveis.
+              allowedTools: getEnabledTools().filter((t) => !GUARD_GATED_TOOLS.includes(t)),
+              // permissionMode 'default' (nao bypass): o SDK consulta o
+              // canUseTool/guard para cada tool. O bypass total agora vive
+              // DENTRO do guard (setting permission:bypass), fonte unica de
+              // verdade compartilhada com compat e lion-sdk. Assim o toggle no
+              // menu Permissoes controla a confirmacao de acoes destrutivas
+              // sem precisar pular o guard no nivel do SDK.
+              permissionMode: 'default' as const,
               settingSources: ['project', 'user'],
               canUseTool: (tool: string, input: Record<string, unknown>) => permissionGuard(tool, input),
               agents: agentDefinitions,
@@ -885,6 +1024,7 @@ export async function executeQuery(
         ? JSON.stringify({ artifacts: collectedArtifacts })
         : undefined;
       insertMessage(sessionId, 'assistant', assistantContent, options.agentId, messageMetadata);
+      recordCompletedMainChatTurn(sessionId, getWindow);
     }
 
     // Auto-generate session title (fire and forget)
@@ -964,6 +1104,10 @@ export function stopCurrentQuery(): void {
     desktopLane.currentAbortController.abort();
     desktopLane.currentAbortController = null;
   }
+  stopClaudeCompatQuery();
+  stopCodexSdkQuery();
+  stopLionSdkQuery();
+  abandonDesktopQueueProcessor('stop-current-query');
 }
 
 function sendStream(getWindow: () => BrowserWindow | null, silent: boolean | undefined, chunk: StreamChunk): void {

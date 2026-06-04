@@ -21,11 +21,11 @@ export const architectureDiagnostician: Omit<AgentConfig, 'sortOrder'> = {
   name: 'Architecture Diagnostician',
   description:
     'Fase 3 do pipeline architecture-review: recebe candidato escolhido e prova a friccao com evidencias do codigo. Identifica causa raiz arquitetural, classifica dependencias.',
-  model: 'opus',
+  model: 'claude-opus-4-7',
   effort: 'high' as const,
   thinking: 'enabled' as const,
   thinkingBudget: 8000,
-  maxTurns: 30,
+  maxTurns: 80,
   maxToolRounds: 25,
   allowedTools: ['Read', 'Glob', 'Grep', 'Bash', 'Write', 'Edit'],
   mcpServers: [],

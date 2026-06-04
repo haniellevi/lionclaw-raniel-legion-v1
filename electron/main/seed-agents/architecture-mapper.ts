@@ -20,11 +20,11 @@ export const architectureMapper: Omit<AgentConfig, 'sortOrder'> = {
   name: 'Architecture Mapper',
   description:
     'Fase 1 do pipeline architecture-review: zoom-out de uma codebase. Mapeia modules top-level, fluxos, vocabulario de dominio e hotspots. Produz MD + JSON.',
-  model: 'opus',
+  model: 'claude-opus-4-7',
   effort: 'high' as const,
   thinking: 'enabled' as const,
   thinkingBudget: 8000,
-  maxTurns: 30,
+  maxTurns: 80,
   maxToolRounds: 25,
   allowedTools: ['Read', 'Glob', 'Grep', 'Bash', 'Write', 'Edit'],
   mcpServers: [],

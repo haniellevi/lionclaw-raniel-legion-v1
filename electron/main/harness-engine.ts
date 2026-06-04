@@ -54,6 +54,7 @@ import { ollamaChatWithTools } from './ollama-client';
 import type { OllamaChatResult } from './ollama-client';
 import { getSecret } from './vault-registry';
 import type { EvaluationResult, CreateEnrichConfig, EnrichPhase, ExternalConfig, AgentConfig } from '../../src/types';
+import { getPhaseNumberForAgent } from '../../src/types/pipeline';
 import { runSmokeTest, writeSmokeTestReport } from './smoke-test-runner';
 import {
   getPipelineDocsContext,
@@ -238,7 +239,13 @@ export interface SprintMetrics {
   toolUses: number;
   apiRequests: number;
   model: string | null;
-  runtime: 'cloud' | 'local' | 'external' | null;
+  runtime: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | null;
+  /** SPEC-005: whether cost is reliable for this agent run. Absent = 'known'. */
+  costStatus?: 'known' | 'unknown';
+  /** SPEC-006: provider real (claude-compat) propagado para fases agregadas. */
+  provider?: string;
+  /** SPEC-006: marca custo como estimativa PAYG quando aplicavel (subscription runtimes). */
+  costEstimationKind?: 'subscription-equivalent-payg';
 }
 
 export interface SprintResult {
@@ -271,28 +278,35 @@ function extractEvaluationJSON(
  * - codex   -> reported (codex-executor reporta cost emitido pelo CLI)
  * - local   -> calculated (local-executor calcula via calculateCost com pricing key)
  * - external -> reported quando upstream entrega usage.cost, calculated caso contrario
+ * - zai      -> fallback_zero porque assinatura Z.ai nao tem precificacao por token aqui
  *
- * Como a coluna runtime_used no DB ainda esta tipada como
- * 'cloud' | 'local' | 'external' | null (V44), 'codex' eh normalizado para
- * 'cloud' aqui — o codex e funcionalmente cloud-backed via Anthropic API. Quando
- * a coluna for ampliada (futura migration), trocar este map para passar 'codex'
- * adiante.
+ * Codex mantem o contrato legado deste arquivo e continua normalizado como
+ * cloud aqui. Z.ai permanece separado no metadata para auditoria do harness.
  */
 function mapRuntimeToCostMeta(
   runtime: AgentExecutionResult['runtime'],
 ): {
   costSource: 'sdk_anthropic' | 'calculated' | 'reported' | 'fallback_zero';
-  runtimeUsed: 'cloud' | 'local' | 'external';
+  runtimeUsed: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp';
 } {
   switch (runtime) {
     case 'cloud':
       return { costSource: 'sdk_anthropic', runtimeUsed: 'cloud' };
     case 'codex':
       return { costSource: 'reported', runtimeUsed: 'cloud' };
+    case 'zai':
+      return { costSource: 'fallback_zero', runtimeUsed: 'zai' };
     case 'local':
       return { costSource: 'calculated', runtimeUsed: 'local' };
     case 'external':
       return { costSource: 'reported', runtimeUsed: 'external' };
+    case 'minimax-tp':
+      // SPEC-006 §11.1: MiniMax TokenPlan calcula custo localmente via calculateCost()
+      // no executor. 'calculated' diverge de Z.ai (fallback_zero) porque MiniMax
+      // publica pricing PAYG equivalente e o executor preenche o valor antes do
+      // harness ler. Comportamento defensivo (§11.4) ja marca 'unknown' quando
+      // usage falha.
+      return { costSource: 'calculated', runtimeUsed: 'minimax-tp' };
   }
 }
 
@@ -460,7 +474,7 @@ export class HarnessEngine {
   /**
    * Run the Planner agent against the project spec and produce sprints.json.
    */
-  async plan(projectId: string): Promise<void> {
+  async plan(projectId: string, briefingPrefix?: string): Promise<void> {
     ensureNodeInPath();
 
     const state = this.getState(projectId);
@@ -496,9 +510,12 @@ export class HarnessEngine {
 
       // 4. Build the planner prompt (JSON or Markdown based on config)
       const outputFormat = project.config.plannerOutputFormat ?? 'json';
-      const prompt = outputFormat === 'markdown'
+      const basePrompt = outputFormat === 'markdown'
         ? buildPlannerMarkdownPrompt(specContent, project, allAgents)
         : buildPlannerPrompt(specContent, project, allAgents);
+      // Prepend optional briefing (e.g. development-v2 injects DevelopmentV2SprintMetadata rules
+      // and the list of design contract screenIds/componentIds).
+      const prompt = briefingPrefix ? `${briefingPrefix}\n\n${basePrompt}` : basePrompt;
 
       // 5. Validate cwd exists (spawn ENOENT on missing cwd is misleading)
       if (!fs.existsSync(project.projectPath)) {
@@ -511,7 +528,7 @@ export class HarnessEngine {
       // extractJSON precisa para os tiers de fallback. Para os outros runtimes
       // esses campos ficam undefined e o parsing cai no fullOutput direto.
       logger.info(
-        { projectId, runtime: plannerAgent.runtime, model: plannerAgent.model, cwd: project.projectPath },
+        { projectId, runtime: plannerAgent.runtime, model: plannerAgent.runtime === 'external' ? (plannerAgent.externalConfig?.model ?? plannerAgent.model) : plannerAgent.model, cwd: project.projectPath },
         'Spawning Planner via executeAgent',
       );
 
@@ -658,6 +675,7 @@ export class HarnessEngine {
       // reportam internamente (cada runtime tem sua logica de pricing).
       const durationMs = Date.now() - startedAt;
       const costUsd = plannerResult.metrics.costUsd;
+      const isPlannerUnknownCost = plannerResult.metrics.costStatus === 'unknown';
 
       updateHarnessProject(projectId, {
         plannerInputTokens: inputTokens,
@@ -665,6 +683,8 @@ export class HarnessEngine {
         plannerCacheTokens: cacheReadTokens + cacheCreationTokens,
         plannerCostUsd: costUsd,
         plannerDurationMs: durationMs,
+        // SPEC-005 Sprint 2.2.6: set to 1 when planner cost is unknown (idempotent on re-runs).
+        ...(isPlannerUnknownCost && { plannerUnknownCostCount: 1 }),
       });
 
       logger.info(
@@ -734,7 +754,7 @@ export class HarnessEngine {
       // regenerate preservado por compat historica (snapshot test). O callback
       // onRawEvent (sdk_event) foi removido: nenhum subscriber no renderer.
       logger.info(
-        { projectId, runtime: plannerAgent.runtime, model: plannerAgent.model },
+        { projectId, runtime: plannerAgent.runtime, model: plannerAgent.runtime === 'external' ? (plannerAgent.externalConfig?.model ?? plannerAgent.model) : plannerAgent.model },
         'Spawning Planner (regen) via executeAgent',
       );
 
@@ -874,6 +894,7 @@ export class HarnessEngine {
     sprintJson: SprintJsonEntry,
     round: number,
     feedback?: string,
+    briefingPrefix?: string,
   ): Promise<{
     inputTokens: number;
     outputTokens: number;
@@ -886,9 +907,13 @@ export class HarnessEngine {
     toolCallsAccum: Array<{ tool: string; input: unknown }>;
     promptUsed: string;
     costSource: 'sdk_anthropic' | 'calculated' | 'reported' | 'fallback_zero';
-    runtimeUsed: 'cloud' | 'local' | 'external';
+    runtimeUsed: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp';
     providerUsed: string;
     modelUsed: string;
+    /** SPEC-005: propagated from executor metrics. Absent = 'known'. */
+    costStatus?: 'known' | 'unknown';
+    /** SPEC-006: marca custo como estimativa PAYG para subscription runtimes. */
+    costEstimationKind?: 'subscription-equivalent-payg';
   }> {
     const project = getHarnessProject(projectId);
     if (!project) throw new Error(`Project ${projectId} not found`);
@@ -906,9 +931,14 @@ export class HarnessEngine {
       : '';
 
     // 3. Build the coder prompt
-    const prompt = round === 1 && !feedback
+    const baseCoderPrompt = round === 1 && !feedback
       ? buildCoderPrompt(sprintJson, specProgressContent, project.projectPath)
       : buildCoderFeedbackPrompt(sprintJson, feedback ?? '');
+    // Prepend optional briefing (e.g. development-v2 UI sprint briefing with designArtifactPath).
+    // Only injected on round 1 so the coder doesn't re-read the artifact on feedback rounds.
+    const prompt = (briefingPrefix && round === 1)
+      ? `${briefingPrefix}\n\n${baseCoderPrompt}`
+      : baseCoderPrompt;
 
     // 4. Validate cwd
     if (!fs.existsSync(project.projectPath)) {
@@ -926,7 +956,7 @@ export class HarnessEngine {
     // Stream events mantem o NESTED shape ({ projectId, sprintId, round, agent, event })
     // por compat com o subscriber em ExecutionView/SprintList.
     logger.info(
-      { projectId, sprintId: sprint.id, round, runtime: coderAgent.runtime, model: coderAgent.model },
+      { projectId, sprintId: sprint.id, round, runtime: coderAgent.runtime, model: coderAgent.runtime === 'external' ? (coderAgent.externalConfig?.model ?? coderAgent.model) : coderAgent.model },
       'Spawning Coder via executeAgent',
     );
 
@@ -989,6 +1019,10 @@ export class HarnessEngine {
       modelUsed: coderResult.model,
       // SPEC Camada 4: propaga telemetria de apply_patch failures (0 pra non-Codex).
       codexPatchFailures: coderResult.metadata?.codex?.applyPatchFailures ?? 0,
+      // SPEC-005: propagate costStatus so callers can count unknown-cost rounds.
+      costStatus: coderResult.metrics.costStatus,
+      // SPEC-006: propaga costEstimationKind do executor (subscription runtimes).
+      costEstimationKind: coderResult.metadata?.costEstimationKind,
     };
   }
 
@@ -1009,10 +1043,14 @@ export class HarnessEngine {
     output: string;
     toolCallsAccum: Array<{ tool: string; input: unknown }>;
     costSource: 'sdk_anthropic' | 'calculated' | 'reported' | 'fallback_zero';
-    runtimeUsed: 'cloud' | 'local' | 'external';
+    runtimeUsed: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp';
     providerUsed: string;
     modelUsed: string;
     parseTier: string;
+    /** SPEC-005: propagated from executor metrics. Absent = 'known'. */
+    costStatus?: 'known' | 'unknown';
+    /** SPEC-006: marca custo como estimativa PAYG para subscription runtimes. */
+    costEstimationKind?: 'subscription-equivalent-payg';
   }> {
     const project = getHarnessProject(projectId);
     if (!project) throw new Error(`Project ${projectId} not found`);
@@ -1044,7 +1082,7 @@ export class HarnessEngine {
     // Stream events mantem o NESTED shape ({ projectId, sprintId, round, agent, event })
     // por compat com o subscriber em ExecutionView.
     logger.info(
-      { projectId, sprintId: sprint.id, round, runtime: evaluatorAgent.runtime, model: evaluatorAgent.model },
+      { projectId, sprintId: sprint.id, round, runtime: evaluatorAgent.runtime, model: evaluatorAgent.runtime === 'external' ? (evaluatorAgent.externalConfig?.model ?? evaluatorAgent.model) : evaluatorAgent.model },
       'Spawning Evaluator via executeAgent',
     );
 
@@ -1142,6 +1180,10 @@ export class HarnessEngine {
       providerUsed: evalProviderUsed,
       modelUsed: evalModelUsed,
       parseTier,
+      // SPEC-005: propagate costStatus so callers can count unknown-cost rounds.
+      costStatus: evalResult.metrics.costStatus,
+      // SPEC-006: propaga costEstimationKind do executor (subscription runtimes).
+      costEstimationKind: evalResult.metadata?.costEstimationKind,
     };
   }
 
@@ -1250,6 +1292,8 @@ export class HarnessEngine {
           runtimeUsed: coderMetrics.runtimeUsed,
           providerUsed: coderMetrics.providerUsed,
           modelUsed: coderMetrics.modelUsed,
+          // SPEC-005: count unknown-cost rounds for harness telemetry.
+          ...(coderMetrics.costStatus === 'unknown' && { unknownCostCount: 1 }),
         });
 
         // Update rounds used counter
@@ -1289,6 +1333,8 @@ export class HarnessEngine {
           verdict: evaluatorMetrics.evaluation.verdict,
           feedbackSummary: evaluatorMetrics.evaluation.summary,
           completedAt: new Date().toISOString(),
+          // SPEC-005: count unknown-cost rounds for harness telemetry.
+          ...(evaluatorMetrics.costStatus === 'unknown' && { unknownCostCount: 1 }),
         });
 
         this.emitIPC('harness:sprint-update', {
@@ -1426,7 +1472,7 @@ export class HarnessEngine {
    * Run a single sprint by index, returning aggregated metrics.
    * Used by PipelineEngine to run sprints one-at-a-time with stream bridging.
    */
-  async runSingleSprint(projectId: string, sprintIndex: number): Promise<SprintResult> {
+  async runSingleSprint(projectId: string, sprintIndex: number, coderBriefingPrefix?: string): Promise<SprintResult> {
     const project = getHarnessProject(projectId);
     if (!project) throw new Error(`Project ${projectId} not found`);
 
@@ -1443,6 +1489,9 @@ export class HarnessEngine {
     const sprintJson = sprintsJson.sprints.find(s => s.id === sprint.sprintJsonId);
     if (!sprintJson) throw new Error(`Sprint JSON entry not found for ${sprint.sprintJsonId}`);
 
+    const coderPhaseNumber = getPhaseNumberForAgent(project.pipelineType, 'harness-coder') ?? 13;
+    const evaluatorPhaseNumber = getPhaseNumberForAgent(project.pipelineType, 'harness-evaluator') ?? 14;
+
     const state = this.getState(projectId);
     state.status = 'running';
     state.abortController = new AbortController();
@@ -1458,6 +1507,9 @@ export class HarnessEngine {
 
     const aggCoder: SprintMetrics = { inputTokens: 0, outputTokens: 0, cacheTokens: 0, costUsd: 0, durationMs: 0, toolUses: 0, apiRequests: 0, model: null, runtime: null };
     const aggEval: SprintMetrics = { inputTokens: 0, outputTokens: 0, cacheTokens: 0, costUsd: 0, durationMs: 0, toolUses: 0, apiRequests: 0, model: null, runtime: null };
+    // SPEC-006: track whether provider/costEstimationKind has been set from first round.
+    let aggCoderProviderSet = false;
+    let aggEvalProviderSet = false;
 
     for (let roundNum = 1; roundNum <= maxRounds; roundNum++) {
       if (state.abortController?.signal.aborted) break;
@@ -1482,7 +1534,7 @@ export class HarnessEngine {
       // --- Coder ---
       let coderMetrics: Awaited<ReturnType<typeof this.spawnCoder>>;
       try {
-        coderMetrics = await this.spawnCoder(projectId, sprint, sprintJson, roundNum, roundNum > 1 ? lastFeedback : undefined);
+        coderMetrics = await this.spawnCoder(projectId, sprint, sprintJson, roundNum, roundNum > 1 ? lastFeedback : undefined, coderBriefingPrefix);
       } catch (coderErr) {
         logger.error({ err: coderErr, projectId, sprintId: sprint.id, round: roundNum }, 'Coder failed');
         persistHarnessRound.update(roundRecord.id, { verdict: 'fail', feedbackSummary: (coderErr as Error).message, completedAt: new Date().toISOString() });
@@ -1503,6 +1555,8 @@ export class HarnessEngine {
         modelUsed: coderMetrics.modelUsed,
         // SPEC Camada 4: persistencia da telemetria Codex (sempre 0 para outros runtimes)
         codexPatchFailures: coderMetrics.codexPatchFailures,
+        // SPEC-005: count unknown-cost rounds for harness telemetry.
+        ...(coderMetrics.costStatus === 'unknown' && { unknownCostCount: 1 }),
       });
       aggCoder.inputTokens += coderMetrics.inputTokens;
       aggCoder.outputTokens += coderMetrics.outputTokens;
@@ -1513,6 +1567,15 @@ export class HarnessEngine {
       aggCoder.apiRequests += coderMetrics.apiRequests;
       aggCoder.model = coderMetrics.modelUsed;
       aggCoder.runtime = coderMetrics.runtimeUsed;
+      // SPEC-006: copiar provider e costEstimationKind do primeiro round (todos rounds
+      // de um sprint MiniMax TP tem mesmo valor; basta copiar do primeiro).
+      if (!aggCoderProviderSet) {
+        if (coderMetrics.providerUsed) aggCoder.provider = coderMetrics.providerUsed;
+        if (coderMetrics.costEstimationKind !== undefined) {
+          aggCoder.costEstimationKind = coderMetrics.costEstimationKind;
+        }
+        aggCoderProviderSet = true;
+      }
 
       // Persist coder prompt (user role) and output (assistant role) to pipeline_messages
       try {
@@ -1521,7 +1584,7 @@ export class HarnessEngine {
             {
               kind: 'pipeline',
               projectId,
-              phaseNumber: 13,
+              phaseNumber: coderPhaseNumber,
               sprintIndex,
               roundIndex: roundNum,
               agentId: sprint.coderAgentId ?? 'harness-coder',
@@ -1535,7 +1598,7 @@ export class HarnessEngine {
             {
               kind: 'pipeline',
               projectId,
-              phaseNumber: 13,
+              phaseNumber: coderPhaseNumber,
               sprintIndex,
               roundIndex: roundNum,
               agentId: sprint.coderAgentId ?? 'harness-coder',
@@ -1554,7 +1617,7 @@ export class HarnessEngine {
       const evaluatorAgentForModel = sprint.evaluatorAgentId ? getAgent(sprint.evaluatorAgentId) : null;
       this.emitIPC('pipeline:phase-changed', {
         projectId,
-        phase: 14,
+        phase: evaluatorPhaseNumber,
         phaseName: 'Evaluator',
         status: 'running',
         awaitingUser: false,
@@ -1608,6 +1671,8 @@ export class HarnessEngine {
         feedbackSummary: evaluatorMetrics.evaluation.summary,
         completedAt: new Date().toISOString(),
         metadata: { evaluatorParseTier: evaluatorMetrics.parseTier },
+        // SPEC-005: count unknown-cost rounds for harness telemetry.
+        ...(evaluatorMetrics.costStatus === 'unknown' && { unknownCostCount: 1 }),
       });
       aggEval.inputTokens += evaluatorMetrics.inputTokens;
       aggEval.outputTokens += evaluatorMetrics.outputTokens;
@@ -1618,6 +1683,15 @@ export class HarnessEngine {
       aggEval.apiRequests += evaluatorMetrics.apiRequests;
       aggEval.model = evaluatorMetrics.modelUsed;
       aggEval.runtime = evaluatorMetrics.runtimeUsed;
+      // SPEC-006: copiar provider e costEstimationKind do primeiro round (todos rounds
+      // de um sprint MiniMax TP tem mesmo valor; basta copiar do primeiro).
+      if (!aggEvalProviderSet) {
+        if (evaluatorMetrics.providerUsed) aggEval.provider = evaluatorMetrics.providerUsed;
+        if (evaluatorMetrics.costEstimationKind !== undefined) {
+          aggEval.costEstimationKind = evaluatorMetrics.costEstimationKind;
+        }
+        aggEvalProviderSet = true;
+      }
 
       // Persist evaluator output (assistant role) to pipeline_messages
       try {
@@ -1626,7 +1700,7 @@ export class HarnessEngine {
             {
               kind: 'pipeline',
               projectId,
-              phaseNumber: 14,
+              phaseNumber: evaluatorPhaseNumber,
               sprintIndex,
               roundIndex: roundNum,
               agentId: sprint.evaluatorAgentId ?? 'harness-evaluator',

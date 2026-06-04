@@ -42,6 +42,8 @@ function formatRuntime(runtime: string | null | undefined): string {
   if (runtime === 'local') return 'local (Ollama)';
   if (runtime === 'external') return 'external (API)';
   if (runtime === 'codex') return 'codex (OpenAI/OAuth)';
+  if (runtime === 'zai') return 'zai (GLM)';
+  if (runtime === 'minimax-tp') return 'MiniMax TokenPlan';
   return 'cloud';
 }
 
@@ -106,19 +108,54 @@ const PHASE_LABELS: Record<number, string> = {
   12: 'Acceptance Reviewer',
 };
 
+/**
+ * SPEC-005 §4.2.7: resolve provider para filtros e relatorios.
+ * Fases novas tem metadata.provider; fases legadas usam runtime como fallback.
+ */
+function resolveProviderForReport(
+  metadata: Record<string, unknown> | null | undefined,
+  runtime: string | null | undefined,
+): string {
+  const meta = metadata ?? {};
+  return (meta.provider as string | undefined) ?? runtime ?? 'cloud';
+}
+
+/**
+ * SPEC-005 §4.2.6 + SPEC-006 §11.2: formata custo com:
+ * - "nao estimado" quando costStatus === 'unknown' (sem usage ou sem pricing)
+ * - "~$X (est. PAYG)" quando costEstimationKind === 'subscription-equivalent-payg'
+ *   (runtime de assinatura como MiniMax TokenPlan; o valor exibido eh estimativa
+ *   equivalente PAYG, nao cobranca real — TokenPlan desconta da quota primeiro)
+ * - "$X" caso normal (provider cobra direto)
+ */
+function formatCostWithMeta(
+  usd: number,
+  metadata: Record<string, unknown> | null | undefined,
+): string {
+  const meta = metadata ?? {};
+  if ((meta.costStatus as string | undefined) === 'unknown') return 'nao estimado';
+  if ((meta.costEstimationKind as string | undefined) === 'subscription-equivalent-payg') {
+    return `~${formatCost(usd)} (est. PAYG)`;
+  }
+  return formatCost(usd);
+}
+
 function buildPhasesSection(phases: PipelinePhaseMetricsRow[]): string {
   if (phases.length === 0) return '';
 
   let section = '## Detalhe por Fase\n\n';
-  section += `| Fase | Nome | Status | Agente | Modelo | Runtime | Entrada | Saida | Cache | Custo | Duracao | Tools | API Reqs |\n`;
-  section += `|---|---|---|---|---|---|---|---|---|---|---|---|---|\n`;
+  section += `| Fase | Nome | Status | Agente | Modelo | Runtime | Provider | Entrada | Saida | Cache | Custo | Duracao | Tools | API Reqs |\n`;
+  section += `|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n`;
 
   for (const p of phases) {
     const phaseLabel = PHASE_LABELS[p.phaseNumber] ?? p.phaseName;
     const agentId = p.agentId ?? '-';
     const model = p.model ?? '-';
     const runtime = formatRuntime(p.runtime);
-    section += `| ${p.phaseNumber} | ${phaseLabel} | ${statusEmoji(p.status)} | ${agentId} | ${model} | ${runtime} | ${formatTokens(p.inputTokens)} | ${formatTokens(p.outputTokens)} | ${formatTokens(p.cacheReadTokens + p.cacheCreationTokens)} | ${formatCost(p.costUsd)} | ${formatMs(p.durationMs)} | ${p.toolUses} | ${p.apiRequests} |\n`;
+    const metadata = p.metadata ? (p.metadata as Record<string, unknown>) : undefined;
+    const provider = resolveProviderForReport(metadata, p.runtime);
+    const cost = formatCostWithMeta(p.costUsd, metadata);
+    section += `| ${p.phaseNumber} | ${phaseLabel} | ${statusEmoji(p.status)} | ${agentId} | ${model} | ${runtime} | ${provider} | ${formatTokens(p.inputTokens)} | ${formatTokens(p.outputTokens)} | ${formatTokens(p.cacheReadTokens + p.cacheCreationTokens)} | ${cost} | ${formatMs(p.durationMs)} | ${p.toolUses} | ${p.apiRequests} |\n`;
   }
 
   return section;
@@ -231,7 +268,9 @@ function buildRuntimeSection(metrics: ReturnType<typeof getPipelineMetrics>): st
   const hasLocal = phases.some((p) => p.runtime === 'local');
   const hasExternal = phases.some((p) => p.runtime === 'external');
   const hasCodex = phases.some((p) => p.runtime === 'codex');
-  if (!hasLocal && !hasExternal && !hasCodex) return '';
+  const hasZai = phases.some((p) => p.runtime === 'zai');
+  const hasMinimaxTp = phases.some((p) => p.runtime === 'minimax-tp');
+  if (!hasLocal && !hasExternal && !hasCodex && !hasZai && !hasMinimaxTp) return '';
 
   const externalCost = phases
     .filter((p) => p.runtime === 'external')
@@ -239,16 +278,24 @@ function buildRuntimeSection(metrics: ReturnType<typeof getPipelineMetrics>): st
   const codexCost = phases
     .filter((p) => p.runtime === 'codex')
     .reduce((sum, p) => sum + p.costUsd, 0);
-  // Cloud cost from db excludes only 'local'; recalculate to also exclude external and codex.
-  const trueCloudCost = cloudCost - externalCost - codexCost;
+  const zaiCost = phases
+    .filter((p) => p.runtime === 'zai')
+    .reduce((sum, p) => sum + p.costUsd, 0);
+  const minimaxTpCost = phases
+    .filter((p) => p.runtime === 'minimax-tp')
+    .reduce((sum, p) => sum + p.costUsd, 0);
+  // Cloud cost from db excludes only 'local'; recalculate to also exclude non-cloud runtimes.
+  const trueCloudCost = cloudCost - externalCost - codexCost - zaiCost - minimaxTpCost;
 
   let section = '## Custo por Runtime\n\n';
   section += `| Runtime | Custo |\n`;
   section += `|---|---|\n`;
   section += `| Cloud (Anthropic) | ${formatCost(trueCloudCost)} |\n`;
-  if (hasLocal)     section += `| Local (Ollama) | ${formatCost(localCost)} |\n`;
-  if (hasExternal)  section += `| External (API) | ${formatCost(externalCost)} |\n`;
-  if (hasCodex)     section += `| Codex (OpenAI/OAuth) | ${formatCost(codexCost)} |\n`;
+  if (hasLocal)       section += `| Local (Ollama) | ${formatCost(localCost)} |\n`;
+  if (hasExternal)    section += `| External (API) | ${formatCost(externalCost)} |\n`;
+  if (hasCodex)       section += `| Codex (OpenAI/OAuth) | ${formatCost(codexCost)} |\n`;
+  if (hasZai)         section += `| Z.ai (GLM) | ${formatCost(zaiCost)} |\n`;
+  if (hasMinimaxTp)   section += `| MiniMax TokenPlan | ~${formatCost(minimaxTpCost)} (est. PAYG) |\n`;
   section += '\n';
 
   const localPhases = phases.filter((p) => p.runtime === 'local');
@@ -258,6 +305,22 @@ function buildRuntimeSection(metrics: ReturnType<typeof getPipelineMetrics>): st
   const codexPhases = phases.filter((p) => p.runtime === 'codex');
   if (codexPhases.length > 0) {
     section += `**Fases executadas via Codex:** ${codexPhases.map((p) => p.phaseName).join(', ')}\n`;
+  }
+
+  const zaiPhases = phases.filter((p) => p.runtime === 'zai');
+  if (zaiPhases.length > 0) {
+    section += `**Fases executadas via Z.ai:** ${zaiPhases.map((p) => p.phaseName).join(', ')}\n`;
+  }
+
+  const minimaxTpPhases = phases.filter((p) => p.runtime === 'minimax-tp');
+  if (minimaxTpPhases.length > 0) {
+    section += `**Fases executadas via MiniMax TokenPlan:** ${minimaxTpPhases.map((p) => p.phaseName).join(', ')}\n`;
+  }
+
+  // SPEC-006 §11.2: nota de rodape para runtimes de assinatura com custo estimado PAYG.
+  const hasSubscriptionRuntimes = hasZai || hasMinimaxTp;
+  if (hasSubscriptionRuntimes) {
+    section += '\n> **Nota:** Custos de runtimes em assinatura (Z.ai, MiniMax TokenPlan) sao estimativas equivalentes pay-as-you-go, nao gasto real cobrado. Token Plan desconta da quota antes de cobrar.\n';
   }
 
   return section;

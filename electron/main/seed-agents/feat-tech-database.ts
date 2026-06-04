@@ -7,10 +7,10 @@ export const featTechDatabase: Omit<AgentConfig, 'sortOrder'> = {
   name: 'Feature Tech Database',
   description:
     'Analisa migrations e schema existentes no repo, propoe ALTER TABLE / CREATE TABLE para a feature. Salva decisoes na secao Database do PRD.md.',
-  model: 'sonnet',
+  model: 'claude-sonnet-4-6',
   effort: 'high' as const,
   thinking: 'adaptive' as const,
-  maxTurns: 40,
+  maxTurns: 80,
   maxToolRounds: 20,
   allowedTools: ['Read', 'Edit', 'Glob', 'Grep'],
   mcpServers: [],

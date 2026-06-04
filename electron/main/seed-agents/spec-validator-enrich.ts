@@ -18,11 +18,11 @@ export const specValidatorEnrich: Omit<AgentConfig, 'sortOrder'> = {
   name: 'SPEC Validator',
   description:
     'Valida consistencia tecnica da SPEC contra o codigo existente e o PRD. Reporta erros, inconsistencias e sugestoes.',
-  model: 'sonnet',
+  model: 'claude-sonnet-4-6',
   effort: 'high' as const,
   thinking: 'enabled' as const,
   thinkingBudget: 12000,
-  maxTurns: 50,
+  maxTurns: 80,
   maxToolRounds: 30,
   allowedTools: ['Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash'],
   mcpServers: [],

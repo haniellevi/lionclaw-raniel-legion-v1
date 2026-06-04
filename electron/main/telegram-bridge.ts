@@ -1,8 +1,9 @@
 import TelegramBot from 'node-telegram-bot-api';
 import { BrowserWindow } from 'electron';
 import crypto from 'crypto';
-import { getDb, createSession } from './db';
+import { getDb, createSession, getSession, updateSessionStatus, getSetting } from './db';
 import { executeBackgroundQuery } from './orchestrator';
+import { runCompaction } from './memory-pipeline';
 import { getSecret } from './secrets-vault';
 import { updateChannelStatus } from './channels-db';
 import { createLogger } from './logger';
@@ -143,8 +144,77 @@ export async function startTelegramBot(
         return;
       }
 
+      // Handle photo messages — download largest size and pass as image attachment
+      if (msg.photo && msg.photo.length > 0) {
+        logger.info({ sizes: msg.photo.length, user: userName }, 'Telegram: photo received');
+        try {
+          await bot!.sendChatAction(msg.chat.id, 'typing');
+
+          // Telegram returns multiple sizes ascending; the last is the largest
+          const largest = msg.photo[msg.photo.length - 1];
+          const fileLink = await bot!.getFileLink(largest.file_id);
+          const imgResponse = await fetch(fileLink);
+          const imgBuffer = Buffer.from(await imgResponse.arrayBuffer());
+          const base64 = imgBuffer.toString('base64');
+
+          const attachment = {
+            id: `tg-${msg.chat.id}-${msg.message_id}`,
+            type: 'image',
+            filename: `telegram-${msg.message_id}.jpg`,
+            mimeType: 'image/jpeg',
+            data: base64,
+            size: imgBuffer.length,
+          };
+
+          const captionText = msg.caption?.trim() || 'O usuario enviou esta imagem. Analise e responda.';
+          const sessionId = getOrCreateTelegramSession();
+          const response = await executeTelegramQuery(captionText, sessionId, msg.chat.id, userName, [attachment]);
+          await sendTelegramResponse(msg.chat.id, response);
+        } catch (error) {
+          logger.error({ error }, 'Telegram: photo processing failed');
+          await bot!.sendMessage(msg.chat.id, 'Erro ao processar imagem.');
+        }
+        return;
+      }
+
+      // Handle document messages when they are images (e.g. sent uncompressed as file)
+      if (msg.document && msg.document.mime_type?.startsWith('image/')) {
+        logger.info({ mime: msg.document.mime_type, user: userName }, 'Telegram: image document received');
+        try {
+          await bot!.sendChatAction(msg.chat.id, 'typing');
+
+          const fileLink = await bot!.getFileLink(msg.document.file_id);
+          const imgResponse = await fetch(fileLink);
+          const imgBuffer = Buffer.from(await imgResponse.arrayBuffer());
+          const base64 = imgBuffer.toString('base64');
+          const mimeType = msg.document.mime_type;
+          const ext = mimeType.split('/')[1] || 'jpg';
+
+          const attachment = {
+            id: `tg-${msg.chat.id}-${msg.message_id}`,
+            type: 'image',
+            filename: msg.document.file_name || `telegram-${msg.message_id}.${ext}`,
+            mimeType,
+            data: base64,
+            size: imgBuffer.length,
+          };
+
+          const captionText = msg.caption?.trim() || 'O usuario enviou esta imagem. Analise e responda.';
+          const sessionId = getOrCreateTelegramSession();
+          const response = await executeTelegramQuery(captionText, sessionId, msg.chat.id, userName, [attachment]);
+          await sendTelegramResponse(msg.chat.id, response);
+        } catch (error) {
+          logger.error({ error }, 'Telegram: image document processing failed');
+          await bot!.sendMessage(msg.chat.id, 'Erro ao processar imagem.');
+        }
+        return;
+      }
+
       const text = msg.text;
-      if (!text) return;
+      if (!text) {
+        logger.info({ user: userName, hasDocument: !!msg.document, hasVideo: !!msg.video, hasSticker: !!msg.sticker }, 'Telegram: unsupported message type, ignoring');
+        return;
+      }
 
       // Intercept bot commands
       if (text.startsWith('/')) {
@@ -389,7 +459,8 @@ QUANDO USAR text_to_speech:
 - Qualquer situacao onde audio faz mais sentido que texto
 
 COMO USAR:
-- Chame a tool "text_to_speech" com voice_id e o texto que quer falar
+- Chame a tool "text_to_speech" com o texto que quer falar. Omita voice_id para usar a voz padrao configurada.
+- So informe voice_id se o usuario pedir explicitamente outra voz.
 - O audio chega automaticamente ao usuario como voice message — voce NAO precisa fazer mais nada
 - Para multiplos audios (ex: previews de vozes), chame a tool UMA VEZ POR AUDIO
 - NUNCA mencione nomes de arquivo, paths ou ARQUIVO_AUDIO na resposta — o usuario so ve o audio
@@ -412,6 +483,14 @@ async function executeTelegramQuery(
   sessionId: string,
   chatId: number,
   userName?: string,
+  attachments?: Array<{
+    id: string;
+    type: string;
+    filename: string;
+    mimeType: string;
+    data: string;
+    size: number;
+  }>,
 ): Promise<string> {
   const userPrefix = userName ? `[Mensagem de: ${userName}]\n` : '';
   const contextualMessage = TELEGRAM_CONTEXT + userPrefix + text;
@@ -427,6 +506,7 @@ async function executeTelegramQuery(
     sessionId,
     silent: true,
     displayMessage: text,
+    attachments,
   }, getWindowFn || (() => null));
 
   const row = db.prepare(
@@ -438,6 +518,14 @@ async function executeTelegramQuery(
     logger.warn({ sessionId, lastIdBefore }, 'Telegram: no new assistant message after executeQuery — possible silent failure');
     return 'Erro ao processar. Tente novamente.';
   }
+
+  // Turno concluido com sucesso. Atualiza a lista de sessoes no renderer para a
+  // conversa telegram aparecer/atualizar na secao Telegram (read-only).
+  const tgWin = getWindowFn?.();
+  if (tgWin && !tgWin.isDestroyed()) tgWin.webContents.send('chat:sessions-updated');
+  // Avalia compactacao+rotacao da sessao telegram (fire-and-forget, nao bloqueia
+  // a resposta; so roda se passou do threshold de tokens).
+  void maybeCompactTelegramSession(sessionId, getWindowFn);
 
   // Check for artifacts (image + audio) in metadata — this is where tool_result data lives
   if (row?.metadata) {
@@ -635,3 +723,63 @@ export function onTelegramSessionCompacted(oldSessionId: string, newSessionId: s
   }
 }
 
+// Default do threshold de tokens (input+output acumulados) para compactar a
+// sessao telegram. Configuravel via setting 'telegram_compaction_token_threshold'.
+const DEFAULT_TELEGRAM_COMPACTION_TOKEN_THRESHOLD = 100_000;
+
+// Sessoes telegram em compactacao agora (evita disparo concorrente/dobrado).
+const compactingTelegramSessions = new Set<string>();
+
+/**
+ * Compaction telegram-safe: se a sessao telegram passou do threshold de tokens,
+ * resume (runCompaction, salva em memoria) e ROTACIONA para uma sessao nova, pra
+ * a conversa nao crescer infinito.
+ *
+ * Telegram-safe = NAO chama clearSDKSessionFiles()/resetSdkSessionState(): esses
+ * sao desktop/global e clobberiam o chat do desktop ativo. O resume do SDK e
+ * indexado por sessionId (orchestrator.ts:539), entao a sessao NOVA ja comeca
+ * fresca sozinha. Fire-and-forget no fim do turno (nao bloqueia a resposta).
+ */
+async function maybeCompactTelegramSession(
+  sessionId: string,
+  getWindowFn?: (() => BrowserWindow | null) | null,
+): Promise<void> {
+  if (compactingTelegramSessions.has(sessionId)) return;
+  try {
+    const session = getSession(sessionId);
+    // So compacta a sessao telegram ATIVA; ignora compacted/archived/etc.
+    if (!session || session.type !== 'telegram' || session.status !== 'active') return;
+
+    const totalTokens = (session.inputTokens || 0) + (session.outputTokens || 0);
+    const raw = getSetting('telegram_compaction_token_threshold');
+    const parsed = raw ? parseInt(raw, 10) : NaN;
+    const threshold = Number.isFinite(parsed) && parsed > 0
+      ? parsed
+      : DEFAULT_TELEGRAM_COMPACTION_TOKEN_THRESHOLD;
+    if (totalTokens < threshold) return;
+
+    compactingTelegramSessions.add(sessionId);
+    logger.info({ sessionId, totalTokens, threshold }, 'Telegram: threshold de tokens atingido — compactando + rotacionando sessao');
+
+    // ROTACIONA PRIMEIRO (sincrono): cria a sessao nova e troca a ativa do bridge
+    // ANTES do runCompaction (lento). Assim qualquer mensagem que chegue durante a
+    // sumarizacao ja cai na sessao NOVA — sem race de borda.
+    const newSessionId = crypto.randomUUID();
+    createSession(newSessionId, '[Telegram] Conversa', undefined, { type: 'telegram' });
+    updateSessionStatus(sessionId, 'compacted');
+    onTelegramSessionCompacted(sessionId, newSessionId);
+
+    const win = getWindowFn?.();
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('chat:sessions-updated');
+    }
+
+    // Sumariza a sessao antiga (ja congelada) para a memoria, em background.
+    await runCompaction(new Date(session.createdAt), new Date(), sessionId);
+    logger.info({ oldSessionId: sessionId, newSessionId }, 'Telegram: sessao compactada e rotacionada');
+  } catch (err) {
+    logger.error({ err, sessionId }, 'Telegram: falha ao compactar/rotacionar sessao (nao-fatal)');
+  } finally {
+    compactingTelegramSessions.delete(sessionId);
+  }
+}

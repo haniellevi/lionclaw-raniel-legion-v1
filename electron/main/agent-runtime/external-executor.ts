@@ -7,6 +7,9 @@
  *
  * Does NOT import from pipeline-engine, harness-engine, or security-audit-runner.
  * Watchdog callbacks are already injected by execute.ts before calling run().
+ *
+ * SPEC-005 Sprint 2: adds protocol dispatch, baseUrl guard, resolveExternalPricing,
+ * MCP warning, and the 3 new cost/token status fields in the result.
  */
 
 import { createLogger } from '../logger';
@@ -16,9 +19,12 @@ import {
   computePricingKey,
   mapReasoningParams,
   isContextLengthError,
+  resolveExternalPricing,
 } from './external-http';
 import { calculateCost } from '../pricing';
 import { getAgent } from '../db';
+import { warnMcpToolsDroppedOnce, warnOncePerAgent } from './mcp-warning';
+import { googleGenAiExecutor } from './google-genai-executor';
 import type { AgentQueryConfig } from '../agent-config-resolver';
 import type { RuntimeExecutor, AgentExecutionRequest, AgentExecutionResult } from './types';
 import { builtinToolsToOllamaSchemas } from './tool-schemas';
@@ -35,6 +41,38 @@ async function run(
   }
 
   const extCfg = agentRecord.externalConfig;
+
+  // -------------------------------------------------------------------------
+  // Protocol dispatch — SPEC-005 §7.1 + Sprint 2.2.1
+  // -------------------------------------------------------------------------
+  const protocol = extCfg.protocol ?? 'openai-compatible';
+
+  if (protocol === 'google-genai') {
+    return googleGenAiExecutor.run(req, config);
+  }
+
+  // -------------------------------------------------------------------------
+  // Branch openai-compatible (OpenRouter, OpenAI, Custom + Kimi/DeepSeek/Qwen/MiniMax)
+  // -------------------------------------------------------------------------
+
+  // MCP warning: detectar e logar UMA vez por agente antes de qualquer fetch.
+  // SPEC-005 §7.2 + Sprint 2.2.2.
+  warnMcpToolsDroppedOnce({
+    agentId: req.agentId,
+    runtime: 'external',
+    provider: extCfg.provider,
+    allowedTools: config.allowedTools,
+  });
+
+  // Guard de baseUrl: obrigatoria para openai-compatible.
+  // SPEC-005 §7.2 + Sprint 2.2.1.
+  if (!extCfg.baseUrl || extCfg.baseUrl.trim().length === 0) {
+    throw new Error(
+      `Agent ${req.agentId} (provider ${extCfg.provider}) sem baseUrl. ` +
+      `Custom OpenAI-compatible exige baseUrl; presets devem preencher a partir de PROVIDER_PRESETS.`,
+    );
+  }
+
   const authHeaders = await resolveExternalAuth(extCfg);
   const reasoningParams = mapReasoningParams(
     config.effort,
@@ -92,20 +130,64 @@ async function run(
   }
 
   const durationMs = Date.now() - startedAt;
-  const pricingKey = computePricingKey(extCfg);
+
+  // -------------------------------------------------------------------------
+  // Pricing + tokenStatus + costStatus (SPEC-005 §6, §10.1 + Sprint 2.2.1)
+  // -------------------------------------------------------------------------
+  //
+  // IMPORTANTE: usageReported detecta PRESENCA do campo usage no payload,
+  // NAO valor zero. Zero pode ser cache hit total legitimo.
+  // ollama-client expoe usageReported: boolean para esta distincao.
+  // Para providers legados (openrouter/openai/openai-compatible) com streaming +
+  // include_usage: true, usageReported sera true (eles sempre reportam).
+  //
+  // Para providers existentes (openrouter/openai/openai-compatible),
+  // pricing.status === 'known' SEMPRE — comportamento byte-identico ao atual.
+
+  const pricing = resolveExternalPricing(extCfg);
+  const reportedCostUsd = extResult.reportedCostUsd;
 
   let costUsd: number;
-  const reportedCostUsd = extResult.reportedCostUsd;
-  if (reportedCostUsd !== undefined && reportedCostUsd > 0) {
-    costUsd = reportedCostUsd;
+  let costStatus: 'known' | 'unknown' | undefined;
+  let tokenStatus: 'reported' | 'not_reported' | undefined;
+  let costUnknownReason: 'unknown-pricing' | 'no-usage-reported' | undefined;
+
+  const usageReported: boolean = extResult.usageReported ?? false;
+
+  if (!usageReported) {
+    // Provider nao retornou usage no payload.
+    tokenStatus = 'not_reported';
+    costStatus = 'unknown';
+    costUnknownReason = 'no-usage-reported';
+    costUsd = 0;
+    warnOncePerAgent(req.agentId, 'no-usage-reported', {
+      agentId: req.agentId,
+      provider: extCfg.provider,
+      model: extCfg.model,
+      reason: 'no-usage-reported',
+    });
+  } else if (pricing.status === 'unknown') {
+    // Usage reportado mas sem pricing no catalogo.
+    tokenStatus = 'reported';
+    costStatus = 'unknown';
+    costUnknownReason = 'unknown-pricing';
+    costUsd = 0;
   } else {
-    costUsd = calculateCost(
-      pricingKey,
-      extResult.promptTokens,
-      extResult.tokensUsed,
-      extResult.cacheHitTokens ?? 0,
-      0,
-    );
+    // Usage reportado + pricing conhecido.
+    tokenStatus = 'reported';
+    costStatus = 'known';
+    costUnknownReason = undefined;
+    if (reportedCostUsd !== undefined && reportedCostUsd > 0) {
+      costUsd = reportedCostUsd;
+    } else {
+      costUsd = calculateCost(
+        pricing.pricingKey,
+        extResult.promptTokens,
+        extResult.tokensUsed,
+        extResult.cacheHitTokens ?? 0,
+        0,
+      );
+    }
   }
 
   return {
@@ -119,9 +201,14 @@ async function run(
       apiRequests: extResult.apiRequests,
       costUsd,
       durationMs,
+      costStatus,
+      tokenStatus,
+      costUnknownReason,
     },
     model: extCfg.model,
     runtime: 'external',
+    // MANTER ?? 'unknown' para nao quebrar tipagem opcional do shape compartilhado.
+    // NAO remover este fallback (SPEC-005 Sprint 2.2.5).
     provider: extCfg.provider ?? 'unknown',
     toolCalls: extResult.toolCalls,
   };

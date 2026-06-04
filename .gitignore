@@ -3,6 +3,7 @@ Thumbs.db
 
 node_modules/
 dist/
+out/
 release/
 
 .env
@@ -30,3 +31,19 @@ graphify-out/
 *.db-journal
 *.sqlite
 *.sqlite3
+
+# Open Design vendor runtime artifacts (managed by pnpm + OD daemon)
+vendor/open-design/node_modules/
+vendor/open-design/**/node_modules/
+vendor/open-design/.od/
+vendor/open-design/.tmp/
+vendor/open-design/**/dist/
+vendor/open-design/**/.next/
+# Logs do sidecar durante dev (caso resolveRunDir aponte pra ca)
+vendor/open-design/**/logs/
+
+# Native runtimes baixados/compilados localmente (whisper, ffmpeg)
+# Gerados por scripts/ensure-dev-runtimes.js e scripts/prepare-native-runtimes.js
+.cache/native-runtimes/
+resources/whisper.cpp/
+resources/ffmpeg/

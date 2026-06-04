@@ -19,6 +19,7 @@ import type {
   PipelineConversationPhases,
 } from '@/types';
 import type { AuditAgentState, AuditPanelSlots, PipelineAuditAgentProgressEvent } from '@/types/pipeline';
+import { isCoderPhaseForProject, isEvaluatorPhaseForProject } from '@/types/pipeline';
 
 // Estado plano permanece como ESPELHO do project ativo durante migração progressiva (Sprint A2-A3-A4).
 // setProjectState(activeProjectId, patch) também aplica ao state plano para manter consistência.
@@ -70,6 +71,19 @@ export interface ArtifactCacheEntry {
 
 // ---- Per-project runtime state (infrastructure for progressive multi-project migration) ----
 
+export interface OpenDesignLockProblem {
+  rule: string;
+  item: string;
+  hint: string;
+}
+
+export interface OpenDesignLockRejection {
+  problems: OpenDesignLockProblem[];
+  problemCount: number;
+  lockReportPath: string;
+  rejectedAt: string;
+}
+
 export interface PerProjectState {
   currentPhase: number | null;
   phaseStatus: string;
@@ -78,6 +92,13 @@ export interface PerProjectState {
   phaseMessages: Record<number, PipelineMessage[]>;
   viewingPhase: number | null;
   streamContent: string;
+  /**
+   * Lock rejection do Open Design (Sprint 4 + Findings UI): preenchido quando
+   * `pipeline:phase-changed` chega com `metadata.openDesignLockRejected=true`.
+   * Persistido no store (em vez de state local do StudioView) para sobreviver
+   * a remounts do componente quando o engine emite project-updated em sequencia.
+   */
+  openDesignLockRejection: OpenDesignLockRejection | null;
   currentToolCalls: Array<{ tool: string; input: unknown }>;
   isStreaming: boolean;
   coderStream: Array<{ type: string; content?: string; tool?: string }>;
@@ -425,9 +446,10 @@ export const usePipelineStore = create<PipelineState>()(
   artifactCache: {},
   sprintHistoryCache: {},
   conversationPhases: {
-    security:     [4, 5, 7, 9],
-    dev:          [1, 3, 5, 6, 7, 8, 9, 10, 12],
-    architecture: [2, 4, 6, 7, 9],
+    security:      [4, 5, 7, 9],
+    dev:           [1, 3, 5, 6, 7, 8, 9, 10, 12],
+    architecture:  [2, 4, 6, 7, 9],
+    developmentV2: [1, 3, 5, 8, 9, 10, 11, 12, 13, 15],
   },
   ...initialRuntimeState,
 
@@ -441,6 +463,7 @@ export const usePipelineStore = create<PipelineState>()(
     phaseMessages: {},
     viewingPhase: null,
     streamContent: '',
+    openDesignLockRejection: null,
     currentToolCalls: [],
     isStreaming: false,
     coderStream: [],
@@ -643,12 +666,12 @@ export const usePipelineStore = create<PipelineState>()(
           slug,
           name: a.agentName,
           model: a.model,
-          runtime: prior?.runtime ?? null,
+          runtime: (a.runtime as AuditAgentState['runtime']) ?? prior?.runtime ?? null,
           status: a.status as AuditAgentState['status'],
           streamContent: prior?.streamContent ?? '',
           toolCalls: prior?.toolCalls ?? [],
-          filesAnalyzed: a.toolCallsCount,
-          additionalFilesAfterStart: prior?.additionalFilesAfterStart ?? 0,
+          filesAnalyzed: a.filesAnalyzed ?? prior?.filesAnalyzed ?? 0,
+          additionalFilesAfterStart: a.additionalFilesAfterStart ?? prior?.additionalFilesAfterStart ?? 0,
           toolCallsCount: a.toolCallsCount,
           costUsd: a.costUsd,
           durationMs: a.durationMs,
@@ -764,6 +787,14 @@ export const usePipelineStore = create<PipelineState>()(
         : [];
 
       // Hidratar TANTO o Map quanto o flat state via _setProjectState
+      const clearStaleStream =
+        result.status !== 'running'
+          ? {
+              isStreaming: false,
+              streamContent: '',
+              currentToolCalls: [],
+            }
+          : {};
       get()._setProjectState(projectId, {
         currentPhase: result.currentPhase,
         phaseStatus: result.status,
@@ -773,6 +804,7 @@ export const usePipelineStore = create<PipelineState>()(
         // based on currentPhase ∈ CONVERSATION_PHASES.
         awaitingUser: result.awaitingUser ?? false,
         agentCompleted: false,
+        ...clearStaleStream,
         ...(sprintsHydrated.length > 0 ? { sprints: sprintsHydrated } : {}),
       });
 
@@ -1003,20 +1035,24 @@ export const usePipelineStore = create<PipelineState>()(
   // ---- Phase document actions (UI-20) ----
 
   openPhaseDocument: async (phase: number) => {
-    const { activeProjectId, phaseDocuments } = get();
+    const { activeProjectId } = get();
     if (!activeProjectId) return;
+    const projectState = get().projectStates.get(activeProjectId);
+    const phaseDocuments = projectState?.phaseDocuments ?? get().phaseDocuments;
     const docInfo = phaseDocuments[phase];
     if (!docInfo) return;
     try {
       const result = await window.lionclaw.pipeline.readPhaseDocument(activeProjectId, phase);
       if ('error' in result) {
-        set({ error: result.error });
+        get()._setProjectState(activeProjectId, { error: result.error });
         return;
       }
-      set({ activeDocument: { path: result.path, content: result.content } });
+      get()._setProjectState(activeProjectId, {
+        activeDocument: { path: result.path, content: result.content },
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      set({ error: message });
+      get()._setProjectState(activeProjectId, { error: message });
     }
   },
 
@@ -1123,6 +1159,7 @@ export const usePipelineStore = create<PipelineState>()(
     const { conversationPhases } = get();
     if (pipelineType === 'security') return conversationPhases.security.includes(phase);
     if (pipelineType === 'architecture-review') return conversationPhases.architecture.includes(phase);
+    if (pipelineType === 'development-v2') return conversationPhases.developmentV2.includes(phase);
     // 'feature' tambem cai aqui — engine reusa DEV_CONVERSATION_PHASES pra ambos.
     return conversationPhases.dev.includes(phase);
   },
@@ -1216,13 +1253,37 @@ export const usePipelineStore = create<PipelineState>()(
   },
 
   _handlePhaseChanged: (event: PipelinePhaseChangedEvent) => {
-    const { currentPhase } = get();
-
     // Finalize any in-progress stream when phase changes
     get()._finalizeAssistantMessage(event.projectId);
 
-    const isPhaseTransition = event.phase !== currentPhase;
     const cur = get().projectStates.get(event.projectId) ?? get()._createEmptyProjectState();
+    const isPhaseTransition = event.phase !== cur.currentPhase;
+    const phaseEventPipelineType = get().projects.find((p) => p.id === event.projectId)?.pipelineType;
+
+    // Captura rejeicao do Open Design Lock (Sprint 4 + Findings UI). Persistir
+    // no store sobrevive a remounts do `StudioView` que aconteciam quando
+    // setState local era perdido entre o emit do main e o re-render.
+    const meta = event.metadata ?? {};
+    let nextLockRejection = cur.openDesignLockRejection;
+    if (meta['openDesignLockRejected'] === true) {
+      const rawProblems = Array.isArray(meta['problems']) ? meta['problems'] : [];
+      const problems: OpenDesignLockProblem[] = rawProblems
+        .filter((p): p is Record<string, unknown> => typeof p === 'object' && p !== null)
+        .map((p) => ({
+          rule: typeof p['rule'] === 'string' ? p['rule'] : '?',
+          item: typeof p['item'] === 'string' ? p['item'] : '',
+          hint: typeof p['hint'] === 'string' ? p['hint'] : '',
+        }));
+      nextLockRejection = {
+        problems,
+        problemCount: typeof meta['problemCount'] === 'number' ? meta['problemCount'] : problems.length,
+        lockReportPath: typeof meta['lockReportPath'] === 'string' ? meta['lockReportPath'] : '',
+        rejectedAt: new Date().toISOString(),
+      };
+    } else if (isPhaseTransition && event.phase !== 5) {
+      // Saiu da fase 5 (lock OK ou aborto). Limpa.
+      nextLockRejection = null;
+    }
 
     get()._setProjectState(event.projectId, {
       currentPhase: event.phase,
@@ -1231,9 +1292,20 @@ export const usePipelineStore = create<PipelineState>()(
       agentCompleted: false,
       // Reset live phase metrics when entering a new phase
       phaseMetrics: isPhaseTransition ? null : cur.phaseMetrics,
-      // Clear agent streams when entering a new sprint cycle (phase 13 from non-loop phase)
-      coderStream: (isPhaseTransition && event.phase === 13) ? [] : cur.coderStream,
-      evaluatorStream: (isPhaseTransition && event.phase === 13) ? [] : cur.evaluatorStream,
+      // Document previews are phase-local. Keep the document available through
+      // phaseDocuments, but do not let the split preview leak into the next phase.
+      activeDocument: isPhaseTransition ? null : cur.activeDocument,
+      // Clear agent streams ao entrar num novo sprint cycle (coder phase de
+      // qualquer pipeline). Resolvido dinamicamente pela tabela de fases (por
+      // agentId), imune a renumeracoes (dev-v2 coder=16 apos o Design Plan).
+      coderStream:
+        isPhaseTransition && isCoderPhaseForProject(phaseEventPipelineType, event.phase)
+          ? []
+          : cur.coderStream,
+      evaluatorStream:
+        isPhaseTransition && isCoderPhaseForProject(phaseEventPipelineType, event.phase)
+          ? []
+          : cur.evaluatorStream,
       // Reset round counter on phase transition
       currentRound: isPhaseTransition ? 0 : cur.currentRound,
       currentAgent: isPhaseTransition ? '' : cur.currentAgent,
@@ -1253,6 +1325,7 @@ export const usePipelineStore = create<PipelineState>()(
       // field is explicitly present (string) or explicitly null (pipeline ended).
       // This prevents partial phase-changed events from clobbering the badge.
       currentModel: event.currentModel !== undefined ? event.currentModel : cur.currentModel,
+      openDesignLockRejection: nextLockRejection,
     });
 
     // Mark project as done/interrupted/aborted/failed when pipeline concludes (phase === null).
@@ -1391,7 +1464,12 @@ export const usePipelineStore = create<PipelineState>()(
   },
 
   closeDocument: () => {
-    set({ activeDocument: null });
+    const activeProjectId = get().activeProjectId;
+    if (!activeProjectId) {
+      set({ activeDocument: null });
+      return;
+    }
+    get()._setProjectState(activeProjectId, { activeDocument: null });
   },
 
   _handleDocumentUpdated: (data: { projectId: string; path: string; content: string }) => {
@@ -1401,7 +1479,7 @@ export const usePipelineStore = create<PipelineState>()(
     const updatedPhaseDocuments = phase !== null
       ? {
           ...cur.phaseDocuments,
-          [phase]: { path: data.path, label: _getPhaseDocLabel(phase) },
+          [phase]: { path: data.path, label: _getPhaseDocLabel(phase, data.path) },
         }
       : cur.phaseDocuments;
     get()._setProjectState(data.projectId, {
@@ -1468,11 +1546,14 @@ export const usePipelineStore = create<PipelineState>()(
             break;
           }
           // Route per-phase to coderStream/evaluatorStream so the SprintExecutionView
-          // panels render live. Coder phases: 10 (security) | 13 (dev). Evaluator: 11 | 14.
+          // panels render live. Fase do Coder/Evaluator resolvida dinamicamente
+          // pela tabela de fases (por agentId): dev/feature 13/14, security/arch
+          // 10/11, development-v2 16/17.
           const cur = get().projectStates.get(eventProjectId);
           const chunkPhase = chunk.phase ?? cur?.currentPhase ?? null;
-          const isCoderPhase = chunkPhase === 10 || chunkPhase === 13;
-          const isEvaluatorPhase = chunkPhase === 11 || chunkPhase === 14;
+          const chunkPipelineType = get().projects.find((p) => p.id === eventProjectId)?.pipelineType;
+          const isCoderPhase = isCoderPhaseForProject(chunkPipelineType, chunkPhase);
+          const isEvaluatorPhase = isEvaluatorPhaseForProject(chunkPipelineType, chunkPhase);
           if (isCoderPhase || isEvaluatorPhase) {
             const agent = isEvaluatorPhase ? 'evaluator' : 'coder';
             store._appendAgentStream(eventProjectId, agent, { type: 'text', content: chunk.content });
@@ -1498,8 +1579,10 @@ export const usePipelineStore = create<PipelineState>()(
           }
           const cur = get().projectStates.get(eventProjectId);
           const chunkPhase = chunk.phase ?? cur?.currentPhase ?? null;
-          const isCoderPhase = chunkPhase === 10 || chunkPhase === 13;
-          const isEvaluatorPhase = chunkPhase === 11 || chunkPhase === 14;
+          // Mesmas fases que o handler de 'text' acima (resolucao dinamica por agentId).
+          const chunkPipelineType = get().projects.find((p) => p.id === eventProjectId)?.pipelineType;
+          const isCoderPhase = isCoderPhaseForProject(chunkPipelineType, chunkPhase);
+          const isEvaluatorPhase = isEvaluatorPhaseForProject(chunkPipelineType, chunkPhase);
           if (isCoderPhase || isEvaluatorPhase) {
             const agent = isEvaluatorPhase ? 'evaluator' : 'coder';
             store._appendAgentStream(eventProjectId, agent, { type: 'tool_use', tool: chunk.tool });
@@ -1797,6 +1880,7 @@ const PHASE_DOC_LABELS: Record<number, string> = {
   14: 'Ver Sprints',
 };
 
-function _getPhaseDocLabel(phase: number): string {
+function _getPhaseDocLabel(phase: number, filePath?: string): string {
+  if (filePath?.endsWith('/open-design-prompt.md')) return 'Ver Prompt OD';
   return PHASE_DOC_LABELS[phase] ?? `Ver Documento (Fase ${phase})`;
 }

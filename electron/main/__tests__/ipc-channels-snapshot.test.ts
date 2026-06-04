@@ -561,9 +561,439 @@ describe('IPC channel payload snapshots', () => {
   });
 
   // -------------------------------------------------------------------------
+  // open-design:* — 16 canais (12 lifecycle + 3 view bridge + 1 destructive).
+  // Sprint 2: preflight/setup/start/stop/restart/status (6 lifecycle).
+  // Sprint 3: set-view-bounds/show-view/hide-view (3 view bridge — WebContentsView).
+  // Sprint 4: build-initial-prompt/inject-initial-prompt/snapshot/open-artifact (4 lifecycle).
+  // Sprint 5: lock/get-locked-snapshot/destructive-unlock (3 = 2 lifecycle + 1 destructive).
+  // Total verified in Sprint 7: 16 channels.
+  // -------------------------------------------------------------------------
+
+  describe('open-design channels (registry)', () => {
+    it('preflight result shape (vendor-missing)', () => {
+      // Sprint 1: PreflightResult shape reduzido (SPEC L252-284, L1035).
+      const payload = {
+        ok: false,
+        vendorRoot: '/app/vendor/open-design',
+        status: 'vendor-missing',
+        reason: 'vendor/open-design ausente em /app/vendor/open-design. Rode `git status` e recupere o vendor.',
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('preflight result shape (deps-missing)', () => {
+      const payload = {
+        ok: false,
+        vendorRoot: '/app/vendor/open-design',
+        status: 'deps-missing',
+        reason: 'node_modules ausente no vendor. boot-installer cuida disso em background.',
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('preflight result shape (ready)', () => {
+      const payload = {
+        ok: true,
+        vendorRoot: '/app/vendor/open-design',
+        status: 'ready',
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('boot install status shape (installing)', () => {
+      const payload = { kind: 'installing', runner: 'corepack', startedAt: '2026-05-11T10:00:00.000Z' };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('boot install status shape (ready)', () => {
+      const payload = { kind: 'ready', finishedAt: '2026-05-11T10:05:00.000Z' };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('boot install status shape (failed)', () => {
+      const payload = { kind: 'failed', error: 'pnpm install exited with code 1', failedAt: '2026-05-11T10:05:00.000Z' };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('boot install stream event shapes', () => {
+      const events = [
+        { kind: 'start', runner: 'corepack' },
+        { kind: 'stdout', chunk: 'Progress: resolved 1234/2000\n' },
+        { kind: 'stderr', chunk: ' WARN deprecated\n' },
+        { kind: 'exit', code: 0, signal: null },
+        { kind: 'error', message: 'spawn ENOENT' },
+      ];
+      expect(events).toMatchSnapshot();
+    });
+
+    // Sprint 2 (SPEC L591-737): session-config + bootstrap channels.
+
+    it('session config shape (Sprint 2)', () => {
+      const payload = {
+        agentId: 'claude',
+        model: 'claude-opus-4-7',
+        reasoning: 'high',
+        designSystemId: 'lc-default',
+        memoryEnabled: false,
+        mcpServerIds: [],
+        locale: 'pt-BR',
+        configuredAt: '2026-05-11T00:00:00.000Z',
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('set-session-config ok response shape (Sprint 2)', () => {
+      const payload = { ok: true };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('set-session-config error response shape (Sprint 2 — secret policy)', () => {
+      const payload = {
+        error: 'OpenDesignSessionConfig: chave proibida em "apiKey". Nomes contendo "token"/"apiKey" ou terminando em "key" sao bloqueados (use o Vault do LionClaw ou .od/media-config.json para credenciais).',
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('ensure-session ok response shape (Sprint 2 — BootstrapResult)', () => {
+      const payload = {
+        openDesignProjectId: 'lionclaw-runabc',
+        conversationId: 'conv_xyz',
+        webUrl: 'http://127.0.0.1:5175/projects/lionclaw-runabc?host=lionclaw&locale=pt-BR',
+        initialPromptHash: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
+        initialPromptSentAt: '2026-05-11T10:00:00.000Z',
+        bootstrappedAt: '2026-05-11T10:00:00.000Z',
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('ensure-session error response shape (Sprint 2)', () => {
+      const payload = { error: 'boot install not ready (kind=installing); aguarde o motor de design concluir a preparacao' };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('start result shape (ok)', () => {
+      const payload = { ok: true, daemonUrl: 'http://127.0.0.1:7457', webUrl: 'http://127.0.0.1:5175' };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('start result shape (error)', () => {
+      const payload = { error: 'Open Design daemon did not become healthy in time' };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('status result shape (running)', () => {
+      const payload = { running: true, daemonUrl: 'http://127.0.0.1:7457', webUrl: 'http://127.0.0.1:5175', daemonPort: 7457, webPort: 5175 };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('status result shape (stopped)', () => {
+      const payload = { running: false, daemonUrl: null, webUrl: null, daemonPort: null, webPort: null };
+      expect(payload).toMatchSnapshot();
+    });
+
+    // Sprint 5: lock and get-locked-snapshot are now implemented (no longer stubs).
+    // Sprint 4 (SPEC L821-873): lock e interno do PipelineEngine. O canal IPC
+    // `open-design:lock` continua respondendo, mas APENAS com erro fixo
+    // (`window.lionclaw.openDesign.lock` foi removido do preload publico).
+    // O shape `ok`/`rejected` representa o retorno da funcao interna `lock()`
+    // chamada via `pipeline:approve` da fase 4 (engine-internal).
+
+    it('lock ok response shape (Sprint 4 — internal lock(), now with 6 paths)', () => {
+      const payload = {
+        ok: true,
+        snapshotDir: '/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest',
+        manifestPath: '/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/manifest.json',
+        contractPath: '/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-contract.json',
+        briefPath: '/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-brief.md',
+        reportPath: '/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-lock-report.md',
+        lockReportPath: '/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-lock-report.md',
+        artifactHtmlPath: '/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/artifact/index.html',
+        lockedAt: '2026-05-10T00:00:00.000Z',
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('lock rejected response shape (Sprint 4 — internal lock())', () => {
+      const payload = {
+        ok: false,
+        reportPath: '/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-lock-report.md',
+        lockReportPath: '/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-lock-report.md',
+        report: {
+          ok: false,
+          problems: [
+            {
+              rule: '10.2.3',
+              item: 'Tela "Relatorios" (screen-reports)',
+              hint: 'O design tentou criar/exigir "nova tela", que viola a regra pos-lock. Remova no Open Design ou cancele este run.',
+            },
+          ],
+        },
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('lock error response shape (Sprint 5)', () => {
+      const payload = { error: 'snapshot failed: Could not obtain artifact' };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('open-design:lock public IPC handler returns fixed error (Sprint 4)', () => {
+      // Sprint 4 (SPEC L858-869): canal publico permanece registrado mas
+      // sempre retorna erro fixo, mesmo se DevTools invocar diretamente.
+      const payload = {
+        error: 'Use pipeline:approve na fase 4; open-design:lock e interno do PipelineEngine',
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('get-locked-snapshot ok response shape (Sprint 5)', () => {
+      const payload = {
+        ok: true,
+        paths: {
+          snapshotDir: '/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest',
+          manifestPath: '/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/manifest.json',
+          contractPath: '/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-contract.json',
+          artifactHtmlPath: '/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/artifact/index.html',
+        },
+        lockedAt: '2026-05-10T00:00:00.000Z',
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('get-locked-snapshot not-locked error shape (Sprint 5)', () => {
+      const payload = { error: 'not-locked' };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('destructive-unlock ok response shape (Sprint 5 — 16th channel)', () => {
+      const payload = {
+        ok: true,
+        designRevisionId: 'rev-1715000000000-abc123',
+        archivePath: '/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/revisions/rev-1715000000000-abc123',
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('destructive-unlock invalid confirmation error shape (Sprint 5)', () => {
+      const payload = { error: 'invalid-confirmation' };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('pipeline:phase-changed lock rejected payload shape (Sprint 5)', () => {
+      const payload = {
+        projectId: 'proj_dev_v2',
+        phase: 4,
+        phaseName: 'Open Design Studio',
+        status: 'running',
+        awaitingUser: true,
+        metadata: {
+          openDesignLockRejected: true,
+          rejectedLockPhase: 5,
+          reportPath: '/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-lock-report.md',
+        },
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('pipeline:phase-changed destructive-unlock restarted payload shape (Sprint 5)', () => {
+      const payload = {
+        projectId: 'proj_dev_v2',
+        phase: 4,
+        phaseName: 'Open Design Studio',
+        status: 'running',
+        awaitingUser: true,
+        metadata: {
+          designRevisionRestarted: true,
+          designRevisionId: 'rev-1715000000000-abc123',
+          archivePath: '/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/revisions/rev-1715000000000-abc123',
+        },
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('build-initial-prompt ok response shape', () => {
+      const payload = {
+        ok: true,
+        promptPath: '/projects/demo/.lionclaw/runs/run-abc/open-design/input/open-design-initial-prompt.md',
+        prompt: '## Prompt\n...',
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('build-initial-prompt error response shape', () => {
+      const payload = { error: 'Discovery file not found: /path/discovery.md' };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('inject-initial-prompt clipboard mode response shape', () => {
+      const payload = { ok: true, mode: 'clipboard', prompt: '## Prompt\n...' };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('snapshot ok response shape', () => {
+      const payload = {
+        ok: true,
+        paths: {
+          snapshotDir: '/projects/demo/.lionclaw/runs/run-abc/open-design/snapshots/latest',
+          manifestPath: '/projects/demo/.lionclaw/runs/run-abc/open-design/snapshots/latest/manifest.json',
+          contractPath: '/projects/demo/.lionclaw/runs/run-abc/open-design/snapshots/latest/design-contract.json',
+          artifactHtmlPath: '/projects/demo/.lionclaw/runs/run-abc/open-design/snapshots/latest/artifact/index.html',
+        },
+        hashes: {
+          htmlSha256: 'abc123deadbeef',
+          contractSha256: 'def456cafebabe',
+        },
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('snapshot error response shape', () => {
+      const payload = { error: 'Could not obtain artifact: OD daemon unavailable and no filesystem artifact found' };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('open-artifact ok response shape', () => {
+      const payload = {
+        ok: true,
+        htmlPath: '/projects/demo/.lionclaw/runs/run-abc/open-design/snapshots/latest/artifact/index.html',
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('open-artifact not-locked error shape', () => {
+      const payload = { error: 'not-locked' };
+      expect(payload).toMatchSnapshot();
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // open-design:* view bridge — 3 canais Sprint 3 (WebContentsView positioning).
+  // -------------------------------------------------------------------------
+
+  describe('open-design view bridge', () => {
+    it('set-view-bounds ok response', () => {
+      const payload = { ok: true };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('set-view-bounds error response', () => {
+      const payload = { error: 'Error: webview module not loaded' };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('show-view request shape (url + bounds)', () => {
+      const payload = {
+        url: 'http://127.0.0.1:5175',
+        bounds: { x: 240, y: 48, width: 1200, height: 800 },
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('show-view ok response', () => {
+      const payload = { ok: true };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('show-view error response (no-main-window)', () => {
+      const payload = { error: 'no-main-window' };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('show-view error response (module error)', () => {
+      const payload = { error: 'Error: webview module not loaded' };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('set-view-bounds request shape (bounds only)', () => {
+      const payload = { x: 240, y: 48, width: 1200, height: 800 };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('hide-view ok response', () => {
+      const payload = { ok: true };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('hide-view error response', () => {
+      const payload = { error: 'Error: webview module not loaded' };
+      expect(payload).toMatchSnapshot();
+    });
+  });
+
+  // -------------------------------------------------------------------------
   // pipeline:audit-agent-progress — progresso continuo (throttled) de cada
   // agente de auditoria. Mais campos que pipeline:security-agent-status.
   // -------------------------------------------------------------------------
+
+  // -------------------------------------------------------------------------
+  // pricing:calculate — Sprint 6 (F003). Novo handler de calculo de custo.
+  // Nenhum handler existente foi removido/renomeado (R2).
+  // -------------------------------------------------------------------------
+
+  describe('pricing:calculate', () => {
+    it('request shape — claude sonnet', () => {
+      const payload = {
+        runtime: 'claude-sdk',
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-6',
+        inputTokens: 12_500,
+        outputTokens: 3_200,
+        cacheReadTokens: 800,
+        cacheCreationTokens: 0,
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('response shape — custo positivo', () => {
+      const payload = { costUsd: 0.01234 };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('response shape — local provider (costUsd 0)', () => {
+      const payload = { costUsd: 0 };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('response shape — custom sem pricing (costUsd null)', () => {
+      const payload = { costUsd: null };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('request shape — local ollama', () => {
+      const payload = {
+        runtime: 'lion-sdk',
+        provider: 'ollama',
+        model: 'llama3:8b',
+        inputTokens: 5_000,
+        outputTokens: 800,
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('request shape — openai-compat preset kimi', () => {
+      const payload = {
+        runtime: 'lion-sdk',
+        provider: 'openai-compatible',
+        model: 'moonshot-v1-32k',
+        presetId: 'kimi',
+        inputTokens: 8_000,
+        outputTokens: 1_500,
+      };
+      expect(payload).toMatchSnapshot();
+    });
+
+    it('request shape — openai-compat custom (sem pricing)', () => {
+      const payload = {
+        runtime: 'lion-sdk',
+        provider: 'openai-compatible',
+        model: 'my-private-model',
+        presetId: 'custom',
+        inputTokens: 8_000,
+        outputTokens: 1_500,
+      };
+      expect(payload).toMatchSnapshot();
+    });
+  });
 
   describe('pipeline:audit-agent-progress', () => {
     it('running progress', () => {

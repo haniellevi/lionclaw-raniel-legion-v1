@@ -19,7 +19,7 @@ export const securityResolutionTracker: Omit<AgentConfig, 'sortOrder'> = {
   effort: 'low' as const,
   thinking: 'disabled' as const,
   thinkingBudget: 0,
-  maxTurns: 15,
+  maxTurns: 80,
   maxToolRounds: 10,
   allowedTools: ['Read', 'Grep', 'Write'],
   mcpServers: [],

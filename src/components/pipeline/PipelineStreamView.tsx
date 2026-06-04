@@ -243,6 +243,7 @@ export function PipelineStreamView({ phaseName, nextPhaseName }: PipelineStreamV
   const abortPipeline = usePipelineStore(s => s.abortPipeline);
 
   const bottomRef = useRef<HTMLDivElement>(null);
+  const scrollRafRef = useRef<number | null>(null);
 
   // Track retry count locally across error+retry cycles
   const [retryCount, setRetryCount] = useState(0);
@@ -254,10 +255,32 @@ export function PipelineStreamView({ phaseName, nextPhaseName }: PipelineStreamV
     setRetryCount(0);
   }, [phaseName]);
 
-  // Auto-scroll as content arrives
+  // Auto-scroll as content arrives — throttled to ONE instant scroll per animation
+  // frame. Smooth-scroll on every chunk thrashed the main thread on high-frequency
+  // streams (codex emits token-level message + reasoning deltas), freezing the UI.
+  // Instant scroll coalesced via requestAnimationFrame is cheap and keeps the same
+  // behavior (always tracks the bottom while streaming).
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      bottomRef.current?.scrollIntoView({ behavior: 'auto' });
+    });
   }, [streamContent, currentToolCalls]);
+
+  // Cancel any pending scroll frame on unmount. Null the ref too: under React
+  // StrictMode (dev) the mount runs setup -> cleanup -> setup; cancelling without
+  // nulling leaves a non-null (but dead) handle, so the re-setup hits the early
+  // return above and never reschedules — auto-scroll would silently die in dev.
+  // Nulling keeps dev behavior identical to prod.
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
 
   // Detect phase completion: streaming stops and there's content => show transition
   const prevIsStreaming = useRef(isStreaming);

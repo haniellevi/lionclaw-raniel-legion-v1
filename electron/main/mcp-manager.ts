@@ -2,7 +2,7 @@ import { ChildProcess, spawn } from 'child_process';
 import { getDb } from './db';
 import { getSecret } from './secrets-vault';
 import { createLogger } from './logger';
-import type { MCPServerConfig } from '../../src/types';
+import type { MCPServerConfig, OrchestratorRuntime } from '../../src/types';
 import { Readable } from 'stream';
 import { getAppVersion } from './app-version';
 
@@ -67,9 +67,15 @@ export async function startServer(id: string): Promise<void> {
     }
   }
 
+  // Windows: comandos que sao wrappers .cmd (npx/npm/pnpm/yarn) precisam de
+  // shell para o spawn resolver o .cmd — sem isso dao ENOENT. node/.exe e
+  // caminhos absolutos (MCPs built-in/remotos usam 'node') rodam direto e NAO
+  // usam shell (evita problemas de escaping com espacos no caminho).
+  const needsShell = process.platform === 'win32' && /^(npx|npm|pnpm|yarn)$/i.test(config.command);
   const proc = spawn(config.command, config.args, {
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
+    shell: needsShell,
   });
 
   proc.stdout?.on('data', (data: Buffer) => {
@@ -163,9 +169,31 @@ export function getServerStatus(id: string): 'running' | 'stopped' | 'error' {
 
 /**
  * Build MCP config object for Agent SDK.
+ *
+ * SPEC-001 Sprint 3 (SP-3.2): per-surface visibility filter.
+ *  - opts omitted OR opts.surface omitted: returns servers where visible_to='all'
+ *    (default path; bit-identical to pre-SPEC behavior because every existing row
+ *    has visible_to='all').
+ *  - opts.surface in {'codex-sdk','lion-sdk'}: returns servers where
+ *    visible_to IN ('all','codex-lion-only') (the 3 helper MCPs become visible).
+ *  - opts.surface in {'claude-sdk','claude-compat-sdk'}: same as default
+ *    (returns visible_to='all').
+ *
+ * Reviewer note (SP-3.4): the visibility filter lives EXCLUSIVELY in this
+ * function. All other mcp-manager functions iterate ALL active MCPs as today.
  */
-export async function getMCPConfigForAgent(agentId?: string): Promise<Record<string, { command: string; args: string[]; env?: Record<string, string> }> | undefined> {
+export async function getMCPConfigForAgent(
+  agentId?: string,
+  opts?: { surface?: OrchestratorRuntime },
+): Promise<Record<string, { command: string; args: string[]; env?: Record<string, string> }> | undefined> {
   const db = getDb();
+
+  // Decide allowed visible_to values from the surface (SP-3.2).
+  const surface = opts?.surface;
+  const includeCodexLionOnly = surface === 'codex-sdk' || surface === 'lion-sdk';
+  const allowedVisibility: Array<'all' | 'codex-lion-only'> = includeCodexLionOnly
+    ? ['all', 'codex-lion-only']
+    : ['all'];
 
   let serverIds: string[] = [];
   if (agentId) {
@@ -175,7 +203,7 @@ export async function getMCPConfigForAgent(agentId?: string): Promise<Record<str
     }
   }
 
-  // If called for a specific agent with no MCPs selected, respect that — return nothing.
+  // If called for a specific agent with no MCPs selected, respect that - return nothing.
   // Only fall back to all active MCPs when no agentId (i.e. main orchestrator).
   if (serverIds.length === 0) {
     if (agentId) return undefined;
@@ -188,28 +216,33 @@ export async function getMCPConfigForAgent(agentId?: string): Promise<Record<str
   const config: Record<string, { command: string; args: string[]; env?: Record<string, string> }> = {};
   for (const id of serverIds) {
     const server = getMCPServer(id);
-    if (server) {
-      const entry: { command: string; args: string[]; env?: Record<string, string> } = {
-        command: server.command,
-        args: server.args,
-      };
+    if (!server) continue;
 
-      // Resolve env keys from vault for the Agent SDK to inject
-      if (server.envKeys.length > 0) {
-        const env: Record<string, string> = {};
-        for (const key of server.envKeys) {
-          const value = await getSecret(key);
-          if (value) {
-            env[key] = value;
-          }
-        }
-        if (Object.keys(env).length > 0) {
-          entry.env = env;
+    // SP-3.2: enforce visibility filter HERE and only here.
+    // mapServer coerces NULL/undefined visibleTo to 'all', so the check is total.
+    const serverVisibility = server.visibleTo ?? 'all';
+    if (!allowedVisibility.includes(serverVisibility)) continue;
+
+    const entry: { command: string; args: string[]; env?: Record<string, string> } = {
+      command: server.command,
+      args: server.args,
+    };
+
+    // Resolve env keys from vault for the Agent SDK to inject
+    if (server.envKeys.length > 0) {
+      const env: Record<string, string> = {};
+      for (const key of server.envKeys) {
+        const value = await getSecret(key);
+        if (value) {
+          env[key] = value;
         }
       }
-
-      config[id] = entry;
+      if (Object.keys(env).length > 0) {
+        entry.env = env;
+      }
     }
+
+    config[id] = entry;
   }
 
   return Object.keys(config).length > 0 ? config : undefined;
@@ -431,11 +464,22 @@ function getMCPServer(id: string): MCPServerConfig | undefined {
 
 export function createMCPServer(config: Omit<MCPServerConfig, 'status'>): MCPServerConfig {
   const db = getDb();
+  // SP-3.4: write visible_to column (data plumbing only, no filter logic).
+  // Coerces undefined to 'all' to match the DB DEFAULT (migration v62).
+  const visibleTo = config.visibleTo ?? 'all';
   db.prepare(`
-    INSERT INTO mcp_servers (id, name, command, args, env_keys, is_active)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(config.id, config.name, config.command, JSON.stringify(config.args), JSON.stringify(config.envKeys), config.isActive ? 1 : 0);
-  return { ...config, status: 'stopped' };
+    INSERT INTO mcp_servers (id, name, command, args, env_keys, is_active, visible_to)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    config.id,
+    config.name,
+    config.command,
+    JSON.stringify(config.args),
+    JSON.stringify(config.envKeys),
+    config.isActive ? 1 : 0,
+    visibleTo,
+  );
+  return { ...config, visibleTo, status: 'stopped' };
 }
 
 export function updateMCPServer(id: string, updates: Partial<MCPServerConfig>): MCPServerConfig {
@@ -448,6 +492,8 @@ export function updateMCPServer(id: string, updates: Partial<MCPServerConfig>): 
   if (updates.args !== undefined) { fields.push('args = ?'); values.push(JSON.stringify(updates.args)); }
   if (updates.envKeys !== undefined) { fields.push('env_keys = ?'); values.push(JSON.stringify(updates.envKeys)); }
   if (updates.isActive !== undefined) { fields.push('is_active = ?'); values.push(updates.isActive ? 1 : 0); }
+  // SP-3.4: write visible_to column when present (data plumbing only, no filter logic).
+  if (updates.visibleTo !== undefined) { fields.push('visible_to = ?'); values.push(updates.visibleTo); }
 
   if (fields.length > 0) {
     values.push(id);
@@ -466,6 +512,12 @@ export function deleteMCPServer(id: string): void {
 
 function mapServer(row: Record<string, unknown>): MCPServerConfig {
   const id = row['id'] as string;
+  // SP-3.1: read visible_to column. NULL/undefined coerces to 'all' for pre-migration
+  // safety and to keep the column optional in TypeScript. Plumbing only - the filter
+  // lives in getMCPConfigForAgent.
+  const rawVisibility = row['visible_to'];
+  const visibleTo: 'all' | 'codex-lion-only' =
+    rawVisibility === 'codex-lion-only' ? 'codex-lion-only' : 'all';
   return {
     id,
     name: row['name'] as string,
@@ -474,6 +526,7 @@ function mapServer(row: Record<string, unknown>): MCPServerConfig {
     args: JSON.parse((row['args'] as string) || '[]'),
     envKeys: JSON.parse((row['env_keys'] as string) || '[]'),
     isActive: (row['is_active'] as number) === 1,
+    visibleTo,
     status: getServerStatus(id),
   };
 }

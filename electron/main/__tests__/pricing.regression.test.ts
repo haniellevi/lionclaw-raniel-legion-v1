@@ -9,7 +9,8 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { calculateCost, hasKnownPricing, MODEL_PRICING } from '../pricing';
+import { calculateCost, hasKnownPricing, MODEL_PRICING, PRESET_MODEL_PRICING, pricingCalculate } from '../pricing';
+import { VERTEX_MODEL_CATALOG } from '../../../src/constants/vertex-gemini-models';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -43,6 +44,7 @@ describe('pricing.regression: modelos Claude conhecidos', () => {
     { model: 'opus',    inputRate: 5.00, outputRate: 25.00, cacheReadRate: 0.50, cacheCreationRate: 6.25 },
     { model: 'haiku',   inputRate: 1.00, outputRate: 5.00,  cacheReadRate: 0.10, cacheCreationRate: 1.25 },
     // Modelos datados
+    { model: 'claude-opus-4-8',           inputRate: 5.00,  outputRate: 25.00, cacheReadRate: 0.50, cacheCreationRate: 6.25 },
     { model: 'claude-opus-4-7',           inputRate: 5.00,  outputRate: 25.00, cacheReadRate: 0.50, cacheCreationRate: 6.25 },
     { model: 'claude-sonnet-4-6',         inputRate: 3.00,  outputRate: 15.00, cacheReadRate: 0.30, cacheCreationRate: 3.75 },
     { model: 'claude-haiku-4-5-20251001', inputRate: 1.00,  outputRate: 5.00,  cacheReadRate: 0.10, cacheCreationRate: 1.25 },
@@ -119,6 +121,7 @@ describe('pricing.regression: fallback Claude por keyword', () => {
 describe('hasKnownPricing', () => {
   it('retorna true para modelos Claude mapeados diretamente', () => {
     expect(hasKnownPricing('claude-sonnet-4-6')).toBe(true);
+    expect(hasKnownPricing('claude-opus-4-8')).toBe(true);
     expect(hasKnownPricing('claude-opus-4-7')).toBe(true);
     expect(hasKnownPricing('claude-haiku-4-5-20251001')).toBe(true);
     expect(hasKnownPricing('sonnet')).toBe(true);
@@ -216,6 +219,7 @@ describe('pricing: integridade de MODEL_PRICING', () => {
     'sonnet',
     'opus',
     'haiku',
+    'claude-opus-4-8',
     'claude-opus-4-7',
     'claude-sonnet-4-6',
     'claude-haiku-4-5-20251001',
@@ -271,5 +275,189 @@ describe('pricing: calculo composto', () => {
     const costWithoutCache = calculateCost('sonnet', 1_000_000, 0);
     // Com cache passado como 0, pureInput = totalInput - 0 - 0 = totalInput => igual
     expect(costWithCache).toBeCloseTo(costWithoutCache, 6);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// SPEC-003 §12.2: Vertex Gemini pricing -> { costUsd: null } (unknown)
+// ---------------------------------------------------------------------------
+
+describe('pricing.regression: Vertex Gemini (SPEC-003 §12.2)', () => {
+  it.each(VERTEX_MODEL_CATALOG.map((m) => m.id))(
+    'pricingCalculate retorna { costUsd: null } para %s (unknown pricing)',
+    (modelId) => {
+      const result = pricingCalculate({
+        runtime: 'lion-sdk',
+        provider: 'vertex-ai',
+        model: modelId,
+        inputTokens: 100,
+        outputTokens: 200,
+      });
+      expect(result).toEqual({ costUsd: null });
+    },
+  );
+
+  it('Vertex Gemini com modelo arbitrario retorna { costUsd: null } (nunca $0)', () => {
+    const result = pricingCalculate({
+      runtime: 'lion-sdk',
+      provider: 'vertex-ai',
+      model: 'gemini-future-3.5-pro',
+      inputTokens: 1_000_000,
+      outputTokens: 500_000,
+    });
+    expect(result).toEqual({ costUsd: null });
+    // Critico: NAO eh zero -- zero seria interpretado como "gratis"
+    expect(result.costUsd).not.toBe(0);
+  });
+
+  it('Vertex Gemini branch vem ANTES do fallthrough calculateCost', () => {
+    // Pre-requisito: o modelo nao deve ter entrada em MODEL_PRICING.
+    // Se isso quebrar no futuro (alguem adicionar pricing), o teste sinaliza.
+    expect(MODEL_PRICING['gemini-3-flash-preview']).toBeUndefined();
+    // Confirma que pricingCalculate retorna null, nao o resultado generico.
+    const result = pricingCalculate({
+      runtime: 'lion-sdk',
+      provider: 'vertex-ai',
+      model: 'gemini-3-flash-preview',
+      inputTokens: 100,
+      outputTokens: 100,
+    });
+    expect(result).toEqual({ costUsd: null });
+  });
+
+  it('R2 — outros providers nao foram afetados (claude-sdk continua calculando)', () => {
+    const result = pricingCalculate({
+      runtime: 'claude-sdk',
+      provider: 'anthropic',
+      model: 'sonnet',
+      inputTokens: 1_000_000,
+      outputTokens: 0,
+    });
+    expect(result.costUsd).toBeCloseTo(3.0, 6);
+  });
+
+  it('R2 — local providers (ollama) continuam retornando $0', () => {
+    const result = pricingCalculate({
+      runtime: 'lion-sdk',
+      provider: 'ollama',
+      model: 'llama3.1:8b',
+      inputTokens: 1000,
+      outputTokens: 1000,
+    });
+    expect(result.costUsd).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// SPEC-004 §5.7: MiniMax Token Plan pricing em MODEL_PRICING top-level
+// ---------------------------------------------------------------------------
+
+describe('pricing: SPEC-004 MiniMax Token Plan (MODEL_PRICING top-level)', () => {
+  // Valores oficiais — fonte: https://platform.minimax.io/document/Pricing
+  // Atualizados via commit 182f6f8 (SPEC-005). M2.5 reajustado de $0.15/$1.15
+  // para $0.30/$1.20 ao alinhar com a tabela oficial. Highspeed agora cobra 2x.
+  // Cache write (cacheCreation) cobrado em $0.375 (era 0).
+
+  it('MODEL_PRICING tem entrada para minimax-m2.7 (lowercase)', () => {
+    expect(MODEL_PRICING['minimax-m2.7']).toEqual({
+      input: 0.30,
+      output: 1.20,
+      cacheRead: 0.06,
+      cacheCreation: 0.375,
+    });
+  });
+
+  it('MODEL_PRICING tem entrada para minimax-m2.7-highspeed (lowercase)', () => {
+    expect(MODEL_PRICING['minimax-m2.7-highspeed']).toEqual({
+      input: 0.60,
+      output: 2.40,
+      cacheRead: 0.06,
+      cacheCreation: 0.375,
+    });
+  });
+
+  it('MODEL_PRICING tem entrada para minimax-m2.5 (lowercase)', () => {
+    expect(MODEL_PRICING['minimax-m2.5']).toEqual({
+      input: 0.30,
+      output: 1.20,
+      cacheRead: 0.03,
+      cacheCreation: 0.375,
+    });
+  });
+
+  it('MODEL_PRICING tem entrada para minimax-m2.5-highspeed (lowercase)', () => {
+    expect(MODEL_PRICING['minimax-m2.5-highspeed']).toEqual({
+      input: 0.60,
+      output: 2.40,
+      cacheRead: 0.03,
+      cacheCreation: 0.375,
+    });
+  });
+
+  it('calculateCost(MiniMax-M2.7, 1M, 1M) retorna 1.50 (case-insensitive via toLowerCase)', () => {
+    // calculateCost faz `model.toLowerCase()` antes do lookup. As chaves em
+    // MODEL_PRICING sao lowercase (`'minimax-m2.7'`), entao o lookup bate
+    // mesmo quando o caller passa o `model.id` CamelCase de CLAUDE_COMPAT_PRESETS.
+    // Formula: 1M * 0.30 (input) + 1M * 1.20 (output) = 1.50. Ver SPEC-004 §5.7.
+    const cost = calculateCost('MiniMax-M2.7', 1_000_000, 1_000_000, 0, 0);
+    expect(cost).toBeCloseTo(1.50, 4);
+  });
+
+  it('calculateCost e case-insensitive: CamelCase e lowercase retornam o mesmo valor', () => {
+    // Confirma que `MiniMax-M2.7` (case original do preset) e `minimax-m2.7`
+    // (lowercase) batem na mesma entry via `model.toLowerCase()`.
+    const costCamel = calculateCost('MiniMax-M2.7', 1_000_000, 1_000_000, 0, 0);
+    const costLower = calculateCost('minimax-m2.7', 1_000_000, 1_000_000, 0, 0);
+    expect(costCamel).toBeCloseTo(costLower, 6);
+    expect(costCamel).toBeCloseTo(1.50, 4);
+  });
+
+  it('formula manual sobre MODEL_PRICING[minimax-m2.7] retorna 1.50 para 1M input + 1M output', () => {
+    // Sanity check dos RATES: 1M * 0.30 + 1M * 1.20 = 1.50.
+    const p = MODEL_PRICING['minimax-m2.7'];
+    const cost = (1_000_000 / 1_000_000) * p.input + (1_000_000 / 1_000_000) * p.output;
+    expect(cost).toBeCloseTo(1.50, 4);
+  });
+
+  it('PRESET_MODEL_PRICING.minimax inclui MiniMax-M3 (pay-as-you-go) + entries originais', () => {
+    // SPEC-007: M3 adicionado ao surface pay-as-you-go (Lion-SDK OpenAI-compatible).
+    // Lookup e match EXATO por id (sem lowercase) -> chave 'MiniMax-M3' (case original do preset).
+    // As entries originais (SPEC-004 §5.7) permanecem; so M3 foi acrescentado.
+    expect(PRESET_MODEL_PRICING.minimax).toBeDefined();
+    const keys = Object.keys(PRESET_MODEL_PRICING.minimax);
+    expect(keys.length).toBe(5);
+    expect(keys.sort()).toEqual(
+      ['MiniMax-M3', 'MiniMax-Text-01', 'abab6.5g-chat', 'abab6.5s-chat', 'minimax-m2'].sort(),
+    );
+    expect(PRESET_MODEL_PRICING.minimax['MiniMax-M3']).toEqual({
+      input: 0.60,
+      output: 2.40,
+      cacheRead: 0.12,
+      cacheCreation: 0,
+    });
+    expect(PRESET_MODEL_PRICING.minimax['MiniMax-Text-01']).toEqual({
+      input: 0.40,
+      output: 2.20,
+      cacheRead: 0,
+      cacheCreation: 0,
+    });
+    expect(PRESET_MODEL_PRICING.minimax['abab6.5s-chat']).toEqual({
+      input: 0.10,
+      output: 0.10,
+      cacheRead: 0,
+      cacheCreation: 0,
+    });
+    expect(PRESET_MODEL_PRICING.minimax['abab6.5g-chat']).toEqual({
+      input: 0.15,
+      output: 0.15,
+      cacheRead: 0,
+      cacheCreation: 0,
+    });
+    expect(PRESET_MODEL_PRICING.minimax['minimax-m2']).toEqual({
+      input: 0.30,
+      output: 1.20,
+      cacheRead: 0.059,
+      cacheCreation: 0,
+    });
   });
 });

@@ -64,6 +64,16 @@ const ARCHITECTURE_ENTRY_POINTS: EntryPoint[] = [
   },
 ];
 
+// ---- Development 2.0 entry points ----
+
+const DEV_V2_ENTRY_POINTS: EntryPoint[] = [
+  {
+    phase: 1,
+    label: 'Discovery',
+    description: 'Comecar do zero com Open Design — discovery, design, PRD, SPEC e implementacao',
+  },
+];
+
 // ---- Pipeline type options ----
 
 interface PipelineTypeOption {
@@ -78,6 +88,12 @@ const PIPELINE_TYPES: PipelineTypeOption[] = [
     type: 'development',
     label: 'Development Pipeline',
     description: 'Discovery, PRD, SPEC e implementacao de produto.',
+    icon: <GitBranch size={20} />,
+  },
+  {
+    type: 'development-v2',
+    label: 'Development 2.0',
+    description: 'Inclui Open Design antes das decisoes tecnicas.',
     icon: <GitBranch size={20} />,
   },
   {
@@ -158,17 +174,19 @@ export function NewPipelineModal({ onClose, onCreated }: NewPipelineModalProps) 
       setSelectedPhase(FEATURE_ENTRY_POINTS[0].phase);
     } else if (pipelineType === 'architecture-review') {
       setSelectedPhase(ARCHITECTURE_ENTRY_POINTS[0].phase);
+    } else if (pipelineType === 'development-v2') {
+      setSelectedPhase(DEV_V2_ENTRY_POINTS[0].phase);
     } else {
       setSelectedPhase(DEV_ENTRY_POINTS[0].phase);
     }
   }, [pipelineType]);
 
   // Derive suggested candidate paths when the project path changes.
-  // Applies to development and feature pipelines (both generate SPEC.md/PRD.md
-  // at the project root). Security uses its own folder convention.
+  // Applies to development, development-v2 and feature pipelines.
+  // Security uses its own folder convention.
   useEffect(() => {
     const path = projectPath.trim();
-    const useSuggested = pipelineType === 'development' || pipelineType === 'feature';
+    const useSuggested = pipelineType === 'development' || pipelineType === 'development-v2' || pipelineType === 'feature';
     if (!path || !useSuggested) {
       setSuggestedSpecPath(null);
       setSuggestedPrdPath(null);
@@ -249,17 +267,14 @@ export function NewPipelineModal({ onClose, onCreated }: NewPipelineModalProps) 
     setSubmitError(null);
 
     try {
+      const useSuggestedPaths = pipelineType === 'development' || pipelineType === 'development-v2' || pipelineType === 'feature';
       const projectId = await createProject({
         name: name.trim(),
         description: description.trim(),
         projectPath: projectPath.trim(),
         startPhase: selectedPhase,
-        specPath: (pipelineType === 'development' || pipelineType === 'feature')
-          ? (suggestedSpecPath ?? undefined)
-          : undefined,
-        prdPath: (pipelineType === 'development' || pipelineType === 'feature')
-          ? (suggestedPrdPath ?? undefined)
-          : undefined,
+        specPath: useSuggestedPaths ? (suggestedSpecPath ?? undefined) : undefined,
+        prdPath: useSuggestedPaths ? (suggestedPrdPath ?? undefined) : undefined,
         pipelineType: pipelineType ?? 'development',
       });
 
@@ -283,7 +298,9 @@ export function NewPipelineModal({ onClose, onCreated }: NewPipelineModalProps) 
         ? FEATURE_ENTRY_POINTS
         : pipelineType === 'architecture-review'
           ? ARCHITECTURE_ENTRY_POINTS
-          : DEV_ENTRY_POINTS;
+          : pipelineType === 'development-v2'
+            ? DEV_V2_ENTRY_POINTS
+            : DEV_ENTRY_POINTS;
 
   // Step label for header
   const stepLabel = step === 0
@@ -341,7 +358,14 @@ export function NewPipelineModal({ onClose, onCreated }: NewPipelineModalProps) 
                     </span>
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between">
-                        <span className="text-xs font-semibold text-zinc-100">{opt.label}</span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-semibold text-zinc-100">{opt.label}</span>
+                          {opt.type === 'development-v2' && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-300 bg-amber-500/20 border border-amber-500/30 rounded">
+                              Beta
+                            </span>
+                          )}
+                        </div>
                         <div
                           className={`w-4 h-4 rounded-full border-2 flex items-center justify-center transition-colors ${
                             pipelineType === opt.type
@@ -441,8 +465,8 @@ export function NewPipelineModal({ onClose, onCreated }: NewPipelineModalProps) 
                   </p>
                 )}
 
-                {/* Suggested path hints — development pipeline only */}
-                {pipelineType === 'development' && projectPath.trim() && (suggestedSpecPath || suggestedPrdPath) && (
+                {/* Suggested path hints — development and development-v2 pipelines */}
+                {(pipelineType === 'development' || pipelineType === 'development-v2') && projectPath.trim() && (suggestedSpecPath || suggestedPrdPath) && (
                   <div className="mt-2 space-y-1">
                     {suggestedSpecPath && (
                       <div className="flex items-center gap-1.5 text-[11px] text-zinc-500">

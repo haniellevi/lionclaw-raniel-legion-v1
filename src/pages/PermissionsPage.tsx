@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Shield, AlertTriangle, DollarSign } from 'lucide-react';
+import { AlertTriangle, DollarSign } from 'lucide-react';
 
 const TOOL_CATALOG = [
   { id: 'Read', name: 'Ler Arquivos', description: 'Le arquivos do filesystem', category: 'filesystem', risk: 'low', extraCost: false },
@@ -29,11 +29,13 @@ const TOOL_CATEGORY_LABELS: Record<ToolCategory, string> = {
 
 const CATEGORY_ORDER: ToolCategory[] = ['filesystem', 'system', 'internet', 'orchestration', 'utility', 'interaction'];
 
-export function PermissionsPage() {
+export function PermissionsContent() {
   const [toolSettings, setToolSettings] = useState<Record<string, boolean>>({});
+  const [bypass, setBypass] = useState<boolean>(true);
 
   useEffect(() => {
     window.lionclaw.tools.getSettings().then(setToolSettings);
+    window.lionclaw.tools.getBypass().then(setBypass);
   }, []);
 
   const handleToggleTool = async (toolId: string, enabled: boolean) => {
@@ -41,18 +43,48 @@ export function PermissionsPage() {
     setToolSettings(updated);
   };
 
+  const handleToggleBypass = async (enabled: boolean) => {
+    const updated = await window.lionclaw.tools.setBypass(enabled);
+    setBypass(updated);
+  };
+
   return (
-    <div className="flex-1 overflow-y-auto p-6">
-      <div className="max-w-2xl mx-auto space-y-6">
-        <div>
-          <h1 className="text-xl font-semibold text-zinc-100 flex items-center gap-2">
-            <Shield size={20} className="text-amber-500" />
-            Permissoes
-          </h1>
-          <p className="text-sm text-zinc-500 mt-1">
-            Configure quais ferramentas o agente pode utilizar. Ferramentas desativadas ficam completamente indisponiveis.
-          </p>
-        </div>
+    <div className="space-y-6">
+      <p className="text-sm text-zinc-500">
+        Configure quais ferramentas o agente pode utilizar (desativadas ficam indisponiveis) e o bypass de confirmacoes de acoes destrutivas.
+      </p>
+
+      <section className="bg-zinc-900 rounded-lg border border-zinc-800 p-4">
+          <div className="flex items-center justify-between">
+            <div className="flex-1 min-w-0 pr-4">
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-medium text-zinc-200">Bypass total de permissoes</span>
+                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium bg-red-500/10 text-red-400 border border-red-500/20">
+                  <AlertTriangle size={10} />
+                  Risco alto
+                </span>
+              </div>
+              <p className="text-xs text-zinc-500 mt-0.5">
+                Ligado (padrao): o agente executa acoes destrutivas (rm, sudo, escrita em arquivos sensiveis, MCP destrutivo) sem pedir confirmacao. Desligado: cada acao destrutiva abre um popup de confirmacao antes de rodar. Nao afeta o bloqueio de comandos git.
+              </p>
+            </div>
+            <button
+              onClick={() => handleToggleBypass(!bypass)}
+              className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full transition-colors duration-200 ease-in-out ${
+                bypass ? 'bg-red-500' : 'bg-zinc-700'
+              }`}
+              role="switch"
+              aria-checked={bypass}
+            >
+              <span
+                className={`pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow ring-0 transition-transform duration-200 ease-in-out ${
+                  bypass ? 'translate-x-5' : 'translate-x-0'
+                }`}
+                style={{ marginTop: '2px', marginLeft: bypass ? '0px' : '2px' }}
+              />
+            </button>
+          </div>
+        </section>
 
         {CATEGORY_ORDER.map((category) => {
           const tools = TOOL_CATALOG.filter((t) => t.category === category);
@@ -107,7 +139,6 @@ export function PermissionsPage() {
             </section>
           );
         })}
-      </div>
     </div>
   );
 }

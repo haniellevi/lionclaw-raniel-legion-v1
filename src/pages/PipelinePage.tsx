@@ -17,9 +17,12 @@ import {
 import { usePipelineStore } from '@/stores/pipeline-store';
 import { useActiveProjectState } from '@/hooks/useActiveProjectState';
 import { shortenModel } from '@/utils/model-display';
-import { PIPELINE_PHASES, SECURITY_PIPELINE_PHASES, FEATURE_PIPELINE_PHASES, ARCHITECTURE_REVIEW_PIPELINE_PHASES } from '@/types/pipeline';
+import { PIPELINE_PHASES, SECURITY_PIPELINE_PHASES, FEATURE_PIPELINE_PHASES, ARCHITECTURE_REVIEW_PIPELINE_PHASES, DEVELOPMENT_V2_PIPELINE_PHASES } from '@/types/pipeline';
 import type { PhaseDefinition } from '@/types/pipeline';
 import type { PipelinePhaseType } from '@/types';
+import OpenDesignStudioPage from '@/pages/OpenDesignStudioPage';
+import { useOpenDesignStore } from '@/stores/open-design-store';
+import { LockedDesignViewer } from '@/components/open-design/LockedDesignViewer';
 import { PipelineProjectList } from '@/components/pipeline/PipelineProjectList';
 import { PipelineProgressBar } from '@/components/pipeline/PipelineProgressBar';
 import { NewPipelineModal } from '@/components/pipeline/NewPipelineModal';
@@ -237,11 +240,14 @@ interface ActivePipelineViewProps {
 function ActivePipelineView({ projectId }: ActivePipelineViewProps) {
   const projects = usePipelineStore(s => s.projects);
   const closeProject = usePipelineStore(s => s.closeProject);
+  // For development-v2 phase 5: show sidecar status in progress bar.
+  const sidecarRunning = useOpenDesignStore((s) => s.sidecarStatus?.running ?? false);
   const pausePipeline = usePipelineStore(s => s.pausePipeline);
   const resumePipeline = usePipelineStore(s => s.resumePipeline);
   const loadMetrics = usePipelineStore(s => s.loadMetrics);
   const closeDocument = usePipelineStore(s => s.closeDocument);
   const loadSecurityAgentStatuses = usePipelineStore(s => s.loadSecurityAgentStatuses);
+  const loadPhaseHistory = usePipelineStore(s => s.loadPhaseHistory);
 
   const currentPhase = useActiveProjectState(s => s.currentPhase) ?? null;
   const phaseStatus = useActiveProjectState(s => s.phaseStatus) ?? '';
@@ -269,7 +275,9 @@ function ActivePipelineView({ projectId }: ActivePipelineViewProps) {
       ? ARCHITECTURE_REVIEW_PIPELINE_PHASES
       : pipelineType === 'feature'
         ? FEATURE_PIPELINE_PHASES
-        : PIPELINE_PHASES;
+        : pipelineType === 'development-v2'
+          ? DEVELOPMENT_V2_PIPELINE_PHASES
+          : PIPELINE_PHASES;
 
   // ---- Dynamic Sets derived from phases array ----
 
@@ -288,10 +296,36 @@ function ActivePipelineView({ projectId }: ActivePipelineViewProps) {
     [phases],
   );
 
+  const terminalProgressPhase = useMemo(
+    () => phases.reduce((max, phase) => Math.max(max, phase.number), 0) + 1,
+    [phases],
+  );
+
+  const progressCurrentPhase =
+    currentPhase ?? (project?.status === 'done' ? terminalProgressPhase : null);
+
   const [actionLoading, setActionLoading] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>('chat');
   const [viewingPhase, setViewingPhase] = useState<number | null>(null);
   const [resetTarget, setResetTarget] = useState<ResetTarget | null>(null);
+
+  // ---- development-v2 phase 5: Open Design Studio gate ----
+  // O StudioPage so eh renderizado quando `isStudioOpen` esta true. Sem esse
+  // gate, o `currentPhase === 5` sozinho forcaria a tela cheia do Studio mesmo
+  // depois que o usuario clica "Voltar ao Pipeline" — o `closeStudio()` setaria
+  // isStudioOpen=false mas a UI nao reagiria.
+  //
+  // Effect abaixo abre o Studio automaticamente quando o pipeline ENTRA na
+  // fase 5 (transicao). Apos fechar via "Voltar ao Pipeline", o effect nao
+  // dispara de novo (deps nao mudam) — o usuario reabre clicando no card da
+  // fase 5 (`handlePhaseClick`).
+  const isStudioOpen = useOpenDesignStore((s) => s.isStudioOpen);
+  const openStudio = useOpenDesignStore((s) => s.openStudio);
+  useEffect(() => {
+    if (pipelineType === 'development-v2' && currentPhase === 5) {
+      openStudio(projectId);
+    }
+  }, [pipelineType, currentPhase, projectId, openStudio]);
 
   // After a renderer reload (dev HMR or app restart), zustand-persist restores
   // activeProjectId from localStorage but the per-project Map is empty, so the
@@ -320,6 +354,19 @@ function ActivePipelineView({ projectId }: ActivePipelineViewProps) {
     loadMetrics(projectId);
   }, [projectId, loadMetrics, currentPhase]);
 
+  // Hidrata as mensagens da fase conversacional ATIVA a partir do DB quando o
+  // store esta vazio (ex: apos restart do app — phaseMessages e em memoria e
+  // some no restart). Sem isso, o chat da fase ativa renderiza vazio e so o
+  // botao de acao aparece. Guarda: nao roda durante stream ao vivo e so quando
+  // nao ha mensagens em memoria — para nao clobberar a conversa em andamento.
+  useEffect(() => {
+    if (currentPhase === null || isStreaming) return;
+    if (!CONVERSATION_PHASES_SET.has(currentPhase)) return;
+    const existing = usePipelineStore.getState().phaseMessages[currentPhase];
+    if (existing && existing.length > 0) return;
+    void loadPhaseHistory(projectId, currentPhase);
+  }, [projectId, currentPhase, isStreaming, CONVERSATION_PHASES_SET, loadPhaseHistory]);
+
   // Hydrate security agent statuses from DB when opening a security project at phase 2
   useEffect(() => {
     if (project?.pipelineType === 'security' && currentPhase === 2) {
@@ -340,6 +387,12 @@ function ActivePipelineView({ projectId }: ActivePipelineViewProps) {
   useEffect(() => {
     setViewingPhase(null);
   }, [currentPhase]);
+
+  useEffect(() => {
+    if (pipelineType === 'development-v2' && currentPhase === 5 && viewingPhase === 5) {
+      setViewingPhase(null);
+    }
+  }, [pipelineType, currentPhase, viewingPhase]);
 
   const handlePause = useCallback(async () => {
     setActionLoading(true);
@@ -363,15 +416,27 @@ function ActivePipelineView({ projectId }: ActivePipelineViewProps) {
       setViewMode('sprints');
       return;
     }
+    // Reabrir o Studio quando o usuario clica no card da fase 5 do
+    // development-v2 (apos ter fechado via "Voltar ao Pipeline"). So vale
+    // enquanto a fase atual ainda eh 4 — fases passadas (apos lock) usam o
+    // historical view normal.
+    if (
+      phaseNumber === 5 &&
+      pipelineType === 'development-v2' &&
+      currentPhase === 5
+    ) {
+      openStudio(projectId);
+      return;
+    }
     // Allow viewing any phase that has already been passed (phase < currentPhase)
     // or has metrics with status 'completed'
     const phaseM = metrics?.phases.find((p) => p.phaseNumber === phaseNumber);
     const isCompleted = phaseM?.status === 'completed';
-    const isPast = currentPhase !== null && phaseNumber < currentPhase;
+    const isPast = progressCurrentPhase !== null && phaseNumber < progressCurrentPhase;
     if (isCompleted || isPast) {
       setViewingPhase(phaseNumber);
     }
-  }, [metrics, currentPhase, SPRINT_EXECUTION_PHASES]);
+  }, [metrics, progressCurrentPhase, currentPhase, SPRINT_EXECUTION_PHASES, pipelineType, projectId, openStudio]);
 
   const handleSprintSelect = useCallback((sprintIndex: number) => {
     // Switch to sprints view and highlight the selected sprint.
@@ -446,14 +511,82 @@ function ActivePipelineView({ projectId }: ActivePipelineViewProps) {
 
   // All phases where the user can send messages (conversation phases derived from phases array).
   // When awaitingUser=true and phase is NOT in this set, the chat input is hidden.
-  const isConversationPhase = currentPhase !== null && CONVERSATION_PHASES_SET.has(currentPhase);
-  const showChatInput = (!awaitingUser || isConversationPhase) && !isDone && !isFailed;
+  // dev-v2 phase 12 is statically type:'auto' (Spec Generation), but after the auto
+  // loop it transitions into a conversational spec-review (status 'awaiting-spec-review')
+  // driven by the dedicated pipe2-spec-validator. The user MUST be able to reply so the
+  // validator can edit SPEC.md. Mirror PipelineChatView.tsx 5.9 report-panel branch.
+  const isConversationPhase =
+    (currentPhase !== null && CONVERSATION_PHASES_SET.has(currentPhase)) ||
+    (pipelineType === 'development-v2' && currentPhase === 12);
+  // Fase conversacional INTERROMPIDA (ex: Lion fechado no meio da entrevista) e
+  // RETOMAVEL: a fase nao acabou, o usuario precisa continuar conversando. O
+  // backend sendMessage nao bloqueia 'interrupted' e retoma para 'running'.
+  // Sem isso, o chat some e so sobra o botao de avancar.
+  const isResumableConversation = uiState === 'interrupted' && isConversationPhase;
+  const showChatInput = (!awaitingUser || isConversationPhase) && !isDone && (!isFailed || isResumableConversation);
 
   // Whether we are in sprint execution phases
   const inSprintPhase = currentPhase !== null && SPRINT_EXECUTION_PHASES.has(currentPhase);
 
   // Sprint count from the planner output (approximated from sprints array)
   const totalSprints = sprints.length > 0 ? sprints.length : 1;
+
+  // ---- development-v2 phase 5: Open Design Studio ----
+  // Render the Studio instead of the normal pipeline view APENAS quando
+  // `isStudioOpen`. O usuario fecha via botao "Voltar ao Pipeline" no
+  // OpenDesignStudioPage (chama closeStudio -> isStudioOpen=false) — o
+  // PipelinePage entao cai na visualizacao normal (timeline + chat) e o
+  // usuario pode revisitar fases 1-4. Para reabrir o Studio, ele clica no
+  // card da fase 5 no PipelineProgressBar (handlePhaseClick).
+  // Phase >= 6 falls through to the standard view (design is locked, pipeline continues).
+  if (pipelineType === 'development-v2' && currentPhase === 5 && isStudioOpen) {
+    return <OpenDesignStudioPage projectId={projectId} />;
+  }
+
+  // Caso especial: usuario clicou na fase 5 do dev-v2 ja passada (currentPhase >= 6).
+  // A fase 5 NAO eh conversacional, entao o "historico" fica vazio ("Aguardando
+  // mensagens..."). Em vez disso renderizamos o `LockedDesignViewer` que mostra
+  // o HTML do snapshot em iframe sandboxed. Permite revisitar o design
+  // sem precisar reabrir o sidecar do OD. Caminho do reset (refazer design)
+  // continua pelo botao "Resetar Fase" no header.
+  if (
+    viewingPhase === 5 &&
+    pipelineType === 'development-v2' &&
+    currentPhase !== 5
+  ) {
+    return (
+      <div className="flex flex-col h-full">
+        <ResetConfirmDialog
+          open={resetTarget !== null}
+          target={resetTarget}
+          projectId={projectId}
+          onClose={() => setResetTarget(null)}
+          onConfirmed={() => setResetTarget(null)}
+        />
+        <PipelineProgressBar
+          phases={phases}
+          currentPhase={progressCurrentPhase}
+          phaseStatus={phaseStatus}
+          phaseMetrics={metrics?.phases}
+          onPhaseClick={handlePhaseClick}
+          onRequestReset={handlePhaseResetRequest}
+          sidecarRunning={sidecarRunning}
+        />
+        <div className="h-9 shrink-0 flex items-center gap-3 px-4 border-b border-zinc-800 bg-zinc-950/80">
+          <button
+            type="button"
+            onClick={() => setViewingPhase(null)}
+            className="text-[11px] text-zinc-400 hover:text-zinc-200 underline"
+          >
+            Voltar ao vivo
+          </button>
+          <div className="w-px h-3 bg-zinc-700" />
+          <span className="text-[11px] text-zinc-400">Visualizando design — Fase 5</span>
+        </div>
+        <LockedDesignViewer projectId={projectId} />
+      </div>
+    );
+  }
 
   // If the user clicked a completed phase, show its read-only history
   if (viewingPhase !== null) {
@@ -470,11 +603,12 @@ function ActivePipelineView({ projectId }: ActivePipelineViewProps) {
         {/* Progress bar stays visible for navigation context */}
         <PipelineProgressBar
           phases={phases}
-          currentPhase={currentPhase}
+          currentPhase={progressCurrentPhase}
           phaseStatus={phaseStatus}
           phaseMetrics={metrics?.phases}
           onPhaseClick={handlePhaseClick}
           onRequestReset={handlePhaseResetRequest}
+          sidecarRunning={sidecarRunning}
         />
         <SprintListBar
           sprints={sprints}
@@ -526,11 +660,12 @@ function ActivePipelineView({ projectId }: ActivePipelineViewProps) {
       {/* Progress bar */}
       <PipelineProgressBar
         phases={phases}
-        currentPhase={currentPhase}
+        currentPhase={progressCurrentPhase}
         phaseStatus={phaseStatus}
         phaseMetrics={metrics?.phases}
         onPhaseClick={handlePhaseClick}
         onRequestReset={handlePhaseResetRequest}
+        sidecarRunning={sidecarRunning}
       />
 
       {/* Sprint list bar */}
@@ -718,7 +853,7 @@ function ActivePipelineView({ projectId }: ActivePipelineViewProps) {
         })()
       ) : activeDocument !== null ? (
         /* Split-view: chat on the left, document preview on the right.
-           Triggered for security fase 4 (Validador Cetico) when the backend
+           Triggered for security fase 5 (Validador Cetico) when the backend
            emits pipeline:document-updated with the consolidated Security report,
            and for dev pipeline phases that produce documents (phases 3, 9, etc.). */
         <div className="flex flex-1 min-h-0 overflow-hidden">

@@ -18,7 +18,7 @@ export const securitySkepticSecurity: Omit<AgentConfig, 'sortOrder'> = {
   effort: 'high' as const,
   thinking: 'enabled' as const,
   thinkingBudget: 12000,
-  maxTurns: 30,
+  maxTurns: 80,
   maxToolRounds: 25,
   allowedTools: ['Read', 'Grep', 'Glob', 'Write', 'Edit'],
   mcpServers: [],

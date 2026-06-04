@@ -93,11 +93,26 @@ export function listSkills(): SkillData[] {
 
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   const skills: SkillData[] = [];
+  // `name` (frontmatter) e a identidade de invocacao (/name) e deve ser unico.
+  // Duas pastas podem declarar o mesmo `name` (ex: typo no frontmatter), o que
+  // quebra a invocacao e duplica chaves React na UI. Deduplicamos por nome aqui,
+  // mantendo a primeira pasta e avisando para o usuario corrigir.
+  const claimedBy = new Map<string, string>();
 
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const skill = getSkill(entry.name);
-    if (skill) skills.push(skill);
+    if (!skill) continue;
+    const prevDir = claimedBy.get(skill.name);
+    if (prevDir) {
+      logger.warn(
+        { skillName: skill.name, keptDir: prevDir, ignoredDir: entry.name },
+        'Skill com nome duplicado: duas pastas declaram o mesmo `name` no frontmatter. Ignorando a segunda. Renomeie o campo `name` de uma delas para usar ambas.',
+      );
+      continue;
+    }
+    claimedBy.set(skill.name, entry.name);
+    skills.push(skill);
   }
 
   return skills;

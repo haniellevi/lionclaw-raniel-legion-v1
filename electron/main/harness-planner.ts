@@ -53,6 +53,18 @@ export interface SprintJsonEntry {
   dependencies: string[];
   complexity: 'low' | 'medium' | 'high';
   estimated_rounds: number;
+  /**
+   * Optional metadata injected by the Planner when running in a
+   * `development-v2` pipeline. Carries UI-touching information so the
+   * Harness Coder can read the correct design artifact.
+   * Per SPEC L946-974 / `DevelopmentV2SprintMetadata`.
+   */
+  metadata?: {
+    touchesUI: boolean;
+    affectedScreenIds: string[];
+    affectedComponentIds: string[];
+    designArtifactPath?: string;
+  };
 }
 
 export interface SprintFeature {

@@ -345,14 +345,22 @@ export function buildGraphData(): GraphData {
       const content = fs.readFileSync(path.join(dirPath, file), 'utf-8');
       const { frontmatter, body } = parseFrontmatter(content);
 
-      nodeIds.add(id);
-      nodes.push({
-        id,
-        title: frontmatter.title || id,
-        type: frontmatter.type || subdirToType[subdir] || subdir,
-        tags: frontmatter.tags || [],
-        connections: 0,
-      });
+      // O id do no e o basename do arquivo, que pode colidir entre subdirs
+      // (ex: `lionclaw.md` em entities/ E projects/). Empurrar dois nos com o
+      // mesmo id quebra o D3 e duplica chaves React. Deduplicamos por id,
+      // mantendo o primeiro; as wiki-links de AMBOS os arquivos ainda viram edges.
+      if (!nodeIds.has(id)) {
+        nodeIds.add(id);
+        nodes.push({
+          id,
+          title: frontmatter.title || id,
+          type: frontmatter.type || subdirToType[subdir] || subdir,
+          tags: frontmatter.tags || [],
+          connections: 0,
+        });
+      } else {
+        logger.warn({ id, subdir }, 'No de grafo com id duplicado (mesmo basename em mais de um subdir); mantendo o primeiro');
+      }
 
       // Extract [[wiki-links]]
       const linkRegex = /\[\[([^\]]+)]]/g;

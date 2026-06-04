@@ -17,11 +17,11 @@ export const techSecurity: Omit<AgentConfig, 'sortOrder'> = {
   name: 'Tech Security',
   description:
     'Agente responsavel pelas decisoes tecnicas de Seguranca, auth e permissoes do projeto.',
-  model: 'sonnet',
+  model: 'claude-sonnet-4-6',
   effort: 'high' as const,
   thinking: 'enabled' as const,
   thinkingBudget: 10000,
-  maxTurns: 40,
+  maxTurns: 80,
   maxToolRounds: 20,
   allowedTools: ['Read', 'Edit', 'Glob', 'Grep'],
   mcpServers: [],

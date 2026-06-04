@@ -7,10 +7,10 @@ export const featTechFrontend: Omit<AgentConfig, 'sortOrder'> = {
   name: 'Feature Tech Frontend',
   description:
     'Analisa componentes, pages, hooks e stores existentes no repo, propoe novos componentes coerentes com os patterns atuais. Salva decisoes na secao Frontend do PRD.md.',
-  model: 'sonnet',
+  model: 'claude-sonnet-4-6',
   effort: 'high' as const,
   thinking: 'adaptive' as const,
-  maxTurns: 40,
+  maxTurns: 80,
   maxToolRounds: 20,
   allowedTools: ['Read', 'Edit', 'Glob', 'Grep'],
   mcpServers: [],

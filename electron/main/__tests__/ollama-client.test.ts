@@ -644,6 +644,57 @@ describe('ollama-client: tool_call delta accumulation (streaming)', () => {
     expect(capturedBody.stream_options).toBeDefined();
     expect((capturedBody.stream_options as Record<string, unknown>).include_usage).toBe(true);
   });
+
+  it('preserva reasoning_content em assistant tool-call history para Kimi/Moonshot', async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const sseRound1 = [
+      sseChunk({
+        choices: [{ delta: { reasoning_content: 'Preciso ler o arquivo antes.' } }],
+      }),
+      sseChunk({
+        choices: [{
+          delta: {
+            tool_calls: [{
+              index: 0,
+              id: 'call_kimi_1',
+              type: 'function',
+              function: { name: 'Read', arguments: '{"file_path":"/tmp/a.ts"}' },
+            }],
+          },
+        }],
+      }),
+      sseChunk({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] }),
+      sseChunk({ usage: { prompt_tokens: 20, completion_tokens: 8 } }),
+      'data: [DONE]\n\n',
+    ];
+    const sseRound2 = [
+      sseChunk({ choices: [{ delta: { content: 'Done' }, finish_reason: null }] }),
+      sseChunk({ usage: { prompt_tokens: 30, completion_tokens: 5 } }),
+      'data: [DONE]\n\n',
+    ];
+
+    let callCount = 0;
+    fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      capturedBodies.push(JSON.parse((init?.body as string) ?? '{}') as Record<string, unknown>);
+      callCount++;
+      return makeStreamingResponse(callCount === 1 ? sseRound1 : sseRound2);
+    });
+
+    await ollamaChatWithTools(
+      'https://api.moonshot.ai/v1',
+      'kimi-k2.6',
+      '',
+      'Read file',
+      [SIMPLE_TOOL],
+      { provider: 'kimi', streaming: true },
+    );
+
+    const secondMessages = capturedBodies[1].messages as Array<Record<string, unknown>>;
+    const assistantToolMessage = secondMessages.find(
+      (m) => m.role === 'assistant' && Array.isArray(m.tool_calls),
+    );
+    expect(assistantToolMessage?.reasoning_content).toBe('Preciso ler o arquivo antes.');
+  });
 });
 
 // ---------------------------------------------------------------------------

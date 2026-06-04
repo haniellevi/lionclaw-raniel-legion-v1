@@ -1,6 +1,9 @@
 // ---- Pipeline types (re-exported from pipeline.ts) ----
 export * from './pipeline';
 
+// ---- Open Design types ----
+export * from './open-design';
+
 // Imports tipados pra usar dentro deste arquivo (ex: window.lionclaw.pipeline API).
 // `export *` apenas re-expoe; nao introduz binding local.
 import type {
@@ -22,10 +25,16 @@ export interface ChatAttachment {
   id: string;
   type: 'image' | 'audio';
   filename: string;
-  mimeType: 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp' | 'audio/webm' | 'audio/mpeg';
-  data: string;      // base64
-  size: number;      // bytes
-  preview?: string;  // thumbnail base64 (images) or transcription text (audio)
+  mimeType:
+    | 'image/jpeg'
+    | 'image/png'
+    | 'image/gif'
+    | 'image/webp'
+    | 'audio/webm'
+    | 'audio/mpeg';
+  data: string; // base64
+  size: number; // bytes
+  preview?: string; // thumbnail base64 (images) or transcription text (audio)
 }
 
 export interface ChatMessage {
@@ -73,9 +82,22 @@ export interface ChatSession {
 }
 
 export interface StreamChunk {
-  type: 'text' | 'tool_call' | 'tool_result' | 'error' | 'done' | 'confirm_request'
-       | 'ask_question' | 'usage' | 'session' | 'onboarding_completed' | 'replace_content'
-       | 'artifact' | 'compacting';
+  type:
+    | 'text'
+    | 'tool_call'
+    | 'tool_result'
+    | 'error'
+    | 'done'
+    | 'confirm_request'
+    | 'ask_question'
+    | 'usage'
+    | 'session'
+    | 'onboarding_completed'
+    | 'replace_content'
+    | 'artifact'
+    | 'context_usage'
+    | 'compacting'
+    | 'dreaming_status';
   sessionId?: string;
   content?: string;
   tool?: string;
@@ -85,9 +107,22 @@ export interface StreamChunk {
   confirmId?: string;
   confirmAction?: ConfirmAction;
   askRequest?: AskQuestionRequest;
-  usage?: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheCreationTokens?: number };
+  usage?: {
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens?: number;
+    cacheCreationTokens?: number;
+  };
+  contextUsage?: {
+    contextTokens: number;
+    contextWindowTokens: number;
+    compactionThresholdPercent: number;
+    source?: 'estimate' | 'provider';
+  };
   artifact?: ArtifactData;
   isCompacting?: boolean;
+  /** true quando turn-based dreaming esta executando em background. NAO bloqueia input. */
+  isDreaming?: boolean;
   /** Number of messages still queued after this one. Present on 'done' chunks when the
    *  message queue has pending messages, so the renderer can keep isStreaming=true. */
   queueRemaining?: number;
@@ -132,21 +167,50 @@ export interface AskQuestionRequest {
 export interface AskQuestionResponse {
   id: string;
   answers: Record<string, string | string[]>;
-  annotations?: Record<string, {
-    preview?: string;
-    notes?: string;
-  }>;
+  annotations?: Record<
+    string,
+    {
+      preview?: string;
+      notes?: string;
+    }
+  >;
 }
 
 // ---- SubAgents ----
 
 export type LocalLLMProvider = 'ollama' | 'lmstudio' | 'openai-compatible';
-export type ExternalProvider = 'openrouter' | 'openai' | 'openai-compatible';
+
+export type ExternalProvider =
+  | 'openrouter'
+  | 'openai'
+  | 'openai-compatible'
+  | 'kimi'
+  | 'deepseek'
+  | 'qwen'
+  | 'minimax-payg'
+  | 'gemini-agent-platform';
+
+/**
+ * Wire protocol used by external-executor to route to the correct HTTP client.
+ * Absent means 'openai-compatible' (default, backward-compat).
+ */
+export type ExternalProtocol = 'openai-compatible' | 'google-genai';
+
 export type LLMProvider = LocalLLMProvider | ExternalProvider;
 
 export interface ExternalConfig {
   provider: ExternalProvider;
-  baseUrl: string;
+  /**
+   * Wire protocol. Absent = 'openai-compatible' (default).
+   * Required for Gemini Agent Platform: set to 'google-genai'.
+   */
+  protocol?: ExternalProtocol;
+  /**
+   * Base URL for the HTTP endpoint.
+   * REQUIRED when protocol is 'openai-compatible' (default).
+   * Optional / unused for 'google-genai' (SDK handles endpoint internally).
+   */
+  baseUrl?: string;
   model: string;
   /** Vault key name (e.g. "HARNESS_OPENROUTER_KEY"). Never the key itself. */
   apiKeyRef: string;
@@ -160,6 +224,10 @@ export interface ExternalConfig {
    * For OpenRouter/OpenAI, derived from MODEL_CATALOG at runtime and not persisted.
    */
   contextWindow?: number;
+  /** Gemini Agent Platform only: GCP region (e.g. 'us-central1'). */
+  location?: string;
+  /** Gemini Agent Platform only: GCP project ID. */
+  projectId?: string;
 }
 
 export interface CodexConfig {
@@ -183,7 +251,7 @@ export interface AgentConfig {
   thinkingBudget?: number;
   maxTurns?: number;
   skills: string[];
-  runtime: 'cloud' | 'local' | 'external' | 'codex';
+  runtime: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp';
   localConfig?: {
     provider: LocalLLMProvider;
     baseUrl: string;
@@ -241,6 +309,12 @@ export interface MCPServerConfig {
   envKeys: string[];
   isActive: boolean;
   status?: 'running' | 'stopped' | 'error';
+  // SPEC-001 §9: per-server visibility flag.
+  // - 'all' (default): visible to every runtime (Claude SDK, Claude-compat, Codex SDK, Lion-SDK).
+  // - 'codex-lion-only': visible only to Codex SDK and Lion-SDK (used by the 3 helper MCPs).
+  // Optional in TS because callers of createMCPServer/updateMCPServer may omit it; the DB column
+  // has NOT NULL DEFAULT 'all' (migration v62), and readers MUST coerce undefined to 'all'.
+  visibleTo?: 'all' | 'codex-lion-only';
 }
 
 /** MCP Server herdado do Claude Code SDK */
@@ -298,7 +372,10 @@ export interface TaskRun {
   reviewedAt?: string;
 }
 
-export type TaskInput = Omit<ScheduledTask, 'id' | 'lastRun' | 'nextRun' | 'runCount'>;
+export type TaskInput = Omit<
+  ScheduledTask,
+  'id' | 'lastRun' | 'nextRun' | 'runCount'
+>;
 
 // ---- Activity Board ----
 
@@ -416,7 +493,13 @@ export interface AuditEntry {
   id: number;
   sessionId?: string;
   subagent?: string;
-  eventType: 'tool_call' | 'tool_result' | 'tool_blocked' | 'error' | 'confirm_request' | 'confirm_response';
+  eventType:
+    | 'tool_call'
+    | 'tool_result'
+    | 'tool_blocked'
+    | 'error'
+    | 'confirm_request'
+    | 'confirm_response';
   toolName?: string;
   input?: string;
   output?: string;
@@ -427,9 +510,140 @@ export interface AuditEntry {
 
 // ---- Settings ----
 
+// ---- Onboarding SDK wizard (SPEC-onboarding §16 Sprint 1) ----
+
+// The 4 SDK options shown in the sdk-choice step.
+export type SdkChoice = 'claude-anthropic' | 'codex' | 'claude-compat' | 'lion-sdk';
+
+// Contract between AuthPage and child SDK config panels (§6 contrato).
+// The panel builds patch + optional providerConnect and calls onComplete.
+// AuthPage handles setIsSubmitting, providerConnect invocation, settings:update,
+// and finishSdkSetup internally -- panels never touch password or auth:login.
+export type SdkCompleteHandler = (
+  patch: Partial<AppSettings>,
+  providerConnect?: () => Promise<{ ok: true } | { error: string }>
+) => Promise<{ ok: true } | { error: string }>;
+
+// SPEC-001 §5: Quad-SDK orchestrator runtime/provider model.
+// These unions are the single source of truth for runtime selection across
+// the resolver, router, settings UI, and provider availability checks.
+export type OrchestratorRuntime =
+  | 'claude-sdk'
+  | 'claude-compat-sdk'
+  | 'codex-sdk'
+  | 'lion-sdk';
+
+export type OrchestratorProvider =
+  // Claude SDK
+  | 'anthropic'
+  // Claude-compat SDK (Anthropic-API-emulating providers)
+  | 'zai'
+  | 'minimax'
+  // Codex SDK
+  | 'codex'
+  // Lion-SDK (non-Anthropic-compat providers)
+  | 'ollama'
+  | 'lmstudio'
+  | 'openai-compatible'
+  | 'vertex-ai';
+
+export type OpenAiCompatiblePreset =
+  | 'kimi' // Moonshot global
+  | 'kimi-cn' // Moonshot China
+  | 'qwen' // Aliyun
+  | 'deepseek'
+  | 'minimax'
+  | 'custom';
+
+export type VoiceTranscriptionModel =
+  | 'whisper-1'
+  | 'gpt-4o-mini-transcribe'
+  | 'gpt-4o-transcribe'
+  | 'local-whisper-small'
+  | 'local-whisper-medium'
+  | 'local-whisper-large-v3-turbo-q5_0'
+  | 'local-whisper-large-v3-turbo'
+  | 'local-whisper-large-v3';
+
+export interface LocalWhisperRuntimeStatus {
+  installed: boolean;
+  path?: string;
+  managedPath: string;
+  bundledPath?: string;
+  externalPath?: string;
+  source?: 'custom' | 'managed' | 'bundled' | 'path';
+}
+
+export interface LocalWhisperRuntimeInstallResult {
+  installed: boolean;
+  path: string;
+  managedPath: string;
+  alreadyInstalled: boolean;
+  source: 'custom' | 'managed' | 'bundled' | 'download' | 'build' | 'path';
+  error?: string;
+}
+
+// SPEC-001 §6: provider availability check result. Mirrors the shape returned
+// by electron/main/provider-availability.ts (ProviderStatus). Defined here so
+// the renderer can consume it without importing main-process modules.
+export interface ProviderModelEntry {
+  id: string;
+  displayName: string;
+  contextWindow?: number;
+}
+
+export interface ProviderStatusEntry {
+  runtime: OrchestratorRuntime;
+  provider: OrchestratorProvider;
+  connected: boolean;
+  reason?: string;
+  models?: ProviderModelEntry[];
+}
+
 export interface AppSettings {
+  // legacy (preserved for back-compat)
   defaultModel: string;
-  theme: 'light' | 'dark' | 'system';
+
+  // quad-sdk core (SPEC-001 §5)
+  orchestratorRuntime: OrchestratorRuntime;
+  orchestratorProvider: OrchestratorProvider;
+  orchestratorModel: string;
+
+  // Reasoning effort do orquestrador. Aplica APENAS ao runtime claude-sdk
+  // (Anthropic) -- compat/codex/lion ignoram. 'max' e o tier mais alto
+  // (acima de 'xhigh', que so existe em SDK >=0.3.x). Default 'high'.
+  orchestratorEffort?: 'low' | 'medium' | 'high' | 'max';
+
+  // Lion-SDK local providers
+  orchestratorOllamaBaseUrl?: string;
+  orchestratorLmStudioBaseUrl?: string;
+
+  // Lion-SDK OpenAI-compatible providers
+  orchestratorOpenAiCompatPreset?: OpenAiCompatiblePreset;
+  orchestratorOpenAiCompatBaseUrl?: string;
+  orchestratorOpenAiCompatApiKeyRef?: string; // vault key reference, not raw value
+
+  // Claude-compat SDK provider keys (one per compat host)
+  orchestratorZaiApiKeyRef?: string; // vault key reference for Z.ai
+  orchestratorMinimaxApiKeyRef?: string; // vault key reference for MiniMax Token Plan (NOT pay-as-you-go)
+
+  // Lion-SDK Gemini Agent Platform provider (SPEC-003 §7.1)
+  orchestratorVertexApiKeyRef?: string;       // vault key ref (ORCHESTRATOR_VERTEX_API_KEY)
+  orchestratorVertexLocation?: string;        // legacy; unused in API-key mode
+  orchestratorVertexProjectId?: string;       // legacy; unused in API-key mode
+  orchestratorVertexAuthMode?: 'api-key';     // reserved for future, only one value now
+
+  // Lion-SDK compaction model (SPEC-002 §5.9) -- all optional; empty = use chat model
+  orchestratorCompactionRuntime?: OrchestratorRuntime;
+  orchestratorCompactionProvider?: OrchestratorProvider;
+  orchestratorCompactionModel?: string;
+  orchestratorContextWindowTokens?: number;
+  orchestratorCompactionThresholdPercent?: number;
+
+  // Onboarding SDK wizard gate (SPEC-onboarding §11)
+  orchestratorSetupCompleted: boolean;
+
+
   language: 'pt-BR';
   sessionTimeoutMinutes: number;
   compactionSchedule: string;
@@ -438,11 +652,31 @@ export interface AppSettings {
   maxSessionTokens?: number;
   voiceResponseEnabled: boolean;
   voiceId?: string;
+  voiceLiveProvider?: 'elevenlabs' | 'cartesia';
+  cartesiaVoiceId?: string;
+  cartesiaModel?: string;
+  cartesiaSpeed?: number;
+  voiceTranscriptionModel: VoiceTranscriptionModel;
   ollamaEnabled: boolean;
   ollamaBaseUrl: string;
   ollamaEmbeddingModel: string;
   ollamaCompactionModel: string;
   mgraphMode: boolean;
+
+  // SPEC-DREAMING-TURN-BASED §4.10
+  dreamingTurnBasedEnabled?: boolean;
+  dreamingTurnBasedInterval?: number;
+  dreamingTurnBasedModel?: string;
+}
+
+export interface SettingsUpdateResult {
+  success: boolean;
+  compaction?: {
+    success: boolean;
+    newSessionId?: string;
+    reason?: string;
+    error?: string;
+  };
 }
 
 // ---- Log Filters ----
@@ -461,23 +695,107 @@ export interface LogFilters {
 // ---- Tool Catalog ----
 
 export const TOOL_CATALOG = [
-  { id: 'Read', name: 'Ler Arquivos', description: 'Le arquivos do filesystem', category: 'filesystem', risk: 'low', extraCost: false },
-  { id: 'Write', name: 'Criar Arquivos', description: 'Cria arquivos novos', category: 'filesystem', risk: 'medium', extraCost: false },
-  { id: 'Edit', name: 'Editar Arquivos', description: 'Edita arquivos existentes', category: 'filesystem', risk: 'medium', extraCost: false },
-  { id: 'Glob', name: 'Buscar Arquivos', description: 'Busca arquivos por pattern', category: 'filesystem', risk: 'low', extraCost: false },
-  { id: 'Grep', name: 'Buscar Conteudo', description: 'Busca conteudo dentro de arquivos', category: 'filesystem', risk: 'low', extraCost: false },
-  { id: 'NotebookEdit', name: 'Editar Notebooks', description: 'Edita notebooks Jupyter', category: 'filesystem', risk: 'medium', extraCost: false },
-  { id: 'Bash', name: 'Terminal', description: 'Executa comandos no terminal', category: 'system', risk: 'high', extraCost: false },
-  { id: 'WebSearch', name: 'Busca Web', description: 'Pesquisa na internet (~$0.01/busca)', category: 'internet', risk: 'medium', extraCost: true },
-  { id: 'WebFetch', name: 'Acessar URL', description: 'Acessa e le conteudo de URLs', category: 'internet', risk: 'medium', extraCost: false },
-  { id: 'Agent', name: 'SubAgentes', description: 'Delega tarefas para subagentes', category: 'orchestration', risk: 'low', extraCost: false },
-  { id: 'TodoWrite', name: 'Lista de Tarefas', description: 'Gerencia lista de tarefas interna', category: 'utility', risk: 'none', extraCost: false },
-  { id: 'AskUserQuestion', name: 'Perguntar ao Usuario', description: 'Faz perguntas com opcoes', category: 'interaction', risk: 'none', extraCost: false },
+  {
+    id: 'Read',
+    name: 'Ler Arquivos',
+    description: 'Le arquivos do filesystem',
+    category: 'filesystem',
+    risk: 'low',
+    extraCost: false,
+  },
+  {
+    id: 'Write',
+    name: 'Criar Arquivos',
+    description: 'Cria arquivos novos',
+    category: 'filesystem',
+    risk: 'medium',
+    extraCost: false,
+  },
+  {
+    id: 'Edit',
+    name: 'Editar Arquivos',
+    description: 'Edita arquivos existentes',
+    category: 'filesystem',
+    risk: 'medium',
+    extraCost: false,
+  },
+  {
+    id: 'Glob',
+    name: 'Buscar Arquivos',
+    description: 'Busca arquivos por pattern',
+    category: 'filesystem',
+    risk: 'low',
+    extraCost: false,
+  },
+  {
+    id: 'Grep',
+    name: 'Buscar Conteudo',
+    description: 'Busca conteudo dentro de arquivos',
+    category: 'filesystem',
+    risk: 'low',
+    extraCost: false,
+  },
+  {
+    id: 'NotebookEdit',
+    name: 'Editar Notebooks',
+    description: 'Edita notebooks Jupyter',
+    category: 'filesystem',
+    risk: 'medium',
+    extraCost: false,
+  },
+  {
+    id: 'Bash',
+    name: 'Terminal',
+    description: 'Executa comandos no terminal',
+    category: 'system',
+    risk: 'high',
+    extraCost: false,
+  },
+  {
+    id: 'WebSearch',
+    name: 'Busca Web',
+    description: 'Pesquisa na internet (~$0.01/busca)',
+    category: 'internet',
+    risk: 'medium',
+    extraCost: true,
+  },
+  {
+    id: 'WebFetch',
+    name: 'Acessar URL',
+    description: 'Acessa e le conteudo de URLs',
+    category: 'internet',
+    risk: 'medium',
+    extraCost: false,
+  },
+  {
+    id: 'Agent',
+    name: 'SubAgentes',
+    description: 'Delega tarefas para subagentes',
+    category: 'orchestration',
+    risk: 'low',
+    extraCost: false,
+  },
+  {
+    id: 'TodoWrite',
+    name: 'Lista de Tarefas',
+    description: 'Gerencia lista de tarefas interna',
+    category: 'utility',
+    risk: 'none',
+    extraCost: false,
+  },
+  {
+    id: 'AskUserQuestion',
+    name: 'Perguntar ao Usuario',
+    description: 'Faz perguntas com opcoes',
+    category: 'interaction',
+    risk: 'none',
+    extraCost: false,
+  },
 ] as const;
 
-export type ToolId = typeof TOOL_CATALOG[number]['id'];
+export type ToolId = (typeof TOOL_CATALOG)[number]['id'];
 
-export type ToolCategory = typeof TOOL_CATALOG[number]['category'];
+export type ToolCategory = (typeof TOOL_CATALOG)[number]['category'];
 
 export const TOOL_CATEGORY_LABELS: Record<ToolCategory, string> = {
   filesystem: 'Filesystem',
@@ -488,6 +806,100 @@ export const TOOL_CATEGORY_LABELS: Record<ToolCategory, string> = {
   interaction: 'Interacao',
 };
 
+// ---- Agent Sync (SubAgents <-> Orchestrator) ----
+
+// Alias canonico do status persistido em harness_projects. Mantemos uma unica
+// fonte de verdade aqui (shared); o tipo nomeado em
+// electron/main/pipeline-shared/status.ts faz re-export desta declaracao.
+export type HarnessProjectStatus = HarnessProject['status'];
+
+// Snapshot leve do orquestrador, seguro pro renderer (sem apiKey resolvida do vault).
+export interface OrchestratorSelectionSnapshot {
+  runtime: OrchestratorRuntime;
+  provider: OrchestratorProvider;
+  model: string;
+  baseUrl?: string;
+}
+
+// Snapshot dos campos que o sync TOCA num agent. Subset estrito de AgentConfig,
+// sem null (o null e detalhe de persistencia main-only — projetado para undefined aqui).
+export interface AgentSyncPatchSnapshot {
+  runtime: AgentConfig['runtime'];
+  model: string;
+  localConfig?: AgentConfig['localConfig'];
+  externalConfig?: AgentConfig['externalConfig'];
+  codexConfig?: AgentConfig['codexConfig'];
+  localMode?: AgentConfig['localMode'];
+  allowedTools?: string[];
+  mcpServers?: string[];
+  skills?: string[];
+}
+
+export interface SyncAgentsToOrchestratorRequest {
+  // Se omitido, aplica a todos os agents.
+  agentIds?: string[];
+  // Se true, retorna diff sem persistir.
+  dryRun?: boolean;
+  // Distingue o caller (so afeta logging/telemetria — comportamento e o mesmo).
+  mode?: 'initial-onboarding' | 'manual-button';
+}
+
+export interface AgentSyncResult {
+  agentId: string;
+  before: AgentSyncPatchSnapshot;
+  after: AgentSyncPatchSnapshot;
+  changed: boolean;
+  // Quais campos (allowedTools/mcpServers/skills) foram repopulados a partir do
+  // seed registry porque estavam vazios E o agent veio de runtime que zera tools.
+  restoredFromSeed?: Array<'allowedTools' | 'mcpServers' | 'skills'>;
+  // Warning nao-fatal (ex: agente custom sem tools, MCP cloud em runtime local).
+  warning?: string;
+  // Mensagem de erro quando o update falhou (sync continua nos demais agents).
+  error?: string;
+}
+
+export interface AgentSyncSuccessResponse {
+  blocked: false;
+  orchestrator: OrchestratorSelectionSnapshot;
+  results: AgentSyncResult[];
+  summary: { updated: number; skipped: number; failed: number };
+}
+
+export interface AgentSyncBlockedResponse {
+  blocked: true;
+  reason: 'pipeline-running' | 'enrich-active' | 'project-locked';
+  active: {
+    projects: Array<{ id: string; name: string; status: HarnessProjectStatus }>;
+    enrich: boolean;
+  };
+}
+
+// Discriminated union — cobre os 2 caminhos finais do handler.
+export type SyncAgentsToOrchestratorResponse =
+  | AgentSyncSuccessResponse
+  | AgentSyncBlockedResponse;
+
+// Forma do retorno do canal IPC quando o handler captura exception no main.
+// Convencao do projeto (CLAUDE.md secao 9): "Errors em fluxo normal: retornar
+// `{ error: string }` em vez de throw". O bridge IPC pode retornar isso em vez
+// de SyncAgentsToOrchestratorResponse quando syncAgentsToOrchestrator lanca.
+// Fix P4: o tipo do bridge deve refletir essa realidade pra todos os callers,
+// nao apenas o SyncAgentsModal que fazia cast manual.
+export interface AgentSyncIpcError {
+  error: string;
+}
+
+export type SyncAgentsToOrchestratorIpcResult =
+  | SyncAgentsToOrchestratorResponse
+  | AgentSyncIpcError;
+
+// Type guard publico para o renderer discriminar a uniao.
+export function isAgentSyncIpcError(
+  result: SyncAgentsToOrchestratorIpcResult,
+): result is AgentSyncIpcError {
+  return 'error' in result && typeof result.error === 'string';
+}
+
 // ---- IPC API ----
 
 export interface LionClawAPI {
@@ -495,7 +907,14 @@ export interface LionClawAPI {
     getVersion: () => Promise<{ version: string; label: string }>;
   };
   chat: {
-    send: (message: string, options?: { sessionId?: string; agentId?: string; attachments?: ChatAttachment[] }) => Promise<void>;
+    send: (
+      message: string,
+      options?: {
+        sessionId?: string;
+        agentId?: string;
+        attachments?: ChatAttachment[];
+      },
+    ) => Promise<void>;
     stop: () => Promise<void>;
     onStream: (cb: (chunk: StreamChunk) => void) => () => void;
     onConfirmRequest: (cb: (action: ConfirmAction) => void) => () => void;
@@ -504,11 +923,27 @@ export interface LionClawAPI {
     askResponse: (response: AskQuestionResponse) => Promise<void>;
     getSessions: () => Promise<ChatSession[]>;
     getMessages: (sessionId: string) => Promise<ChatMessage[]>;
-    deleteSession: (sessionId: string) => Promise<{ success: boolean; error?: string }>;
+    deleteSession: (
+      sessionId: string,
+    ) => Promise<{ success: boolean; error?: string }>;
     archiveSession: (sessionId: string) => Promise<boolean>;
-    getActiveSession: () => Promise<{ id: string; createdAt: string; inputTokens: number; outputTokens: number } | null>;
-    compactSession: () => Promise<{ success: boolean; newSessionId?: string; reason?: string; error?: string }>;
-    clearSession: () => Promise<{ success: boolean; newSessionId?: string; reason?: string }>;
+    getActiveSession: () => Promise<{
+      id: string;
+      createdAt: string;
+      inputTokens: number;
+      outputTokens: number;
+    } | null>;
+    compactSession: () => Promise<{
+      success: boolean;
+      newSessionId?: string;
+      reason?: string;
+      error?: string;
+    }>;
+    clearSession: () => Promise<{
+      success: boolean;
+      newSessionId?: string;
+      reason?: string;
+    }>;
     onSessionsUpdated: (cb: () => void) => () => void;
   };
   agents: {
@@ -517,6 +952,16 @@ export interface LionClawAPI {
     create: (agent: Omit<AgentConfig, 'sortOrder'>) => Promise<AgentConfig>;
     update: (id: string, agent: Partial<AgentConfig>) => Promise<AgentConfig>;
     delete: (id: string) => Promise<void>;
+    // Sincroniza runtime/model/configs de subagents com a selecao atual do
+    // orquestrador. `Partial<AgentConfig>` em `update` permanece estruturalmente
+    // compativel com o `AgentUpdatePatch` interno do main — so o sync precisa
+    // mandar `null` para limpar configs antigos, esse poder nao vaza pro renderer.
+    // Fix P4: tipo do retorno alargado para refletir o fato de o handler main
+    // poder retornar `{ error: string }` em catch (convencao CLAUDE.md §9).
+    // Callers devem usar `isAgentSyncIpcError(result)` para discriminar.
+    syncToOrchestrator: (
+      req?: SyncAgentsToOrchestratorRequest,
+    ) => Promise<SyncAgentsToOrchestratorIpcResult>;
   };
   skills: {
     list: () => Promise<Skill[]>;
@@ -528,8 +973,13 @@ export interface LionClawAPI {
   };
   mcp: {
     list: () => Promise<MCPServerConfig[]>;
-    create: (config: Omit<MCPServerConfig, 'status'>) => Promise<MCPServerConfig>;
-    update: (id: string, config: Partial<MCPServerConfig>) => Promise<MCPServerConfig>;
+    create: (
+      config: Omit<MCPServerConfig, 'status'>,
+    ) => Promise<MCPServerConfig>;
+    update: (
+      id: string,
+      config: Partial<MCPServerConfig>,
+    ) => Promise<MCPServerConfig>;
     delete: (id: string) => Promise<void>;
     test: (id: string) => Promise<{ success: boolean; error?: string }>;
     restart: (id: string) => Promise<void>;
@@ -540,13 +990,22 @@ export interface LionClawAPI {
   };
   scheduler: {
     list: () => Promise<ScheduledTask[]>;
-    create: (task: Omit<ScheduledTask, 'id' | 'lastRun' | 'nextRun' | 'runCount'>) => Promise<ScheduledTask>;
-    update: (id: string, task: Partial<ScheduledTask>) => Promise<ScheduledTask>;
+    create: (
+      task: Omit<ScheduledTask, 'id' | 'lastRun' | 'nextRun' | 'runCount'>,
+    ) => Promise<ScheduledTask>;
+    update: (
+      id: string,
+      task: Partial<ScheduledTask>,
+    ) => Promise<ScheduledTask>;
     delete: (id: string) => Promise<void>;
     pause: (id: string) => Promise<void>;
     resume: (id: string) => Promise<void>;
     getRuns: (taskId: string) => Promise<TaskRun[]>;
-    reviewRun: (runId: number, status: 'validated' | 'rejected', note?: string) => Promise<void>;
+    reviewRun: (
+      runId: number,
+      status: 'validated' | 'rejected',
+      note?: string,
+    ) => Promise<void>;
     getPendingReviewCount: () => Promise<number>;
     getSessions: () => Promise<ChatSession[]>;
     deleteSession: (sessionId: string) => Promise<void>;
@@ -559,7 +1018,10 @@ export interface LionClawAPI {
     list: (filters?: PersonalTaskFilters) => Promise<PersonalTask[]>;
     get: (id: string) => Promise<PersonalTask>;
     create: (task: PersonalTaskInput) => Promise<PersonalTask>;
-    update: (id: string, updates: Partial<PersonalTask>) => Promise<PersonalTask>;
+    update: (
+      id: string,
+      updates: Partial<PersonalTask>,
+    ) => Promise<PersonalTask>;
     delete: (id: string) => Promise<void>;
     getCategories: () => Promise<string[]>;
     getPendingDueCount: () => Promise<number>;
@@ -567,7 +1029,10 @@ export interface LionClawAPI {
   memory: {
     getWorkingMemory: () => Promise<string>;
     updateWorkingMemory: (content: string) => Promise<void>;
-    searchSemantic: (query: string, limit?: number) => Promise<SemanticMemory[]>;
+    searchSemantic: (
+      query: string,
+      limit?: number,
+    ) => Promise<SemanticMemory[]>;
     getDailySummaries: (from?: string, to?: string) => Promise<DailySummary[]>;
     triggerCompaction: () => Promise<void>;
   };
@@ -579,12 +1044,17 @@ export interface LionClawAPI {
   };
   tools: {
     getSettings: () => Promise<Record<string, boolean>>;
-    setEnabled: (tool: string, enabled: boolean) => Promise<Record<string, boolean>>;
+    setEnabled: (
+      tool: string,
+      enabled: boolean,
+    ) => Promise<Record<string, boolean>>;
     getEnabled: () => Promise<string[]>;
+    getBypass: () => Promise<boolean>;
+    setBypass: (enabled: boolean) => Promise<boolean>;
   };
   settings: {
     get: () => Promise<AppSettings>;
-    update: (settings: Partial<AppSettings>) => Promise<void>;
+    update: (settings: Partial<AppSettings>) => Promise<SettingsUpdateResult>;
     setApiKey: (key: string) => Promise<void>;
   };
   auth: {
@@ -598,12 +1068,17 @@ export interface LionClawAPI {
     onLocked: (cb: () => void) => () => void;
   };
   codeburn: {
-    spawn: (cols: number, rows: number) => Promise<{ ok: true } | { ok: false; error: string }>;
+    spawn: (
+      cols: number,
+      rows: number,
+    ) => Promise<{ ok: true } | { ok: false; error: string }>;
     write: (data: string) => Promise<void>;
     resize: (cols: number, rows: number) => Promise<void>;
     kill: () => Promise<void>;
     onData: (cb: (chunk: string) => void) => () => void;
-    onExit: (cb: (info: { exitCode: number; signal: number | null }) => void) => () => void;
+    onExit: (
+      cb: (info: { exitCode: number; signal: number | null }) => void,
+    ) => () => void;
   };
   soul: {
     get: () => Promise<string>;
@@ -625,29 +1100,76 @@ export interface LionClawAPI {
     reset: () => Promise<void>;
   };
   vault: {
-    list: () => Promise<Array<{
-      key: string;
-      label: string;
-      description: string;
-      service: string;
-      required: boolean;
-      configured: boolean;
-      placeholder?: string;
-      docsUrl?: string;
-    }>>;
+    list: () => Promise<
+      Array<{
+        key: string;
+        label: string;
+        description: string;
+        service: string;
+        required: boolean;
+        configured: boolean;
+        placeholder?: string;
+        docsUrl?: string;
+      }>
+    >;
     set: (key: string, value: string) => Promise<void>;
     delete: (key: string) => Promise<void>;
     check: (key: string) => Promise<boolean>;
     /** Registers a new vault entry (if not already registered) and stores the value. */
-    registerAndSet: (entry: {
-      key: string;
-      label: string;
-      description: string;
-      service: string;
-      required: boolean;
-      placeholder?: string;
-      docsUrl?: string;
-    }, value: string) => Promise<{ ok: true } | { error: string }>;
+    registerAndSet: (
+      entry: {
+        key: string;
+        label: string;
+        description: string;
+        service: string;
+        required: boolean;
+        placeholder?: string;
+        docsUrl?: string;
+      },
+      value: string,
+    ) => Promise<{ ok: true } | { error: string }>;
+  };
+  higgsfield: {
+    authStatus: () => Promise<{
+      configured: boolean;
+      localSession: boolean;
+      authDir: string;
+      wrapperPath: string;
+      lastCapturedAt?: string;
+    }>;
+    connect: (options?: { force?: boolean }) => Promise<
+      | {
+          ok: true;
+          status: {
+            configured: boolean;
+            localSession: boolean;
+            authDir: string;
+            wrapperPath: string;
+            lastCapturedAt?: string;
+          };
+        }
+      | {
+          ok: false;
+          error: string;
+          status: {
+            configured: boolean;
+            localSession: boolean;
+            authDir: string;
+            wrapperPath: string;
+            lastCapturedAt?: string;
+          };
+        }
+    >;
+    disconnect: () => Promise<{
+      ok: true;
+      status: {
+        configured: boolean;
+        localSession: boolean;
+        authDir: string;
+        wrapperPath: string;
+        lastCapturedAt?: string;
+      };
+    }>;
   };
   provider: {
     /** Tests connectivity using the stored vault key for the given provider. */
@@ -656,51 +1178,194 @@ export interface LionClawAPI {
       baseUrl: string,
       apiKeyRef: string,
     ) => Promise<{ ok: true } | { ok: false; error: string }>;
+    /** Tests an OpenAI-compatible endpoint with a raw key before/without saving. */
+    testOpenAiCompatible: (payload: {
+      baseUrl: string;
+      apiKey: string;
+      preset?: OpenAiCompatiblePreset | 'custom';
+    }) => Promise<{ ok: true; models: number } | { ok: false; error: string }>;
+    /** SPEC-001 §15 / S12: list availability for every (runtime, provider) pair. */
+    listStatuses: () => Promise<ProviderStatusEntry[] | { error: string }>;
+    /** Manual re-check of a single (runtime, provider); also invalidates cache. */
+    check: (payload: {
+      runtime: OrchestratorRuntime;
+      provider: OrchestratorProvider;
+    }) => Promise<ProviderStatusEntry | { error: string }>;
+    /** Writes vault key (when applicable) + settings; invalidates availability cache. */
+    connect: (payload: {
+      provider: OrchestratorProvider;
+      apiKey?: string;
+      baseUrl?: string;
+      preset?: OpenAiCompatiblePreset | 'custom';
+    }) => Promise<{ ok: true } | { error: string }>;
+    /** Removes vault key + clears settings + invalidates availability cache. */
+    disconnect: (payload: {
+      provider: OrchestratorProvider;
+    }) => Promise<{ ok: true } | { error: string }>;
+    /** SPEC-003 §7.3 / §8: explicit Vertex Gemini connectivity test. */
+    testVertexAi: (payload: {
+      apiKey?: string;
+      model?: string;
+    }) => Promise<{ ok: true; models?: number } | { ok: false; error: string }>;
   };
   image: {
-    generate: (prompt: string, options?: { aspectRatio?: string }) =>
-      Promise<{ base64: string; mimeType: string; prompt: string }>;
-    edit: (prompt: string, imageBase64: string, imageMimeType: string, options?: { aspectRatio?: string }) =>
-      Promise<{ base64: string; mimeType: string; prompt: string }>;
+    generate: (
+      prompt: string,
+      options?: { aspectRatio?: string },
+    ) => Promise<{ base64: string; mimeType: string; prompt: string }>;
+    edit: (
+      prompt: string,
+      imageBase64: string,
+      imageMimeType: string,
+      options?: { aspectRatio?: string },
+    ) => Promise<{ base64: string; mimeType: string; prompt: string }>;
   };
   voice: {
     transcribe: (audioBase64: string) => Promise<string>;
-    speak: (text: string, voiceId?: string) => Promise<{ base64: string; format: 'mp3' | 'opus' }>;
+    getTranscriptionModelStatus: (
+      model: VoiceTranscriptionModel,
+    ) => Promise<{
+      model: VoiceTranscriptionModel;
+      local: boolean;
+      installed: boolean;
+      path?: string;
+      sizeBytes?: number;
+      downloadUrl?: string;
+      error?: string;
+    }>;
+    downloadTranscriptionModel: (
+      model: VoiceTranscriptionModel,
+    ) => Promise<{
+      model: VoiceTranscriptionModel;
+      path: string;
+      sizeBytes: number;
+      alreadyInstalled: boolean;
+      error?: string;
+    }>;
+    getTranscriptionRuntimeStatus: () => Promise<LocalWhisperRuntimeStatus>;
+    installTranscriptionRuntime: () => Promise<LocalWhisperRuntimeInstallResult>;
+    speak: (
+      text: string,
+      voiceId?: string,
+    ) => Promise<{ base64: string; format: 'mp3' | 'opus' }>;
+    speakLive: (
+      text: string,
+    ) => Promise<{ base64: string; format: 'mp3' | 'opus'; provider: 'elevenlabs' | 'cartesia' }>;
+    speakCartesia: (
+      text: string,
+      voiceId?: string,
+    ) => Promise<{ base64: string; format: 'mp3' }>;
     readAudioFile: (path: string) => Promise<string>;
-    listVoices: () => Promise<Array<{ voice_id: string; name: string; category: string; labels: Record<string, string>; preview_url: string }>>;
+    listVoices: () => Promise<
+      Array<{
+        voice_id: string;
+        name: string;
+        category: string;
+        labels: Record<string, string>;
+        preview_url: string;
+      }>
+    >;
+    listCartesiaVoices: (options?: {
+      q?: string;
+      language?: string;
+      limit?: number;
+    }) => Promise<
+      Array<{
+        id: string;
+        name: string;
+        description: string;
+        gender?: string;
+        language?: string;
+        country?: string;
+        isOwner: boolean;
+        isPublic: boolean;
+        previewUrl?: string;
+      }>
+    >;
   };
   channels: {
     list: () => Promise<Channel[]>;
     get: (type: string) => Promise<Channel | null>;
     saveTelegram: (config: TelegramSaveConfig) => Promise<Channel>;
     toggle: (type: string, active: boolean) => Promise<void>;
-    testTelegram: () => Promise<{ success: boolean; error?: string; botUsername?: string; botName?: string }>;
+    testTelegram: () => Promise<{
+      success: boolean;
+      error?: string;
+      botUsername?: string;
+      botName?: string;
+    }>;
     telegramStatus: () => Promise<{ running: boolean }>;
   };
 
   google: {
-    setup: (config: { clientId: string; clientSecret: string }) => Promise<{ success: boolean }>;
+    setup: (config: {
+      clientId: string;
+      clientSecret: string;
+    }) => Promise<{ success: boolean }>;
     authenticate: () => Promise<{ success: boolean; error?: string }>;
-    status: () => Promise<{ hasCredentials: boolean; isAuthenticated: boolean }>;
+    status: () => Promise<{
+      hasCredentials: boolean;
+      isAuthenticated: boolean;
+    }>;
     revoke: () => Promise<void>;
   };
   ollama: {
-    check: (baseUrl: string, model: string, provider?: string) => Promise<{ available: boolean; models: string[] }>;
-    listModels: (provider: string, baseUrl: string) => Promise<{ models: string[]; error?: string }>;
+    check: (
+      baseUrl: string,
+      model: string,
+      provider?: string,
+    ) => Promise<{ available: boolean; models: string[] }>;
+    listModels: (
+      provider: string,
+      baseUrl: string,
+    ) => Promise<{ models: string[]; error?: string }>;
   };
   knowledge: {
-    upload: (payload: { agentId: string; filePath: string; config: { strategy: ChunkStrategy; chunkSize: number; chunkOverlap: number; title?: string } }) => Promise<KnowledgeSource>;
-    reprocess: (payload: { sourceId: string; strategy: ChunkStrategy; chunkSize: number; chunkOverlap: number }) => Promise<KnowledgeSource>;
+    upload: (payload: {
+      agentId: string;
+      filePath: string;
+      config: {
+        strategy: ChunkStrategy;
+        chunkSize: number;
+        chunkOverlap: number;
+        title?: string;
+      };
+    }) => Promise<KnowledgeSource>;
+    reprocess: (payload: {
+      sourceId: string;
+      strategy: ChunkStrategy;
+      chunkSize: number;
+      chunkOverlap: number;
+    }) => Promise<KnowledgeSource>;
     delete: (payload: { sourceId: string }) => Promise<{ success: boolean }>;
     list: (payload: { agentId: string }) => Promise<KnowledgeSource[]>;
-    search: (payload: { agentId: string; query: string }) => Promise<KBSearchResult>;
+    search: (payload: {
+      agentId: string;
+      query: string;
+    }) => Promise<KBSearchResult>;
     benchmark: {
-      start: (payload: { sourceIds: string[]; agentId: string; config: { totalQuestions: number; modelJudge: 'sonnet' | 'opus'; threshold: number } }) => Promise<{ benchmarkId: string }>;
-      status: (payload: { benchmarkId: string }) => Promise<{ status: string; progress: number; currentStage: string; result?: BenchmarkResult }>;
+      start: (payload: {
+        sourceIds: string[];
+        agentId: string;
+        config: {
+          totalQuestions: number;
+          modelJudge: 'sonnet' | 'opus';
+          threshold: number;
+        };
+      }) => Promise<{ benchmarkId: string }>;
+      status: (payload: { benchmarkId: string }) => Promise<{
+        status: string;
+        progress: number;
+        currentStage: string;
+        result?: BenchmarkResult;
+      }>;
     };
     config: {
       get: (payload: { agentId: string }) => Promise<KnowledgeAgentConfig>;
-      update: (payload: { agentId: string; config: Partial<KnowledgeAgentConfig> }) => Promise<KnowledgeAgentConfig>;
+      update: (payload: {
+        agentId: string;
+        config: Partial<KnowledgeAgentConfig>;
+      }) => Promise<KnowledgeAgentConfig>;
     };
     onIngestionProgress: (cb: (data: IngestionProgress) => void) => () => void;
     onBenchmarkProgress: (cb: (data: BenchmarkProgress) => void) => () => void;
@@ -717,7 +1382,10 @@ export interface LionClawAPI {
     }) => Promise<{ projectId: string } | { error: string }>;
     plan: (projectId: string) => Promise<void | { error: string }>;
     approveSprints: (projectId: string) => Promise<void | { error: string }>;
-    regenerateSprints: (projectId: string, feedback: string) => Promise<void | { error: string }>;
+    regenerateSprints: (
+      projectId: string,
+      feedback: string,
+    ) => Promise<void | { error: string }>;
     run: (projectId: string) => Promise<void | { error: string }>;
     pause: (projectId: string) => Promise<void | { error: string }>;
     resume: (projectId: string) => Promise<void | { error: string }>;
@@ -726,28 +1394,46 @@ export interface LionClawAPI {
     getProject: (projectId: string) => Promise<HarnessProject | null>;
     listProjects: () => Promise<HarnessProject[]>;
     getSprints: (projectId: string) => Promise<HarnessSprint[]>;
-    getSprintJson: (projectId: string, sprintJsonId: string) => Promise<SprintJsonDetail | null>;
+    getSprintJson: (
+      projectId: string,
+      sprintJsonId: string,
+    ) => Promise<SprintJsonDetail | null>;
     getSprintsJson: (projectId: string) => Promise<unknown>;
     getRounds: (sprintId: string) => Promise<HarnessRound[]>;
-    getEvaluation: (projectId: string, sprintId: string) => Promise<EvaluationResult | null>;
+    getEvaluation: (
+      projectId: string,
+      sprintId: string,
+    ) => Promise<EvaluationResult | null>;
     getMetrics: (projectId: string) => Promise<HarnessProjectMetrics>;
-    getStreamLog: (projectId: string, sprintId: string) => Promise<{
+    getStreamLog: (
+      projectId: string,
+      sprintId: string,
+    ) => Promise<{
       coder: { type: string; content?: string; tool?: string }[];
       evaluator: { type: string; content?: string; tool?: string }[];
       round: number;
     }>;
-    getFeedbackAudit: (projectId: string, sprintId: string) => Promise<{
-      timestamp: string;
-      round: number;
-      evaluatorVerdict: string;
-      evaluatorSummary: string;
-      failedCriteria: { description: string; justification: string }[];
-      feedbackInjectedIntoCoder: string;
-    }[]>;
-    onProjectUpdate: (cb: (data: Record<string, unknown>) => void) => () => void;
+    getFeedbackAudit: (
+      projectId: string,
+      sprintId: string,
+    ) => Promise<
+      {
+        timestamp: string;
+        round: number;
+        evaluatorVerdict: string;
+        evaluatorSummary: string;
+        failedCriteria: { description: string; justification: string }[];
+        feedbackInjectedIntoCoder: string;
+      }[]
+    >;
+    onProjectUpdate: (
+      cb: (data: Record<string, unknown>) => void,
+    ) => () => void;
     onSprintUpdate: (cb: (data: Record<string, unknown>) => void) => () => void;
     onAgentStream: (cb: (data: Record<string, unknown>) => void) => () => void;
-    onMetricsUpdate: (cb: (data: Record<string, unknown>) => void) => () => void;
+    onMetricsUpdate: (
+      cb: (data: Record<string, unknown>) => void,
+    ) => () => void;
     onPlanningDone: (cb: (data: Record<string, unknown>) => void) => () => void;
     onError: (cb: (data: Record<string, unknown>) => void) => () => void;
   };
@@ -758,9 +1444,22 @@ export interface LionClawAPI {
     seed: (forceReseed?: boolean) => Promise<void>;
     stats: () => Promise<MgraphStats>;
     listNotes: (type: string) => Promise<NoteListItem[]>;
-    deleteNote: (notePath: string, options?: { force?: boolean }) => Promise<{ success: boolean; backlinks?: BacklinkResult[]; error?: string }>;
+    deleteNote: (
+      notePath: string,
+      options?: { force?: boolean },
+    ) => Promise<{
+      success: boolean;
+      backlinks?: BacklinkResult[];
+      error?: string;
+    }>;
     noteBacklinks: (notePath: string) => Promise<BacklinkResult[]>;
-    onSeedProgress: (cb: (data: { processed: number; total: number; notesCreated: number }) => void) => () => void;
+    onSeedProgress: (
+      cb: (data: {
+        processed: number;
+        total: number;
+        notesCreated: number;
+      }) => void,
+    ) => () => void;
     onUpdated: (cb: () => void) => () => void;
     ingestFile: (filePath: string, fileName: string) => Promise<IngestJob>;
     ingestUrl: (url: string) => Promise<IngestJob>;
@@ -784,90 +1483,387 @@ export interface LionClawAPI {
     getPathForFile: (file: File) => string;
   };
   enrich: {
-    start: (config: CreateEnrichConfig) => Promise<{ sessionId: string } | { error: string }>;
-    send: (sessionId: string, message: string) => Promise<{ ok: true } | { error: string }>;
-    approvePhase: (sessionId: string) => Promise<{ ok: true } | { error: string }>;
-    finalize: (sessionId: string) => Promise<{ ok: true; finalSpecPath: string } | { error: string }>;
+    start: (
+      config: CreateEnrichConfig,
+    ) => Promise<{ sessionId: string } | { error: string }>;
+    send: (
+      sessionId: string,
+      message: string,
+    ) => Promise<{ ok: true } | { error: string }>;
+    approvePhase: (
+      sessionId: string,
+    ) => Promise<{ ok: true } | { error: string }>;
+    finalize: (
+      sessionId: string,
+    ) => Promise<{ ok: true; finalSpecPath: string } | { error: string }>;
     abort: (sessionId: string) => Promise<{ ok: true } | { error: string }>;
     delete: (sessionId: string) => Promise<{ ok: true } | { error: string }>;
-    getSpec: (sessionId: string) => Promise<{ finalSpecPath: string | null } | { error: string }>;
+    getSpec: (
+      sessionId: string,
+    ) => Promise<{ finalSpecPath: string | null } | { error: string }>;
     listSessions: () => Promise<EnrichSession[]>;
-    getMessages: (sessionId: string, phase?: string) => Promise<EnrichMessage[]>;
+    getMessages: (
+      sessionId: string,
+      phase?: string,
+    ) => Promise<EnrichMessage[]>;
     openSpec: (sessionId: string) => Promise<{ ok: true } | { error: string }>;
     onStream: (cb: (chunk: unknown) => void) => () => void;
     onMetrics: (cb: (data: unknown) => void) => () => void;
     onStatus: (cb: (status: unknown) => void) => () => void;
   };
   pipeline: {
-    start: (projectId: string, startPhase: number) => Promise<{ ok: true } | { error: string }>;
+    start: (
+      projectId: string,
+      startPhase: number,
+    ) => Promise<{ ok: true } | { error: string }>;
     advance: (projectId: string) => Promise<{ ok: true } | { error: string }>;
     abort: (projectId: string) => Promise<{ ok: true } | { error: string }>;
     pause: (projectId: string) => Promise<{ ok: true } | { error: string }>;
     resume: (projectId: string) => Promise<{ ok: true } | { error: string }>;
-    send: (projectId: string, message: string, attachments?: ChatAttachment[]) => Promise<{ ok: true } | { error: string }>;
+    send: (
+      projectId: string,
+      message: string,
+      attachments?: ChatAttachment[],
+    ) => Promise<{ ok: true } | { error: string }>;
     getConversationPhases: () => Promise<PipelineConversationPhases>;
-    approve: (projectId: string, metadata?: Record<string, unknown>) => Promise<{ ok: true } | { error: string }>;
-    decided: (projectId: string, blockId: string) => Promise<{ ok: true } | { error: string }>;
+    approve: (
+      projectId: string,
+      metadata?: Record<string, unknown>,
+    ) => Promise<{ ok: true } | { error: string }>;
+    decided: (
+      projectId: string,
+      blockId: string,
+    ) => Promise<{ ok: true } | { error: string }>;
     conclude: (projectId: string) => Promise<{ ok: true } | { error: string }>;
     retry: (projectId: string) => Promise<{ ok: true } | { error: string }>;
-    confirmDevelopment: (projectId: string) => Promise<{ ok: true } | { error: string }>;
-    createProject: (data: { name: string; description: string; projectPath: string; startPhase: number; specPath?: string; prdPath?: string; pipelineType?: string }) => Promise<{ id: string } | { error: string }>;
-    getSecurityAgentStatus: (projectId: string) => Promise<SecurityAgentStatus[]>;
-    getAuditAgentsState: (projectId: string) => Promise<{ agents: Array<{ agentId: string; agentName: string; status: string; findingsCount?: number; costUsd: number; durationMs: number; model: string | null; startedAt?: string | null; completedAt?: string | null; toolCallsCount: number }> } | { error: string }>;
-    deleteProject: (projectId: string) => Promise<{ ok: true } | { error: string }>;
+    confirmDevelopment: (
+      projectId: string,
+    ) => Promise<{ ok: true } | { error: string }>;
+    createProject: (data: {
+      name: string;
+      description: string;
+      projectPath: string;
+      startPhase: number;
+      specPath?: string;
+      prdPath?: string;
+      pipelineType?: string;
+    }) => Promise<{ id: string } | { error: string }>;
+    getSecurityAgentStatus: (
+      projectId: string,
+    ) => Promise<SecurityAgentStatus[]>;
+    getAuditAgentsState: (projectId: string) => Promise<
+      | {
+          agents: Array<{
+            agentId: string;
+            agentName: string;
+            status: string;
+            findingsCount?: number;
+            costUsd: number;
+            durationMs: number;
+            model: string | null;
+            runtime: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | null;
+            startedAt?: string | null;
+            completedAt?: string | null;
+            filesAnalyzed: number;
+            additionalFilesAfterStart: number;
+            toolCallsCount: number;
+          }>;
+        }
+      | { error: string }
+    >;
+    deleteProject: (
+      projectId: string,
+    ) => Promise<{ ok: true } | { error: string }>;
     listProjects: () => Promise<PipelineProject[]>;
-    getProject: (projectId: string) => Promise<PipelineProject | { error: string }>;
-    getPhaseMessages: (projectId: string, phase: number) => Promise<PipelineMessage[]>;
-    readPhaseDocument: (projectId: string, phase: number) => Promise<{ path: string; content: string } | { error: string }>;
-    getMetrics: (projectId: string) => Promise<PipelineMetricsResult | { error: string }>;
-    getReport: (projectId: string) => Promise<{ report: string } | { error: string }>;
-    exportReport: (projectId: string, format: 'md') => Promise<{ ok: true; reportPath: string } | { error: string }>;
-    openProjectFile: (projectId: string, relativePath: string) => Promise<{ ok: true } | { error: string }>;
-    openSmokeTest: (projectId: string) => Promise<{ ok: true } | { error: string }>;
-    getSmokeTestPath: (projectId: string) => Promise<{ exists: boolean; path?: string }>;
+    getProject: (
+      projectId: string,
+    ) => Promise<PipelineProject | { error: string }>;
+    getPhaseMessages: (
+      projectId: string,
+      phase: number,
+    ) => Promise<PipelineMessage[]>;
+    readPhaseDocument: (
+      projectId: string,
+      phase: number,
+    ) => Promise<{ path: string; content: string } | { error: string }>;
+    getMetrics: (
+      projectId: string,
+    ) => Promise<PipelineMetricsResult | { error: string }>;
+    getReport: (
+      projectId: string,
+    ) => Promise<{ report: string } | { error: string }>;
+    exportReport: (
+      projectId: string,
+      format: 'md',
+    ) => Promise<{ ok: true; reportPath: string } | { error: string }>;
+    openProjectFile: (
+      projectId: string,
+      relativePath: string,
+    ) => Promise<{ ok: true } | { error: string }>;
+    openSmokeTest: (
+      projectId: string,
+    ) => Promise<{ ok: true } | { error: string }>;
+    getSmokeTestPath: (
+      projectId: string,
+    ) => Promise<{ exists: boolean; path?: string }>;
     onStream: (cb: (chunk: PipelineStreamChunk) => void) => () => void;
-    onPhaseChanged: (cb: (event: PipelinePhaseChangedEvent) => void) => () => void;
-    onProjectUpdated: (cb: (event: PipelineProjectUpdatedEvent) => void) => () => void;
-    onNotesUpdated: (cb: (event: PipelineNotesUpdatedEvent) => void) => () => void;
-    onSprintComplete: (cb: (event: PipelineSprintCompleteEvent) => void) => () => void;
-    onSprintUpdated: (cb: (data: { sprintIndex: number; status: string; round: number }) => void) => () => void;
+    onPhaseChanged: (
+      cb: (event: PipelinePhaseChangedEvent) => void,
+    ) => () => void;
+    onProjectUpdated: (
+      cb: (event: PipelineProjectUpdatedEvent) => void,
+    ) => () => void;
+    onNotesUpdated: (
+      cb: (event: PipelineNotesUpdatedEvent) => void,
+    ) => () => void;
+    onSprintComplete: (
+      cb: (event: PipelineSprintCompleteEvent) => void,
+    ) => () => void;
+    onSprintUpdated: (
+      cb: (data: {
+        sprintIndex: number;
+        status: string;
+        round: number;
+      }) => void,
+    ) => () => void;
     onAgentCompleted: (cb: (data: { projectId: string }) => void) => () => void;
-    onDocumentUpdated: (cb: (data: { projectId: string; path: string; content: string }) => void) => () => void;
-    onSprintsLoaded: (cb: (data: { projectId: string; sprints: Array<{ index: number; name: string; status: string; coderAgentId?: string; evaluatorAgentId?: string; sprintJsonId?: string; sprintId?: string }> }) => void) => () => void;
-    onSprintRound: (cb: (data: { projectId: string; sprintIndex: number; round: number; agent: string }) => void) => () => void;
-    resetPhase: (projectId: string, phase: number) => Promise<{ ok: boolean; error?: string }>;
-    resetSprint: (projectId: string, sprintIndex: number) => Promise<{ ok: boolean; error?: string }>;
-    getResetPreview: (projectId: string, target: { phase?: number; sprintIndex?: number }) => Promise<{ filesToDelete: string[]; messagesToDelete: number; metricsToDelete: number; sprintsAffected: number[] }>;
-    readPhaseArtifact: (projectId: string, phase: number) => Promise<PipelinePhaseArtifact>;
-    getSprintHistory: (projectId: string, sprintIndex: number) => Promise<PipelineSprintMessage[]>;
+    onDocumentUpdated: (
+      cb: (data: { projectId: string; path: string; content: string }) => void,
+    ) => () => void;
+    onSprintsLoaded: (
+      cb: (data: {
+        projectId: string;
+        sprints: Array<{
+          index: number;
+          name: string;
+          status: string;
+          coderAgentId?: string;
+          evaluatorAgentId?: string;
+          sprintJsonId?: string;
+          sprintId?: string;
+        }>;
+      }) => void,
+    ) => () => void;
+    onSprintRound: (
+      cb: (data: {
+        projectId: string;
+        sprintIndex: number;
+        round: number;
+        agent: string;
+      }) => void,
+    ) => () => void;
+    resetPhase: (
+      projectId: string,
+      phase: number,
+    ) => Promise<{ ok: boolean; error?: string }>;
+    resetSprint: (
+      projectId: string,
+      sprintIndex: number,
+    ) => Promise<{ ok: boolean; error?: string }>;
+    getResetPreview: (
+      projectId: string,
+      target: { phase?: number; sprintIndex?: number },
+    ) => Promise<{
+      filesToDelete: string[];
+      messagesToDelete: number;
+      metricsToDelete: number;
+      sprintsAffected: number[];
+    }>;
+    readPhaseArtifact: (
+      projectId: string,
+      phase: number,
+    ) => Promise<PipelinePhaseArtifact>;
+    getSprintHistory: (
+      projectId: string,
+      sprintIndex: number,
+    ) => Promise<PipelineSprintMessage[]>;
     listSprints: (projectId: string) => Promise<HarnessSprint[]>;
-    getSprintDetail: (projectId: string, sprintIndex: number) => Promise<{ sprint: HarnessSprint } | { error: string }>;
-    onResetComplete: (cb: (data: { projectId: string; phase?: number; sprintIndex?: number }) => void) => () => void;
-    onSecurityAgentStatus: (cb: (data: { projectId: string; agentId: string; agentName: string; status: 'pending' | 'running' | 'completed' | 'failed'; findingsCount?: number; error?: string }) => void) => () => void;
-    onAuditAgentProgress: (cb: (event: import('./pipeline').PipelineAuditAgentProgressEvent) => void) => () => void;
-    onResolutionTrackerComplete: (cb: (data: { projectId: string }) => void) => () => void;
-    readManifest: (projectId: string) => Promise<import('./pipeline').RepoManifest | null>;
-    onManifest: (cb: (data: { projectId: string; manifest: import('./pipeline').RepoManifest }) => void) => () => void;
-    onStalled: (cb: (data: { projectId: string; phase: number; agentId: string; lastChunkAt: number; secondsSinceLastChunk: number }) => void) => () => void;
-    onAuthRequired: (cb: (data: { projectId: string; phaseNumber: number; agentId: string; message: string }) => void) => () => void;
-    resumeAfterAuth: (projectId: string) => Promise<{ ok: true } | { ok: false; message: string }>;
+    getSprintDetail: (
+      projectId: string,
+      sprintIndex: number,
+    ) => Promise<{ sprint: HarnessSprint } | { error: string }>;
+    onResetComplete: (
+      cb: (data: {
+        projectId: string;
+        phase?: number;
+        sprintIndex?: number;
+      }) => void,
+    ) => () => void;
+    onSecurityAgentStatus: (
+      cb: (data: {
+        projectId: string;
+        agentId: string;
+        agentName: string;
+        status: 'pending' | 'running' | 'completed' | 'failed';
+        findingsCount?: number;
+        error?: string;
+      }) => void,
+    ) => () => void;
+    onAuditAgentProgress: (
+      cb: (event: import('./pipeline').PipelineAuditAgentProgressEvent) => void,
+    ) => () => void;
+    onResolutionTrackerComplete: (
+      cb: (data: { projectId: string }) => void,
+    ) => () => void;
+    readManifest: (
+      projectId: string,
+    ) => Promise<import('./pipeline').RepoManifest | null>;
+    onManifest: (
+      cb: (data: {
+        projectId: string;
+        manifest: import('./pipeline').RepoManifest;
+      }) => void,
+    ) => () => void;
+    onStalled: (
+      cb: (data: {
+        projectId: string;
+        phase: number;
+        agentId: string;
+        lastChunkAt: number;
+        secondsSinceLastChunk: number;
+      }) => void,
+    ) => () => void;
+    onAuthRequired: (
+      cb: (data: {
+        projectId: string;
+        phaseNumber: number;
+        agentId: string;
+        message: string;
+      }) => void,
+    ) => () => void;
+    resumeAfterAuth: (
+      projectId: string,
+    ) => Promise<{ ok: true } | { ok: false; message: string }>;
   };
   dialog: {
-    openFile: (filters?: Array<{ name: string; extensions: string[] }>) => Promise<string | null>;
+    openFile: (
+      filters?: Array<{ name: string; extensions: string[] }>,
+    ) => Promise<string | null>;
     openDirectory: () => Promise<string | null>;
   };
   codex: {
-    status: () => Promise<{ installed: boolean; version: string | null; authenticated: boolean }>;
+    status: () => Promise<{
+      installed: boolean;
+      version: string | null;
+      authenticated: boolean;
+    }>;
     test: () => Promise<{ ok: boolean; message: string }>;
     openLogin: () => Promise<{ ok: boolean }>;
     setBinaryPath: (path: string) => Promise<{ ok: boolean }>;
     // SPEC-codex-windows-fix.md Camada 2 + 3 + 4
     checkPrepNeeded: (projectPath: string) => Promise<CodexPrepCheckResult>;
     applyPrep: (repoRoot: string) => Promise<CodexPrepApplyResult>;
-    grantSkipConsent: (repoRoot: string) => Promise<{ ok: boolean; error?: string }>;
-    onWindowsHealthWarning: (handler: (payload: CodexWindowsHealthWarning) => void) => () => void;
-    onPatchFailureWarning: (handler: (payload: CodexPatchFailureWarning) => void) => () => void;
-    onWindowsPrepSkipped: (handler: (payload: CodexWindowsPrepSkipped) => void) => () => void;
+    grantSkipConsent: (
+      repoRoot: string,
+    ) => Promise<{ ok: boolean; error?: string }>;
+    onWindowsHealthWarning: (
+      handler: (payload: CodexWindowsHealthWarning) => void,
+    ) => () => void;
+    onPatchFailureWarning: (
+      handler: (payload: CodexPatchFailureWarning) => void,
+    ) => () => void;
+    onWindowsPrepSkipped: (
+      handler: (payload: CodexWindowsPrepSkipped) => void,
+    ) => () => void;
+  };
+  openDesign: {
+    preflight: (
+      projectId: string,
+    ) => Promise<import('./open-design').PreflightResult>;
+    setup: (
+      projectId: string,
+      config: Record<string, unknown>,
+    ) => Promise<{ ok: true } | { error: string }>;
+    start: (
+      projectId: string,
+    ) => Promise<
+      { ok: true; daemonUrl: string; webUrl: string } | { error: string }
+    >;
+    stop: (projectId: string) => Promise<{ ok: true } | { error: string }>;
+    restart: (
+      projectId: string,
+    ) => Promise<
+      { ok: true; daemonUrl: string; webUrl: string } | { error: string }
+    >;
+    status: (projectId: string) => Promise<
+      | {
+          running: boolean;
+          daemonUrl: string | null;
+          webUrl: string | null;
+          daemonPort: number | null;
+          webPort: number | null;
+        }
+      | { error: string }
+    >;
+    buildInitialPrompt: (projectId: string) => Promise<{ error: string }>;
+    injectInitialPrompt: (projectId: string) => Promise<{ error: string }>;
+    snapshot: (projectId: string) => Promise<{ error: string }>;
+    // Sprint 4: `lock` REMOVIDO. Use `pipeline.approve(projectId, { action: 'lock-and-continue' })`
+    // na fase 5 do pipeline development-v2 (SPEC L858-869).
+    getLockedSnapshot: (projectId: string) => Promise<{ error: string }>;
+    readLockedHtml: (
+      projectId: string,
+    ) => Promise<
+      { ok: true; html: string; htmlPath: string } | { error: string }
+    >;
+    /**
+     * Reverts a locked design to draft. Requires user typing a confirmation
+     * phrase exposed via `destructiveUnlock` modal. Exposed via preload so the
+     * modal can call it; lock-and-continue itself still routes through
+     * `pipeline.approve` (Sprint 4) — this is the inverse operation, not a
+     * bypass.
+     */
+    destructiveUnlock: (
+      projectId: string,
+      confirmation: string,
+    ) => Promise<{ ok: true } | { error: string }>;
+    openArtifact: (projectId: string) => Promise<{ error: string }>;
+    // Sprint 3: WebContentsView bridge
+    setViewBounds: (bounds: {
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+    }) => Promise<{ ok: true } | { error: string }>;
+    showView: (
+      url: string,
+      bounds: { x: number; y: number; width: number; height: number },
+    ) => Promise<{ ok: true } | { error: string }>;
+    hideView: () => Promise<{ ok: true } | { error: string }>;
+    // Sprint 1: boot installer (global, sem projectId)
+    bootInstallStatus: () => Promise<import('./open-design').BootInstallStatus>;
+    bootInstallRetry: () => Promise<import('./open-design').BootInstallStatus>;
+    onBootInstallStream: (
+      handler: (event: import('./open-design').BootInstallStreamEvent) => void,
+    ) => () => void;
+    onBootstrapProgress: (
+      handler: (
+        event: import('./open-design').OpenDesignBootstrapProgressEvent,
+      ) => void,
+    ) => () => void;
+    // Sprint 2: session config + bootstrap (SPEC L591-737).
+    getSessionConfig: (
+      projectId: string,
+    ) => Promise<import('./open-design').OpenDesignSessionConfig | null>;
+    setSessionConfig: (
+      projectId: string,
+      cfg: import('./open-design').OpenDesignSessionConfig,
+    ) => Promise<{ ok: true } | { error: string }>;
+    ensureSession: (
+      projectId: string,
+    ) => Promise<import('./open-design').BootstrapResult | { error: string }>;
+  };
+  pricing: {
+    calculate: (input: {
+      runtime: OrchestratorRuntime;
+      provider: OrchestratorProvider;
+      model: string;
+      presetId?: OpenAiCompatiblePreset | string;
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens?: number;
+      cacheCreationTokens?: number;
+    }) => Promise<{ costUsd: number | null }>;
   };
 }
 
@@ -887,6 +1883,7 @@ export interface PipelineConversationPhases {
   security: number[];
   dev: number[];
   architecture: number[];
+  developmentV2: number[];
 }
 
 /**
@@ -901,7 +1898,12 @@ export interface PipelineConversationPhases {
 export type PipelinePhaseArtifact =
   | { type: 'markdown'; content: string }
   | { type: 'sprints'; sprints: HarnessSprint[] }
-  | { type: 'architecture'; phase: number; markdown: string | null; json: string | null }
+  | {
+      type: 'architecture';
+      phase: number;
+      markdown: string | null;
+      json: string | null;
+    }
   | { error: string };
 
 // ---- SPEC-codex-windows-fix.md tipos compartilhados (renderer + main) ----
@@ -945,7 +1947,12 @@ export type CodexPrepApplyResult =
   | { applied: true; filesAffected: number }
   | {
       applied: false;
-      reason: 'not-windows' | 'no-git-repo' | 'has-submodules' | 'dirty-tree' | 'error';
+      reason:
+        | 'not-windows'
+        | 'no-git-repo'
+        | 'has-submodules'
+        | 'dirty-tree'
+        | 'error';
       message?: string;
     };
 
@@ -982,7 +1989,12 @@ declare global {
 
 // ---- Knowledge Base ----
 
-export type ChunkStrategy = 'recursive' | 'semantic' | 'page' | 'csv' | 'agentic';
+export type ChunkStrategy =
+  | 'recursive'
+  | 'semantic'
+  | 'page'
+  | 'csv'
+  | 'agentic';
 
 export interface KnowledgeSource {
   id: string;
@@ -1040,17 +2052,29 @@ export interface BenchmarkResult {
   winner_score: number;
   execution_time_s: number;
   questions: string[];
-  strategies: Record<string, Record<string, {
-    avg_score: number;
-    true_rate: number;
-    llm_judge_avg: number;
-    raw_scores: number[];
-  }>>;
+  strategies: Record<
+    string,
+    Record<
+      string,
+      {
+        avg_score: number;
+        true_rate: number;
+        llm_judge_avg: number;
+        raw_scores: number[];
+      }
+    >
+  >;
 }
 
 export interface IngestionProgress {
   sourceId: string;
-  stage: 'parsing' | 'chunking' | 'embedding' | 'indexing' | 'completed' | 'failed';
+  stage:
+    | 'parsing'
+    | 'chunking'
+    | 'embedding'
+    | 'indexing'
+    | 'completed'
+    | 'failed';
   progress: number;
 }
 
@@ -1067,7 +2091,12 @@ export interface BenchmarkProgress {
 // ---- Enrich Pipeline ----
 
 export type EnrichPhase = 'validator' | 'enricher' | 'done';
-export type EnrichStatus = 'idle' | 'running' | 'waiting' | 'finalizing' | 'done';
+export type EnrichStatus =
+  | 'idle'
+  | 'running'
+  | 'waiting'
+  | 'finalizing'
+  | 'done';
 
 export interface EnrichMetrics {
   inputTokens: number;
@@ -1138,7 +2167,14 @@ export interface IngestJob {
   sourceType: string;
   originalPath?: string;
   fileHash?: string;
-  status: 'extracting' | 'estimating' | 'waiting_confirm' | 'processing' | 'completed' | 'failed' | 'partial';
+  status:
+    | 'extracting'
+    | 'estimating'
+    | 'waiting_confirm'
+    | 'processing'
+    | 'completed'
+    | 'failed'
+    | 'partial';
   totalChunks: number;
   processedChunks: number;
   lastProcessedChunk: number;
@@ -1241,7 +2277,17 @@ export interface HarnessProject {
   projectPath: string;
   specPath: string;
   sprintsJsonPath?: string;
-  status: 'idle' | 'planning' | 'reviewing' | 'ready' | 'running' | 'paused' | 'done' | 'failed' | 'aborted' | 'interrupted';
+  status:
+    | 'idle'
+    | 'planning'
+    | 'reviewing'
+    | 'ready'
+    | 'running'
+    | 'paused'
+    | 'done'
+    | 'failed'
+    | 'aborted'
+    | 'interrupted';
   config: HarnessConfig;
   currentSprintIndex: number;
   totalSprints: number;
@@ -1251,6 +2297,12 @@ export interface HarnessProject {
   plannerCacheTokens: number;
   plannerCostUsd: number;
   plannerDurationMs: number;
+  /**
+   * SPEC-005: count of planner executions where costStatus was 'unknown'.
+   * Set to 1 when the planner ran with a provider that does not have pricing data.
+   * 0 when cost was known (or not yet run).
+   */
+  plannerUnknownCostCount?: number;
   createdAt: string;
   updatedAt: string;
   pipelineType?: import('./pipeline').PipelineType;
@@ -1285,6 +2337,16 @@ export interface HarnessConfig {
     runId?: string;
     selectedCandidateId?: string | null;
   };
+  /**
+   * Development-v2 Open Design extension config.
+   * Persisted as part of config JSON without a dedicated DB column (R10-friendly).
+   *
+   * Sprint 4 (SPEC L832-841): tipo completo agora vive em
+   * `src/types/open-design.ts::OpenDesignConfig`. Re-exportado aqui para
+   * evitar circular import em consumidores que importam apenas
+   * `src/types/index.ts`.
+   */
+  openDesign?: import('./open-design').OpenDesignConfig;
 }
 
 export interface HarnessSprint {
@@ -1293,7 +2355,14 @@ export interface HarnessSprint {
   sprintIndex: number;
   sprintJsonId: string;
   name: string;
-  status: 'pending' | 'running' | 'passed' | 'rejected' | 'failed' | 'interrupted' | 'skipped';
+  status:
+    | 'pending'
+    | 'running'
+    | 'passed'
+    | 'rejected'
+    | 'failed'
+    | 'interrupted'
+    | 'skipped';
   verdict?: string | null;
   coderAgentId?: string;
   evaluatorAgentId?: string;
@@ -1327,7 +2396,11 @@ export interface SprintJsonDetail {
   estimated_rounds: number;
 }
 
-export type CostSource = 'sdk_anthropic' | 'reported' | 'calculated' | 'fallback_zero';
+export type CostSource =
+  | 'sdk_anthropic'
+  | 'reported'
+  | 'calculated'
+  | 'fallback_zero';
 
 export interface HarnessRound {
   id: string;
@@ -1356,7 +2429,7 @@ export interface HarnessRound {
   /** How the cost was determined for this round. Null for rounds created before V44. */
   costSource?: CostSource | null;
   /** Runtime used to execute this round. Null for rounds created before V44. */
-  runtimeUsed?: 'cloud' | 'local' | 'external' | 'codex' | null;
+  runtimeUsed?: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | null;
   /** Provider slug used to execute this round. Null for rounds created before V44. */
   providerUsed?: string | null;
   /** Exact model slug executed in this round. Null for rounds created before V44. */
@@ -1367,6 +2440,12 @@ export interface HarnessRound {
    *  failures observados durante este round. Sempre 0 pra runtimes nao-Codex.
    *  Adicionado em V51. */
   codexPatchFailures?: number;
+  /**
+   * SPEC-005 Sprint 2: 1 when either coder or evaluator in this round had
+   * costStatus === 'unknown' (provider did not report usage or has no pricing).
+   * 0 otherwise. Added in V72.
+   */
+  unknownCostCount?: number;
 }
 
 export interface HarnessProjectMetrics {
@@ -1382,6 +2461,11 @@ export interface HarnessProjectMetrics {
   evaluatorCost: number;
   plannerCost: number;
   sprintMetrics: SprintMetrics[];
+  /**
+   * SPEC-005 Sprint 4: total count of rounds/phases where costStatus was 'unknown'.
+   * Optional — 0 when all costs are estimated or field not yet populated by DB layer.
+   */
+  unknownCostCount?: number;
 }
 
 export interface SprintMetrics {
@@ -1397,6 +2481,11 @@ export interface SprintMetrics {
   evaluatorOutputTokens: number;
   duration: number;
   verdict: 'passed' | 'failed';
+  /**
+   * SPEC-005 Sprint 4: count of rounds in this sprint where costStatus was 'unknown'.
+   * Optional — 0 when all costs are estimated or field not yet populated.
+   */
+  unknownCostCount?: number;
 }
 
 export interface EvaluationResult {

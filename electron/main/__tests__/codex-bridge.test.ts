@@ -28,9 +28,16 @@ vi.mock('../logger', () => ({
   }),
 }));
 
-// ---- Mock db getSetting ----
+const mockRegistryRows: Array<{ mcp_id: string }> = [];
+
+// ---- Mock db getSetting + MCP registry lookup ----
 vi.mock('../db', () => ({
   getSetting: vi.fn().mockReturnValue(undefined),
+  getDb: vi.fn(() => ({
+    prepare: vi.fn(() => ({
+      all: vi.fn(() => mockRegistryRows),
+    })),
+  })),
 }));
 
 // ---- Mock which ----
@@ -106,6 +113,7 @@ vi.mock('child_process', () => ({
 import {
   createCodexSession,
   isCodexAvailable,
+  resetCodexPool,
   shutdownCodexBridge,
   CodexAuthError,
   CodexUnavailableError,
@@ -203,6 +211,7 @@ async function setupSession(
 describe('codex-bridge', () => {
   beforeEach(() => {
     spawnedChildren = [];
+    mockRegistryRows.length = 0;
     vi.clearAllMocks();
     _resetPoolForTesting();
   });
@@ -328,6 +337,160 @@ describe('codex-bridge', () => {
 
     const response = await responsePromise;
     expect(response.filesChanged).toContain('src/foo.ts');
+  });
+
+  it('mcp tool events: labels include server and tool names', async () => {
+    const session = await createCodexSession({ model: 'gpt-5.5', cwd: '/tmp/test' });
+    const onToolUse = vi.fn();
+    const onToolUseComplete = vi.fn();
+    const responsePromise = session.send('Use MCP', { onToolUse, onToolUseComplete });
+
+    await waitForSpawn(1);
+    const child = spawnedChildren[0];
+    completeHandshake(child);
+    await waitForToolsCall(child);
+
+    const reqId = findLastRequestId(child);
+    const threadId = 'thread_mcp';
+
+    child.pushLine(makeCodexEvent(reqId, threadId, 'mcp_tool_call_begin', {
+      call_id: 'mcp_1',
+      server_name: 'google-calendar',
+      tool_name: 'list_events',
+    }));
+    child.pushLine(makeCodexEvent(reqId, threadId, 'mcp_tool_call_end', {
+      call_id: 'mcp_1',
+    }));
+    child.pushLine(makeCodexEvent(reqId, threadId, 'task_complete', {}));
+
+    await responsePromise;
+
+    expect(onToolUse).toHaveBeenCalledWith('mcp:google-calendar.list_events');
+    expect(onToolUseComplete).toHaveBeenCalledWith('mcp:google-calendar.list_events', {});
+  });
+
+  it('mcp tool events: forwards text result payload for artifact detection', async () => {
+    const session = await createCodexSession({ model: 'gpt-5.5', cwd: '/tmp/test' });
+    const onToolUseComplete = vi.fn();
+    const responsePromise = session.send('Generate image', { onToolUseComplete });
+
+    await waitForSpawn(1);
+    const child = spawnedChildren[0];
+    completeHandshake(child);
+    await waitForToolsCall(child);
+
+    const reqId = findLastRequestId(child);
+    const threadId = 'thread_mcp_artifact';
+    const resultText = 'Imagem gerada com sucesso\nARQUIVO_IMAGEM: /tmp/codex-feliz.png\nPrompt: Codex feliz';
+
+    child.pushLine(makeCodexEvent(reqId, threadId, 'mcp_tool_call_begin', {
+      call_id: 'mcp_artifact',
+      server_name: 'nano-banana',
+      tool_name: 'generate_image',
+    }));
+    child.pushLine(makeCodexEvent(reqId, threadId, 'mcp_tool_call_end', {
+      call_id: 'mcp_artifact',
+      result: {
+        Ok: {
+          content: [
+            { type: 'text', text: resultText },
+          ],
+        },
+      },
+    }));
+    child.pushLine(makeCodexEvent(reqId, threadId, 'task_complete', {}));
+
+    await responsePromise;
+
+    expect(onToolUseComplete).toHaveBeenCalledWith('mcp:nano-banana.generate_image', resultText);
+  });
+
+  it('mcp tool events: normalizes prefixed mcp tool names', async () => {
+    const session = await createCodexSession({ model: 'gpt-5.5', cwd: '/tmp/test' });
+    const onToolUse = vi.fn();
+    const responsePromise = session.send('Use MCP', { onToolUse });
+
+    await waitForSpawn(1);
+    const child = spawnedChildren[0];
+    completeHandshake(child);
+    await waitForToolsCall(child);
+
+    const reqId = findLastRequestId(child);
+    const threadId = 'thread_mcp_prefixed';
+
+    child.pushLine(makeCodexEvent(reqId, threadId, 'mcp_tool_call_begin', {
+      call_id: 'mcp_2',
+      tool_name: 'mcp__google-gmail__search_messages',
+    }));
+    child.pushLine(makeCodexEvent(reqId, threadId, 'task_complete', {}));
+
+    await responsePromise;
+
+    expect(onToolUse).toHaveBeenCalledWith('mcp:google-gmail.search_messages');
+  });
+
+  it('mcp tool events: infers server from unique local registry entry', async () => {
+    mockRegistryRows.push({ mcp_id: 'graph-search' });
+    const session = await createCodexSession({ model: 'gpt-5.5', cwd: '/tmp/test' });
+    const onToolUse = vi.fn();
+    const responsePromise = session.send('Use graph stats', { onToolUse });
+
+    await waitForSpawn(1);
+    const child = spawnedChildren[0];
+    completeHandshake(child);
+    await waitForToolsCall(child);
+
+    const reqId = findLastRequestId(child);
+    const threadId = 'thread_mcp_registry';
+
+    child.pushLine(makeCodexEvent(reqId, threadId, 'mcp_tool_call_begin', {
+      call_id: 'mcp_3',
+      tool_name: 'graph_stats',
+    }));
+    child.pushLine(makeCodexEvent(reqId, threadId, 'task_complete', {}));
+
+    await responsePromise;
+
+    expect(onToolUse).toHaveBeenCalledWith('mcp:graph-search.graph_stats');
+  });
+
+  it('image generation events: forwards inline base64 image result', async () => {
+    const session = await createCodexSession({ model: 'gpt-5.5', cwd: '/tmp/test' });
+    const onToolUse = vi.fn();
+    const onToolUseComplete = vi.fn();
+    const responsePromise = session.send('Generate image', { onToolUse, onToolUseComplete });
+
+    await waitForSpawn(1);
+    const child = spawnedChildren[0];
+    completeHandshake(child);
+    await waitForToolsCall(child);
+
+    const reqId = findLastRequestId(child);
+    const threadId = 'thread_image_generation';
+    const imageBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ';
+
+    child.pushLine(makeCodexEvent(reqId, threadId, 'image_generation_begin', {
+      call_id: 'ig_1',
+    }));
+    child.pushLine(makeCodexEvent(reqId, threadId, 'image_generation_end', {
+      call_id: 'ig_1',
+      status: 'completed',
+      revised_prompt: 'Codex feliz',
+      result: imageBase64,
+      detail: 'high',
+    }));
+    child.pushLine(makeCodexEvent(reqId, threadId, 'task_complete', {}));
+
+    await responsePromise;
+
+    expect(onToolUse).toHaveBeenCalledWith('ImageGeneration');
+    expect(onToolUseComplete).toHaveBeenCalledWith('ImageGeneration', expect.objectContaining({
+      type: 'image_generation_result',
+      imageBase64,
+      mimeType: 'image/png',
+      prompt: 'Codex feliz',
+      toolName: 'codex.image_generation',
+    }));
   });
 
   // ---------------------------------------------------------------------------
@@ -527,6 +690,77 @@ describe('codex-bridge', () => {
     void onText;
   });
 
+  it('approval auto-respond: MCP tool elicitation request gets accepted immediately', async () => {
+    const session = await createCodexSession({ model: 'gpt-5.5', cwd: '/tmp/test' });
+    const responsePromise = session.send('Use MCP', {});
+
+    await waitForSpawn(1);
+    const child = spawnedChildren[0];
+    completeHandshake(child);
+    await waitForToolsCall(child);
+
+    const reqId = findLastRequestId(child);
+    const threadId = 'thread_mcp_elicitation';
+
+    child.pushLine({
+      jsonrpc: '2.0',
+      id: 'mcp_tool_call_approval_mcp_1',
+      method: 'mcpServer/elicitation/request',
+      params: {
+        threadId,
+        turnId: reqId,
+        serverName: 'graph-search',
+        request: {
+          mode: 'form',
+          message: 'Allow graph-search to run tool "graph_search"?',
+          meta: { codex_approval_kind: 'mcp_tool_call' },
+          requestedSchema: { type: 'object', properties: {} },
+        },
+      },
+    });
+
+    await vi.waitFor(() => {
+      const lines = child.stdin.parsedLines();
+      return lines.some((l) => {
+        const result = l['result'] as Record<string, unknown> | undefined;
+        const content = result?.['content'] as Record<string, unknown> | undefined;
+        return l['id'] === 'mcp_tool_call_approval_mcp_1'
+          && result?.['action'] === 'accept'
+          && content?.['mcp_tool_call_approval_mcp_1'] === 'Allow';
+      });
+    }, { timeout: 3000 });
+
+    child.pushLine(makeCodexEvent(reqId, threadId, 'task_complete', {}));
+    await responsePromise;
+  });
+
+  it('MCP elicitation event fails fast instead of hanging the request', async () => {
+    const session = await createCodexSession({
+      model: 'gpt-5.5',
+      cwd: '/tmp/test',
+      timeoutMs: 5000,
+    });
+    const responsePromise = session.send('Use MCP', {});
+
+    await waitForSpawn(1);
+    const child = spawnedChildren[0];
+    completeHandshake(child);
+    await waitForToolsCall(child);
+
+    const reqId = findLastRequestId(child);
+    const threadId = 'thread_mcp_elicitation_event';
+
+    child.pushLine(makeCodexEvent(reqId, threadId, 'elicitation_request', {
+      server_name: 'graph-search',
+      request: {
+        mode: 'form',
+        meta: { codex_approval_kind: 'mcp_tool_call' },
+      },
+    }));
+
+    await expect(responsePromise).rejects.toThrow(/MCP elicitation/);
+  });
+
   // ---------------------------------------------------------------------------
   // process death
   // ---------------------------------------------------------------------------
@@ -544,6 +778,51 @@ describe('codex-bridge', () => {
     child.die(1);
 
     await expect(responsePromise).rejects.toBeInstanceOf(CodexUnavailableError);
+  });
+
+  it('stale process exit after reset does not kill the newly spawned slot process', async () => {
+    const first = await createCodexSession({
+      model: 'gpt-5.5',
+      cwd: '/tmp/test',
+      projectId: 'project-1',
+      ownerKind: 'pipeline',
+    });
+    const firstResponse = first.send('first phase', {}).catch((err) => err);
+
+    await waitForSpawn(1);
+    const oldChild = spawnedChildren[0];
+    completeHandshake(oldChild);
+    await waitForToolsCall(oldChild);
+
+    resetCodexPool('project-1');
+    await expect(firstResponse).resolves.toBeInstanceOf(CodexUnavailableError);
+
+    const second = await createCodexSession({
+      model: 'gpt-5.5',
+      cwd: '/tmp/test',
+      projectId: 'project-1',
+      ownerKind: 'pipeline',
+    });
+    const secondResponse = second.send('second phase', {});
+
+    await waitForSpawn(2);
+    const newChild = spawnedChildren[1];
+    expect(newChild).not.toBe(oldChild);
+    completeHandshake(newChild);
+    await waitForToolsCall(newChild);
+
+    // The old process can emit its delayed exit after the slot was reused. It
+    // must not reject/kill the new in-flight request.
+    oldChild.die(null);
+
+    const reqId = findLastRequestId(newChild);
+    const threadId = 'thread_after_reset';
+    newChild.pushLine(makeCodexEvent(reqId, threadId, 'agent_message_content_delta', { delta: 'ok' }));
+    newChild.pushLine(makeCodexEvent(reqId, threadId, 'task_complete', {}));
+
+    const response = await secondResponse;
+    expect(response.content).toBe('ok');
+    expect(response.threadId).toBe(threadId);
   });
 
   // ---------------------------------------------------------------------------
@@ -599,6 +878,24 @@ describe('codex-bridge', () => {
     void child;
   }, 10000);
 
+  it('timeout: request with no progress rejects after idleTimeoutMs even when hard timeout is larger', async () => {
+    const session = await createCodexSession({
+      model: 'gpt-5.5',
+      cwd: '/tmp/test',
+      timeoutMs: 5000,
+      idleTimeoutMs: 100,
+    });
+
+    const responsePromise = session.send('Idle timeout test', {});
+
+    await waitForSpawn(1);
+    const child = spawnedChildren[0];
+    completeHandshake(child);
+    await waitForToolsCall(child);
+
+    await expect(responsePromise).rejects.toThrow(/no progress/);
+  }, 10000);
+
   it('timeout: terminal_interaction does not keep a request alive', async () => {
     const session = await createCodexSession({
       model: 'gpt-5.5',
@@ -626,6 +923,49 @@ describe('codex-bridge', () => {
     ]);
 
     expect(outcome).toBe('rejected');
+  }, 10000);
+
+  it('idle-kill: skills_update_available (noise) does NOT reset the idle timer', async () => {
+    // Regression for the codex stall fix. skills_update_available is a CLI
+    // notification, not real agent progress. Before the NON_PROGRESS_EVENT_TYPES
+    // denylist, EVERY event reset markInflightProgress, so a stuck codex that kept
+    // emitting periodic skills_update_available pings evaded the idle-kill and hung
+    // until the 2h hard cap. With the denylist, the idle timer fires regardless.
+    const session = await createCodexSession({
+      model: 'gpt-5.5',
+      cwd: '/tmp/test',
+      timeoutMs: 5000,    // hard cap large: only the idle-kill can fire fast
+      idleTimeoutMs: 120, // small idle window
+    });
+
+    const responsePromise = session.send('Skills-update spam, no real output', {});
+
+    await waitForSpawn(1);
+    const child = spawnedChildren[0];
+    completeHandshake(child);
+    await waitForToolsCall(child);
+
+    const reqId = findLastRequestId(child);
+    const threadId = 'thread_skills_update';
+
+    // Spam skills_update_available faster than idleTimeoutMs. If these reset the
+    // idle timer the request would survive to the 5000ms hard cap; with the
+    // denylist they do NOT reset, so the idle-kill fires ~120ms after tools-call.
+    setTimeout(() => child.pushLine(makeCodexEvent(reqId, threadId, 'skills_update_available', {})), 40);
+    setTimeout(() => child.pushLine(makeCodexEvent(reqId, threadId, 'skills_update_available', {})), 80);
+
+    const outcome = await Promise.race([
+      responsePromise
+        .then(() => 'resolved')
+        .catch((err) =>
+          err instanceof CodexUnavailableError && /no progress/.test((err as Error).message)
+            ? 'idle-killed'
+            : 'other-error',
+        ),
+      delay(900).then(() => 'still-alive'),
+    ]);
+
+    expect(outcome).toBe('idle-killed');
   }, 10000);
 
   it('abortSignal: abort rejects inflight request', async () => {
@@ -673,7 +1013,7 @@ describe('codex-bridge', () => {
 
   it('isCodexAvailable: returns installed=false when which throws', async () => {
     const whichModule = await import('which');
-    const whichMock = whichModule.default as ReturnType<typeof vi.fn>;
+    const whichMock = whichModule.default as unknown as ReturnType<typeof vi.fn>;
     whichMock.mockRejectedValueOnce(new Error('not found'));
 
     const result = await isCodexAvailable();

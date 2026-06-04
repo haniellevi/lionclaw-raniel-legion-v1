@@ -12,6 +12,13 @@ import os from 'os';
 import crypto from 'crypto';
 
 const client = new ElevenLabsClient();
+const DEFAULT_ELEVENLABS_VOICE_ID = process.env.ELEVENLABS_VOICE_ID || 'RGymW84CSmfVugnA5tvA';
+
+function resolveVoiceId(value: unknown): string {
+  return typeof value === 'string' && value.trim()
+    ? value.trim()
+    : DEFAULT_ELEVENLABS_VOICE_ID;
+}
 
 const server = new Server(
   { name: 'elevenlabs', version: '1.0.0' },
@@ -48,11 +55,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       inputSchema: {
         type: 'object' as const,
         properties: {
-          voice_id: { type: 'string', description: 'ID da voz' },
+          voice_id: { type: 'string', description: `ID da voz. Default: ${DEFAULT_ELEVENLABS_VOICE_ID}` },
           text: { type: 'string', description: 'Texto para converter em fala' },
           model_id: { type: 'string', description: 'Modelo (default: eleven_multilingual_v2)' },
         },
-        required: ['voice_id', 'text'],
+        required: ['text'],
       },
     },
     {
@@ -73,10 +80,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       inputSchema: {
         type: 'object' as const,
         properties: {
-          voice_id: { type: 'string', description: 'ID da voz' },
+          voice_id: { type: 'string', description: `ID da voz. Default: ${DEFAULT_ELEVENLABS_VOICE_ID}` },
           text: { type: 'string', description: 'Texto de teste (default: frase padrao em PT-BR)' },
         },
-        required: ['voice_id'],
+        required: [],
       },
     },
     {
@@ -144,7 +151,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case 'text_to_speech': {
-        const audio = await client.textToSpeech.convert(a.voice_id as string, {
+        const voiceId = resolveVoiceId(a.voice_id);
+        const audio = await client.textToSpeech.convert(voiceId, {
           text: a.text as string,
           modelId: (a.model_id as string) || 'eleven_multilingual_v2',
         });
@@ -165,8 +173,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case 'preview_voice': {
+        const voiceId = resolveVoiceId(a.voice_id);
         const previewText = (a.text as string) || 'Ola! Eu sou uma voz da ElevenLabs. Como posso ajudar voce hoje?';
-        const audio = await client.textToSpeech.convert(a.voice_id as string, {
+        const audio = await client.textToSpeech.convert(voiceId, {
           text: previewText,
           modelId: 'eleven_flash_v2_5',
         });

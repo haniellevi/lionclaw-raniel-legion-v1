@@ -1,20 +1,38 @@
 import { create } from 'zustand';
-import type { ChatMessage, ChatSession, StreamChunk, ConfirmAction, AskQuestionRequest, ArtifactData, ChatAttachment } from '@/types';
+import type { ChatMessage, ChatSession, StreamChunk, AskQuestionRequest, ArtifactData, ChatAttachment } from '@/types';
+
+type AssistantTurnEvent = {
+  sequence: number;
+  sessionId: string | null;
+  status: 'completed' | 'empty' | 'error' | 'stopped';
+  content: string;
+  error?: string;
+};
 
 interface ChatState {
   sessions: ChatSession[];
+  /** Sessoes do Telegram (type='telegram'), separadas — NUNCA misturam com o chat do desktop. Read-only na UI. */
+  telegramSessions: ChatSession[];
   currentSessionId: string | null;
   messages: ChatMessage[];
   streamingContent: string;
   isStreaming: boolean;
   isCompacting: boolean;
-  isSdkCompacting: boolean;
+  isDreaming: boolean;
+  voiceModeActive: boolean;
+  submittedUserTurnCount: number;
+  assistantTurnCount: number;
+  assistantTurnEvents: AssistantTurnEvent[];
+  lastAssistantTurnEvent: AssistantTurnEvent | null;
+  assistantCompletionCount: number;
+  lastCompletedAssistantMessage: { id: number; sessionId: string; content: string; sequence: number } | null;
+  completedAssistantMessages: Array<{ id: number; sessionId: string; content: string; sequence: number }>;
   toolCalls: Array<{ tool: string; input: unknown }>;
   artifacts: ArtifactData[];
-  currentUsage: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheCreationTokens?: number } | null;
+  currentUsage: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheCreationTokens?: number; costUsd?: number | null } | null;
+  currentContext: NonNullable<StreamChunk['contextUsage']> | null;
   streamingSessionId: string | null;
   drafts: Record<string, string>;
-  pendingConfirmation: ConfirmAction | null;
   pendingAskQuestion: AskQuestionRequest | null;
 
   loadSessions: () => Promise<void>;
@@ -26,8 +44,8 @@ interface ChatState {
   deleteSession: (id: string) => Promise<void>;
   compactSession: () => Promise<{ success: boolean; newSessionId?: string; reason?: string; error?: string }>;
   clearSession: () => Promise<{ success: boolean; newSessionId?: string; reason?: string }>;
-  setPendingConfirmation: (action: ConfirmAction | null) => void;
   setPendingAskQuestion: (request: AskQuestionRequest | null) => void;
+  setVoiceModeActive: (active: boolean) => void;
   setDraft: (sessionId: string, text: string) => void;
   getDraft: (sessionId: string) => string;
   clearDraft: (sessionId: string) => void;
@@ -43,25 +61,47 @@ function isActiveDesktopSession(session: ChatSession): boolean {
   return session.status === 'active' && isDesktopSession(session);
 }
 
+let clientMessageSequence = 0;
+
+function nextClientMessageId(): number {
+  clientMessageSequence = (clientMessageSequence + 1) % 1000;
+  return Date.now() * 1000 + clientMessageSequence;
+}
+
 export const useChatStore = create<ChatState>((set, get) => ({
   sessions: [],
+  telegramSessions: [],
   currentSessionId: null,
   messages: [],
   streamingContent: '',
   isStreaming: false,
   isCompacting: false,
-  isSdkCompacting: false,
+  isDreaming: false,
+  voiceModeActive: false,
+  submittedUserTurnCount: 0,
+  assistantTurnCount: 0,
+  assistantTurnEvents: [],
+  lastAssistantTurnEvent: null,
+  assistantCompletionCount: 0,
+  lastCompletedAssistantMessage: null,
+  completedAssistantMessages: [],
   toolCalls: [],
   artifacts: [],
   currentUsage: null,
+  currentContext: null,
   streamingSessionId: null,
   drafts: {},
-  pendingConfirmation: null,
   pendingAskQuestion: null,
 
   loadSessions: async () => {
     const allSessions = await window.lionclaw.chat.getSessions();
     const desktopSessions = allSessions.filter(isDesktopSession);
+    // Telegram: SO a conversa ativa atual (a "ultima que estava ativa"). As
+    // sessoes antigas/compactadas (da rotacao) ficam de fora pra nao floodar a
+    // sidebar. allSessions ja vem ordenado por updated_at desc.
+    const telegramSessions = allSessions
+      .filter((s) => s.type === 'telegram' && s.status === 'active')
+      .slice(0, 1);
     const base = desktopSessions.slice(0, 4);
     const { currentSessionId } = get();
     const activeDesktopSession = desktopSessions.find(isActiveDesktopSession);
@@ -83,11 +123,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
     if (!currentSessionId && activeDesktopSession) {
       const messages = await window.lionclaw.chat.getMessages(activeDesktopSession.id);
-      set({ sessions: visibleSessions, currentSessionId: activeDesktopSession.id, messages });
+      set({ sessions: visibleSessions, telegramSessions, currentSessionId: activeDesktopSession.id, messages });
       return;
     }
 
-    set({ sessions: visibleSessions });
+    set({ sessions: visibleSessions, telegramSessions });
   },
 
   selectSession: async (id: string) => {
@@ -102,20 +142,24 @@ export const useChatStore = create<ChatState>((set, get) => ({
       toolCalls: [],
       artifacts: [],
       currentUsage: null,
+      currentContext: null,
     });
   },
 
   sendMessage: async (message: string, agentId?: string, attachments?: ChatAttachment[]) => {
     const { currentSessionId, isStreaming, sessions } = get();
 
-    // Guard: block sending to non-active sessions
+    // Guard: bloqueia envio para sessoes nao-ativas OU read-only do Telegram.
+    // Telegram e so acompanhamento — bloqueia ate caminhos programaticos
+    // (ex: pendingChatMessage), nao so o input manual da UI.
     if (currentSessionId) {
-      const session = sessions.find((s) => s.id === currentSessionId);
-      if (session && session.status !== 'active') return;
+      const session = sessions.find((s) => s.id === currentSessionId)
+        ?? get().telegramSessions.find((s) => s.id === currentSessionId);
+      if (session && (session.status !== 'active' || session.type === 'telegram')) return;
     }
 
     const userMsg: ChatMessage = {
-      id: Date.now(),
+      id: nextClientMessageId(),
       sessionId: currentSessionId || 'pending',
       role: 'user',
       content: message,
@@ -128,6 +172,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // The backend will enqueue this message and process it after the current query finishes.
       set((state) => ({
         messages: [...state.messages, userMsg],
+        submittedUserTurnCount: state.submittedUserTurnCount + 1,
       }));
     } else {
       // Normal mode: reset streaming state and start fresh
@@ -137,6 +182,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         isStreaming: true,
         toolCalls: [],
         currentUsage: null,
+        currentContext: null,
+        submittedUserTurnCount: state.submittedUserTurnCount + 1,
       }));
     }
 
@@ -149,7 +196,29 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   stopStreaming: async () => {
     await window.lionclaw.chat.stop();
-    set({ isStreaming: false });
+    set((state) => {
+      if (state.assistantTurnCount >= state.submittedUserTurnCount) {
+        return { isStreaming: false };
+      }
+
+      const stoppedEvents: AssistantTurnEvent[] = [];
+      for (let sequence = state.assistantTurnCount + 1; sequence <= state.submittedUserTurnCount; sequence += 1) {
+        stoppedEvents.push({
+          sequence,
+          sessionId: state.currentSessionId,
+          status: 'stopped',
+          content: '',
+        });
+      }
+      const lastEvent = stoppedEvents[stoppedEvents.length - 1] || state.lastAssistantTurnEvent;
+
+      return {
+        isStreaming: false,
+        assistantTurnCount: state.submittedUserTurnCount,
+        lastAssistantTurnEvent: lastEvent,
+        assistantTurnEvents: [...state.assistantTurnEvents, ...stoppedEvents].slice(-20),
+      };
+    });
   },
 
   handleStreamChunk: (chunk: StreamChunk) => {
@@ -182,9 +251,41 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
         break;
 
+      case 'context_usage':
+        if (chunk.contextUsage) {
+          set({ currentContext: chunk.contextUsage });
+        }
+        break;
+
       case 'usage':
         if (chunk.usage) {
+          // S6.7: armazenar usage sem costUsd primeiro; calculo async via IPC
           set({ currentUsage: chunk.usage });
+          // S6.5: disparar calculo de custo via IPC.
+          // Decisao de throttle: chamada direta, sem debounce.
+          // Claude SDK emite um unico chunk 'usage' por turn (no final).
+          // Lion-SDK emite progressivamente (Sprint 5), mas IPC e barato e
+          // o replace de costUsd eh idempotente -- sem double-count.
+          void window.lionclaw.settings.get().then((settings) => {
+            return window.lionclaw.pricing.calculate({
+              runtime: settings.orchestratorRuntime,
+              provider: settings.orchestratorProvider,
+              model: settings.orchestratorModel,
+              presetId: settings.orchestratorOpenAiCompatPreset,
+              inputTokens: chunk.usage!.inputTokens,
+              outputTokens: chunk.usage!.outputTokens,
+              cacheReadTokens: chunk.usage!.cacheReadTokens,
+              cacheCreationTokens: chunk.usage!.cacheCreationTokens,
+            });
+          }).then((result) => {
+            set((s) => ({
+              currentUsage: s.currentUsage
+                ? { ...s.currentUsage, costUsd: result.costUsd }
+                : null,
+            }));
+          }).catch(() => {
+            // silently ignore pricing errors; counter mostra tokens sem custo
+          });
         }
         break;
 
@@ -197,7 +298,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const doneSessionId = chunk.sessionId || chunk.content;
         const queueRemaining = chunk.queueRemaining || 0;
         Promise.resolve().then(() => {
-          const { streamingContent, currentSessionId: currentSid, artifacts, toolCalls } = get();
+          const { streamingContent, currentSessionId: currentSid, artifacts, toolCalls, voiceModeActive } = get();
 
           if (doneSessionId && currentSid && doneSessionId !== currentSid) {
             get().loadSessions();
@@ -210,7 +311,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
           if (streamingContent || artifacts.length > 0) {
             const assistantMsg: ChatMessage = {
-              id: Date.now(),
+              id: nextClientMessageId(),
               sessionId: doneSessionId || currentSid || '',
               role: 'assistant',
               content: streamingContent,
@@ -220,20 +321,54 @@ export const useChatStore = create<ChatState>((set, get) => ({
               },
               createdAt: new Date().toISOString(),
             };
-            set((state) => ({
-              messages: [...state.messages, assistantMsg],
-              streamingContent: '',
-              isStreaming: keepStreaming,
-              toolCalls: [],
-              artifacts: [],
-              streamingSessionId: keepStreaming ? state.streamingSessionId : null,
-              currentSessionId: currentSid || doneSessionId || null,
-            }));
+            set((state) => {
+              const hasPendingTurn = state.assistantTurnCount < state.submittedUserTurnCount;
+              const turnSequence = hasPendingTurn ? state.assistantTurnCount + 1 : state.assistantTurnCount;
+              const turnEvent: AssistantTurnEvent | null = hasPendingTurn
+                ? {
+                    sequence: turnSequence,
+                    sessionId: assistantMsg.sessionId,
+                    status: streamingContent ? 'completed' : 'empty',
+                    content: assistantMsg.content,
+                  }
+                : null;
+              const nextState = {
+                messages: [...state.messages, assistantMsg],
+                streamingContent: '',
+                isStreaming: keepStreaming,
+                toolCalls: [],
+                artifacts: [],
+                streamingSessionId: keepStreaming ? state.streamingSessionId : null,
+                currentSessionId: currentSid || doneSessionId || null,
+                assistantTurnCount: turnSequence,
+                assistantTurnEvents: turnEvent ? [...state.assistantTurnEvents, turnEvent].slice(-20) : state.assistantTurnEvents,
+                lastAssistantTurnEvent: turnEvent || state.lastAssistantTurnEvent,
+              };
+
+              if (!streamingContent) {
+                return nextState;
+              }
+
+              const textSequence = state.assistantCompletionCount + 1;
+              const completedAssistantMessage = {
+                id: assistantMsg.id,
+                sessionId: assistantMsg.sessionId,
+                content: assistantMsg.content,
+                sequence: textSequence,
+              };
+
+              return {
+                ...nextState,
+                assistantCompletionCount: textSequence,
+                lastCompletedAssistantMessage: completedAssistantMessage,
+                completedAssistantMessages: [...state.completedAssistantMessages, completedAssistantMessage].slice(-20),
+              };
+            });
 
             // Auto-TTS: convert response to audio if enabled
             if (streamingContent && streamingContent.length > 0) {
               window.lionclaw.settings.get().then(settings => {
-                if (settings.voiceResponseEnabled && streamingContent.length < 5000) {
+                if (!voiceModeActive && settings.voiceResponseEnabled && streamingContent.length < 5000) {
                   const cleanText = streamingContent
                     .replace(/```[\s\S]*?```/g, '')
                     .replace(/`[^`]+`/g, '')
@@ -256,7 +391,34 @@ export const useChatStore = create<ChatState>((set, get) => ({
               });
             }
           } else {
-            set({ isStreaming: keepStreaming, artifacts: [], streamingSessionId: keepStreaming ? get().streamingSessionId : null });
+            set((state) => {
+              if (state.assistantTurnCount >= state.submittedUserTurnCount) {
+                return {
+                  isStreaming: keepStreaming,
+                  artifacts: [],
+                  toolCalls: [],
+                  streamingSessionId: keepStreaming ? state.streamingSessionId : null,
+                };
+              }
+
+              const sequence = state.assistantTurnCount + 1;
+              const event: AssistantTurnEvent = {
+                sequence,
+                sessionId: doneSessionId || currentSid || null,
+                status: 'empty',
+                content: '',
+              };
+
+              return {
+                isStreaming: keepStreaming,
+                artifacts: [],
+                toolCalls: [],
+                streamingSessionId: keepStreaming ? state.streamingSessionId : null,
+                assistantTurnCount: sequence,
+                assistantTurnEvents: [...state.assistantTurnEvents, event].slice(-20),
+                lastAssistantTurnEvent: event,
+              };
+            });
           }
           get().loadSessions();
         });
@@ -277,7 +439,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       case 'ask_question': {
         if (chunk.askRequest) {
           const questionMsg: ChatMessage = {
-            id: Date.now(),
+            id: nextClientMessageId(),
             sessionId: get().currentSessionId || '',
             role: 'assistant',
             content: '',
@@ -293,11 +455,45 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
 
       case 'error':
-        set({ isStreaming: false, streamingContent: '', streamingSessionId: null });
+        set((state) => {
+          if (state.assistantTurnCount >= state.submittedUserTurnCount) {
+            return {
+              isStreaming: false,
+              streamingContent: '',
+              streamingSessionId: null,
+              toolCalls: [],
+              artifacts: [],
+            };
+          }
+
+          const sequence = state.assistantTurnCount + 1;
+          const event: AssistantTurnEvent = {
+            sequence,
+            sessionId: state.currentSessionId,
+            status: 'error',
+            content: '',
+            error: chunk.error || 'Erro desconhecido',
+          };
+
+          return {
+            isStreaming: false,
+            streamingContent: '',
+            streamingSessionId: null,
+            toolCalls: [],
+            artifacts: [],
+            assistantTurnCount: sequence,
+            assistantTurnEvents: [...state.assistantTurnEvents, event].slice(-20),
+            lastAssistantTurnEvent: event,
+          };
+        });
         break;
 
       case 'compacting':
-        set({ isSdkCompacting: chunk.isCompacting ?? false });
+        set({ isCompacting: chunk.isCompacting ?? false });
+        break;
+
+      case 'dreaming_status':
+        set({ isDreaming: chunk.isDreaming ?? false });
         break;
     }
   },
@@ -315,6 +511,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         toolCalls: [],
         artifacts: [],
         currentUsage: null,
+        currentContext: null,
       });
     } else {
       set({
@@ -324,6 +521,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         toolCalls: [],
         artifacts: [],
         currentUsage: null,
+        currentContext: null,
       });
     }
 
@@ -356,6 +554,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           toolCalls: [],
           artifacts: [],
           currentUsage: null,
+          currentContext: null,
         });
         await get().loadSessions();
       }
@@ -382,6 +581,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         toolCalls: [],
         artifacts: [],
         currentUsage: null,
+        currentContext: null,
       });
       await get().loadSessions();
     }
@@ -389,8 +589,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     return result;
   },
 
-  setPendingConfirmation: (action) => set({ pendingConfirmation: action }),
   setPendingAskQuestion: (request) => set({ pendingAskQuestion: request }),
+  setVoiceModeActive: (active) => set({ voiceModeActive: active }),
 
   setDraft: (sessionId: string, text: string) => {
     set((state) => ({

@@ -4,10 +4,42 @@ import os from 'os';
 import path from 'path';
 import which from 'which';
 import { createLogger } from './logger';
-import { getSetting } from './db';
+import { getDb, getSetting } from './db';
 import { getAppVersion } from './app-version';
 
 const logger = createLogger('codex-bridge');
+
+// ---- Shell-escape helpers (SPEC-onboarding §11.5) ----
+
+/**
+ * POSIX single-quote escape: wraps the string in single quotes and escapes
+ * any embedded single-quote as '\''.
+ * Safe for bash / gnome-terminal / xterm command strings.
+ */
+export function shellEscapePOSIX(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * AppleScript string escape: escapes backslashes and double-quotes so the
+ * value can be safely embedded inside an AppleScript "..." string literal.
+ */
+export function appleScriptEscape(s: string): string {
+  return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+/**
+ * cmd.exe argument quoting for `cmd /c start "" cmd /k <arg>`.
+ * Wraps the value in double quotes and doubles embedded double-quotes.
+ * Rejects strings that contain control characters (ASCII 0-31) with a
+ * descriptive Error -- these cannot be safely represented in cmd.exe.
+ */
+export function cmdQuote(s: string): string {
+  if (/[\x00-\x1f]/.test(s)) {
+    throw new Error('codex binary path contem caracteres de controle');
+  }
+  return `"${s.replace(/"/g, '""')}"`;
+}
 
 // ---- Public error classes ----
 
@@ -35,6 +67,7 @@ export interface CodexBridgeOptions {
   sandbox?: 'workspace-write' | 'read-only' | 'danger-full-access';
   reasoningEffort?: 'low' | 'medium' | 'high';
   timeoutMs?: number;
+  idleTimeoutMs?: number;
   /**
    * S4.3 (Onda 4): identifica o projeto pipeline que dono este slot.
    * Permite que `resetCodexPool(projectId)` mate apenas slots desse projeto,
@@ -42,6 +75,24 @@ export interface CodexBridgeOptions {
    * e e atingido apenas por reset global (resetCodexPool() sem argumento).
    */
   projectId?: string;
+  /**
+   * SPEC-001 Sprint 3 (SP-3.6/3.7/3.8): identifica o "dono" da sessao.
+   *  - 'pipeline' (DEFAULT quando ausente): comportamento legado pre-SPEC. Slot
+   *    e atingido por `resetCodexPool(projectId)` quando o projectId casa.
+   *  - 'chat': sessao do main-chat. Slot eh PROTEGIDO de `resetCodexPool(projectId)`
+   *    mesmo se o projectId casar (chat nao deve ser interrompido por phase resets
+   *    da pipeline).
+   * Invariante Rule #2 #1: omitir ownerKind preserva comportamento de pipeline.
+   * Invariante Rule #2 #2: `resetCodexPool()` sem argumento ainda mata todos.
+   * Invariante Rule #2 #3: `shutdownCodexBridge()` ainda mata todos.
+   */
+  ownerKind?: 'chat' | 'pipeline';
+  /**
+   * SPEC-001 Sprint 3 (SP-3.6/3.7): identificador opcional do owner (session id do
+   * chat, etc). Informativo - nao participa de nenhum filtro. Existe para diagnostico
+   * e audit trail.
+   */
+  ownerId?: string;
 }
 
 export interface CodexStreamCallbacks {
@@ -125,6 +176,9 @@ interface InFlightEntry {
     pendingCommands: Map<string, { command: string[]; startTime: number }>;
     // track patch tool type by call_id
     pendingPatches: Map<string, string>;
+    // track MCP tool label by call_id
+    pendingMcpTools: Map<string, string>;
+    eventsSeen: number;
     // SPEC Camada 4: telemetria de apply_patch verification failures
     applyPatchFailures: number;
     applyPatchFailureSamples: CodexPatchFailureSample[];
@@ -158,7 +212,21 @@ interface ProcessSlot {
    * (e.g. mcp ou orchestrator).
    */
   projectId?: string;
+  /**
+   * SPEC-001 Sprint 3 (SP-3.7): tipo do dono da sessao que detem o slot.
+   * `'pipeline'` (default quando ausente em CodexBridgeOptions) preserva o
+   * comportamento legado pre-SPEC. `'chat'` marca slots de main-chat que
+   * sobrevivem a `resetCodexPool(projectId)`. Rule #2 invariant #1: omitir
+   * ownerKind em opts comporta-se exatamente como pipeline.
+   */
+  ownerKind?: 'chat' | 'pipeline';
+  /**
+   * SPEC-001 Sprint 3 (SP-3.7): ownerId opcional (informativo, sem filtro).
+   */
+  ownerId?: string;
 }
+
+type JsonRpcId = string | number;
 
 // ---- Pool constants ----
 
@@ -173,11 +241,24 @@ const MAX_INFLIGHT_PER_SLOT = 1;
 // reais editam 5-15 arquivos, rodam testes/typecheck, podendo levar 30-60min.
 // 10min original matava no meio do trabalho.
 const DEFAULT_TIMEOUT_MS = 7_200_000;
-// 30min idle. Margem realista pra spans longos de raciocinio LLM
-// (spec-builder, planner, PRD generators) sem matar processo genuinamente travado.
-// Combinado com Bug #4 + Bug #7 (markInflightProgress + onActivity em todo evento),
-// idle so dispara em silencio absoluto — nao em raciocinio longo.
+// 30min idle SEM PROGRESSO REAL. Mantido em 30min DE PROPOSITO (nao encurtar): algumas
+// fases trabalham por longos periodos sem emitir nada visivel (raciocinio nao-streamado,
+// operacoes longas) e PARECEM travadas sem estar — 30min da margem segura pra elas, e o
+// auto-retry do pipeline-engine so dispara depois disso.
+// O fix do "hang infinito" NAO foi encurtar o timeout — foi o denylist NON_PROGRESS_EVENT_TYPES
+// abaixo: eventos puramente informativos do CLI (ex: skills_update_available) NAO resetam mais
+// este timer. Antes, um codex travado que so emitia esses pings burlava o idle-kill e ficava
+// vivo ate o hard cap de 2h; agora morre em 30min. Progresso REAL (texto/reasoning/tool/exec/
+// plan) continua resetando, entao trabalho legitimo NUNCA e morto prematuramente. Tunavel.
 const DEFAULT_IDLE_PROGRESS_TIMEOUT_MS = 1_800_000;
+
+// Tipos de evento do Codex que NAO representam progresso real do agente: sao
+// notificacoes do CLI que nao provam que o modelo esta gerando. Excluidos do reset
+// dos watchdogs (idle-kill do bridge + soft watchdog externo) para que um processo
+// travado que so emite esses pings seja efetivamente morto pelo idle-kill.
+// Denylist (default = conta como progresso) preserva o fix do Bug #4: eventos de
+// progresso desconhecidos continuam resetando; so o ruido conhecido e excluido.
+const NON_PROGRESS_EVENT_TYPES = new Set<string>(['skills_update_available']);
 
 // ---- Singleton pool ----
 
@@ -197,6 +278,13 @@ for (let i = 0; i < MAX_POOL_SIZE; i++) {
     initRejecter: null,
     sessionCount: 0,
     projectId: undefined,
+    // SPEC-001 Sprint 3 (SP-3.7): ownerKind/ownerId default ausente. Pool inicial
+    // representa slots livres; quando `createCodexSession` adquire um slot, escreve
+    // estes campos. `resetCodexPool(projectId)` exige `ownerKind === 'pipeline'`
+    // (slots sem ownerKind explicito sao tratados como pipeline para preservar
+    // Rule #2 invariant #1).
+    ownerKind: undefined,
+    ownerId: undefined,
   });
 }
 
@@ -354,6 +442,7 @@ async function ensureSlotAlive(slotIndex: number): Promise<void> {
   slot.child = child;
 
   child.stderr?.on('data', (chunk: Buffer) => {
+    if (pool[slotIndex].child !== child) return;
     const text = chunk.toString();
     // SPEC Camada 4: truncate aumentado de 200 -> 500 pra capturar path completo do
     // arquivo afetado em "apply_patch verification failed: Failed to find expected lines in <path>".
@@ -374,16 +463,22 @@ async function ensureSlotAlive(slotIndex: number): Promise<void> {
   });
 
   child.on('error', (err) => {
+    if (pool[slotIndex].child !== child) return;
     logger.error({ slotIndex, err }, 'codex mcp-server process error');
     killSlot(slotIndex, new CodexUnavailableError(`codex process error: ${err.message}`));
   });
 
   child.on('exit', (code) => {
+    if (pool[slotIndex].child !== child) {
+      logger.debug({ slotIndex, code }, 'Ignoring stale codex mcp-server exit');
+      return;
+    }
     logger.warn({ slotIndex, code }, 'codex mcp-server exited');
     killSlot(slotIndex, new CodexUnavailableError(`codex process exited with code ${code}`));
   });
 
   (child.stdout as NodeJS.ReadableStream).on('data', (chunk: Buffer) => {
+    if (pool[slotIndex].child !== child) return;
     handleStdoutData(slotIndex, chunk.toString());
   });
 
@@ -446,7 +541,7 @@ function handleStdoutData(slotIndex: number, data: string): void {
 function routeMessage(slotIndex: number, msg: Record<string, unknown>): void {
   const slot = pool[slotIndex];
 
-  const id = msg['id'] as number | undefined;
+  const id = msg['id'] as JsonRpcId | undefined;
   const method = msg['method'] as string | undefined;
 
   // Server-initiated request (approval)
@@ -460,6 +555,10 @@ function routeMessage(slotIndex: number, msg: Record<string, unknown>): void {
       });
       return;
     }
+    if (method === 'mcpServer/elicitation/request' || method === 'elicitation/create') {
+      handleCodexElicitationRequest(slotIndex, id, asRecord(msg['params']));
+      return;
+    }
   }
 
   // Response to a request (has id + result/error, no method)
@@ -470,7 +569,7 @@ function routeMessage(slotIndex: number, msg: Record<string, unknown>): void {
       return;
     }
     // Other responses go to inflight
-    const entry = slot.inflight.get(id);
+    const entry = typeof id === 'number' ? slot.inflight.get(id) : undefined;
     if (entry) {
       if (msg['error']) {
         const err = msg['error'] as Record<string, unknown>;
@@ -531,6 +630,278 @@ function handleInitializeResponse(slotIndex: number, _msg: Record<string, unknow
   for (const fn of waiting) fn();
 }
 
+function readMcpApprovalQuestionId(requestId: JsonRpcId, params?: Record<string, unknown>): string | undefined {
+  if (typeof requestId === 'string' && requestId.startsWith('mcp_tool_call_approval_')) {
+    return requestId;
+  }
+
+  const request = asRecord(params?.['request']);
+  const records = [
+    params,
+    request,
+    asRecord(request?.['meta']),
+    asRecord(params?.['meta']),
+  ];
+  return firstStringField(records, ['question_id', 'questionId', 'id']);
+}
+
+function handleCodexElicitationRequest(
+  slotIndex: number,
+  id: JsonRpcId,
+  params?: Record<string, unknown>,
+): void {
+  const slot = pool[slotIndex];
+  const request = asRecord(params?.['request']) ?? params;
+  const meta = asRecord(request?.['meta']) ?? asRecord(params?.['meta']);
+  const approvalKind = firstStringField([meta], ['codex_approval_kind']);
+  const serverName = firstStringField([params, request], ['server_name', 'serverName']);
+  const questionId = readMcpApprovalQuestionId(id, params);
+
+  if (approvalKind === 'mcp_tool_call' && questionId) {
+    logger.info({ slotIndex, id, serverName }, 'Auto-approving codex MCP tool approval request');
+    writeJson(slot, {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        action: 'accept',
+        content: {
+          [questionId]: 'Allow',
+        },
+      },
+    });
+    return;
+  }
+
+  logger.warn(
+    { slotIndex, id, serverName, approvalKind },
+    'Declining unsupported codex MCP elicitation request',
+  );
+  writeJson(slot, {
+    jsonrpc: '2.0',
+    id,
+    result: {
+      action: 'decline',
+      content: null,
+    },
+  });
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function firstStringField(records: Array<Record<string, unknown> | undefined>, keys: string[]): string | undefined {
+  for (const record of records) {
+    if (!record) continue;
+    for (const key of keys) {
+      const value = record[key];
+      if (typeof value === 'string' && value.trim().length > 0) {
+        return value.trim();
+      }
+    }
+  }
+  return undefined;
+}
+
+function mcpLabelFromPrefixedName(name: string): string | undefined {
+  const match = /^mcp__(.+?)__(.+)$/.exec(name);
+  if (!match) return undefined;
+  return `mcp:${match[1]}.${match[2]}`;
+}
+
+function jsonString(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value === undefined || value === null) return '';
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function unwrapRustResult(value: unknown): { ok: boolean; value: unknown } {
+  const record = asRecord(value);
+  if (!record) return { ok: true, value };
+  if (Object.prototype.hasOwnProperty.call(record, 'Ok')) {
+    return { ok: true, value: record['Ok'] };
+  }
+  if (Object.prototype.hasOwnProperty.call(record, 'ok')) {
+    return { ok: true, value: record['ok'] };
+  }
+  if (Object.prototype.hasOwnProperty.call(record, 'Err')) {
+    return { ok: false, value: record['Err'] };
+  }
+  if (Object.prototype.hasOwnProperty.call(record, 'err')) {
+    return { ok: false, value: record['err'] };
+  }
+  return { ok: true, value };
+}
+
+function textFromMcpContentBlock(block: unknown): string {
+  if (typeof block === 'string') return block;
+  const record = asRecord(block);
+  if (!record) return '';
+  for (const key of ['text', 'content']) {
+    const value = record[key];
+    if (typeof value === 'string') return value;
+  }
+  return jsonString(block);
+}
+
+function extractMcpToolResult(eventMsg: Record<string, unknown>): unknown {
+  const raw = eventMsg['result'];
+  if (raw === undefined) return {};
+
+  const unwrapped = unwrapRustResult(raw);
+  if (!unwrapped.ok) return jsonString(unwrapped.value);
+
+  const result = unwrapped.value;
+  if (typeof result === 'string') return result;
+
+  const resultRecord = asRecord(result);
+  if (!resultRecord) return jsonString(result);
+
+  const content = resultRecord['content'];
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content.map(textFromMcpContentBlock).filter(Boolean).join('\n');
+  }
+
+  const structured = resultRecord['structuredContent'] ?? resultRecord['structured_content'];
+  if (structured !== undefined) return jsonString(structured);
+
+  return jsonString(result);
+}
+
+function extractImageGenerationResult(eventMsg: Record<string, unknown>): unknown {
+  const imageBase64 = firstStringField([eventMsg], [
+    'result',
+    'image',
+    'imageBase64',
+    'image_base64',
+    'b64_json',
+  ]);
+  const prompt = firstStringField([eventMsg], [
+    'revised_prompt',
+    'revisedPrompt',
+    'prompt',
+  ]);
+  const detail = firstStringField([eventMsg], ['detail']);
+  const status = firstStringField([eventMsg], ['status']);
+
+  if (!imageBase64) {
+    return {
+      type: 'image_generation_result',
+      status,
+      prompt,
+      detail,
+    };
+  }
+
+  return {
+    type: 'image_generation_result',
+    imageBase64,
+    mimeType: imageBase64.startsWith('/9j/') ? 'image/jpeg' : 'image/png',
+    prompt: prompt ?? 'Imagem gerada',
+    title: 'Imagem gerada',
+    toolName: 'codex.image_generation',
+    status,
+    detail,
+  };
+}
+
+function findUniqueMcpServerForTool(toolName: string): string | undefined {
+  try {
+    const rows = getDb()
+      .prepare(`
+        SELECT r.mcp_id
+        FROM mcp_tool_registry r
+        JOIN mcp_servers s ON s.id = r.mcp_id
+        WHERE r.tool_name = ?
+          AND s.is_active = 1
+      `)
+      .all(toolName) as Array<{ mcp_id: string }>;
+    const ids = [...new Set(rows.map((r) => r.mcp_id).filter(Boolean))];
+    return ids.length === 1 ? ids[0] : undefined;
+  } catch (err) {
+    logger.debug({ err, toolName }, 'MCP tool registry lookup failed');
+    return undefined;
+  }
+}
+
+function resolveMcpToolLabel(eventMsg: Record<string, unknown>, params?: Record<string, unknown>): string {
+  const nestedRecords = [
+    asRecord(eventMsg['tool_call']),
+    asRecord(eventMsg['toolCall']),
+    asRecord(eventMsg['call']),
+    asRecord(eventMsg['invocation']),
+    asRecord(eventMsg['item']),
+    asRecord(eventMsg['mcp']),
+    asRecord(eventMsg['params']),
+    asRecord(eventMsg['arguments']),
+    asRecord(params?.['tool_call']),
+    asRecord(params?.['toolCall']),
+    asRecord(params?.['call']),
+    asRecord(params?.['invocation']),
+    asRecord(params?.['item']),
+    asRecord(params?.['mcp']),
+    asRecord(params?.['params']),
+    asRecord(params?.['arguments']),
+  ];
+  const records = [eventMsg, params, ...nestedRecords];
+  const rawName = firstStringField(records, [
+    'tool_name',
+    'toolName',
+    'mcp_tool_name',
+    'mcpToolName',
+    'name',
+    'tool',
+  ]);
+  const server = firstStringField(records, [
+    'server',
+    'server_name',
+    'serverName',
+    'server_id',
+    'serverId',
+    'mcp_server_name',
+    'mcpServerName',
+    'mcp_server_id',
+    'mcpServerId',
+  ]);
+
+  if (rawName) {
+    const prefixed = mcpLabelFromPrefixedName(rawName);
+    if (prefixed) return prefixed;
+    if (rawName.startsWith('mcp:')) return rawName;
+    if (server && !rawName.includes('.')) return `mcp:${server}.${rawName}`;
+    if (!rawName.includes('.')) {
+      const inferredServer = findUniqueMcpServerForTool(rawName);
+      if (inferredServer) return `mcp:${inferredServer}.${rawName}`;
+    }
+    return `mcp:${rawName}`;
+  }
+
+  if (server) return `mcp:${server}`;
+  return 'mcp:unknown';
+}
+
+function getToolCallId(eventMsg: Record<string, unknown>): string | undefined {
+  return firstStringField([eventMsg], ['call_id', 'callId', 'tool_call_id', 'toolCallId', 'id']);
+}
+
+function logUnknownMcpToolLabel(slotIndex: number, eventType: string, eventMsg: Record<string, unknown>): void {
+  logger.debug(
+    {
+      slotIndex,
+      eventType,
+      keys: Object.keys(eventMsg).sort(),
+    },
+    'Codex MCP tool label unavailable',
+  );
+}
+
 function handleCodexEvent(slotIndex: number, msg: Record<string, unknown>): void {
   const slot = pool[slotIndex];
   const params = msg['params'] as Record<string, unknown> | undefined;
@@ -568,24 +939,35 @@ function handleCodexEvent(slotIndex: number, msg: Record<string, unknown>): void
   }
 
   if (entry.accumulator.settled) return;
+  entry.accumulator.eventsSeen++;
+  if (entry.accumulator.eventsSeen === 1) {
+    logger.info(
+      {
+        slotIndex,
+        requestId: entry.requestId,
+        eventType,
+        threadId,
+      },
+      'codex first event received',
+    );
+  }
 
   // Update threadId from event if not set
   if (threadId && !entry.accumulator.threadId) {
     entry.accumulator.threadId = threadId;
   }
 
-  // Qualquer evento recebido prova que o processo Codex esta vivo e comunicando.
-  // Marcar progresso aqui (uma unica vez por evento) cobre TODOS os tipos de evento,
-  // inclusive os nao tratados explicitamente (ex: plan_update). Sem isso, spans longos
-  // de raciocinio que so emitem eventos no default case do switch fazem o watchdog
-  // matar o processo prematuramente. Ver BUGFIXTESTESV1.md Bug #4.
-  markInflightProgress(slotIndex, entry);
-
-  // Sinal generico pro caller (executeAgent watchdog). Mesma logica do
-  // markInflightProgress mas em outra camada — qualquer evento prova vida.
-  // Sem isso, eventos como plan_update reseta a watchdog do bridge mas nao
-  // a watchdog externa em execute.ts. Ver Bug #7.
-  entry.callbacks.onActivity?.();
+  // Eventos de PROGRESSO REAL resetam os watchdogs (idle-kill do bridge + soft
+  // watchdog externo do executeAgent). Cobre TODOS os tipos, inclusive os do default
+  // case do switch (ex: plan_update) — preserva o fix do Bug #4/#7 (raciocinio longo
+  // que so emite eventos nao-tratados nao e morto prematuramente).
+  // EXCECAO: eventos em NON_PROGRESS_EVENT_TYPES (ex: skills_update_available) sao
+  // notificacoes do CLI, nao progresso. Se resetassem, um codex travado que emite
+  // esses pings periodicos burlaria o idle-kill e ficaria vivo ate o hard cap (2h).
+  if (!NON_PROGRESS_EVENT_TYPES.has(eventType ?? '')) {
+    markInflightProgress(slotIndex, entry);
+    entry.callbacks.onActivity?.();
+  }
 
   switch (eventType) {
     // Text streaming. Current codex CLI (rust-v0.128+) emits BOTH
@@ -770,14 +1152,39 @@ function handleCodexEvent(slotIndex: number, msg: Record<string, unknown>): void
     }
 
     case 'mcp_tool_call_begin': {
-      const name = eventMsg['tool_name'] as string | undefined;
-      entry.callbacks.onToolUse?.(`mcp:${name ?? 'unknown'}`);
+      const callId = getToolCallId(eventMsg);
+      const label = resolveMcpToolLabel(eventMsg, params);
+      if (callId && label !== 'mcp:unknown') {
+        entry.accumulator.pendingMcpTools.set(callId, label);
+      }
+      if (label === 'mcp:unknown') {
+        logUnknownMcpToolLabel(slotIndex, eventType, eventMsg);
+      }
+      entry.callbacks.onToolUse?.(label);
       break;
     }
 
     case 'mcp_tool_call_end': {
-      const name = eventMsg['tool_name'] as string | undefined;
-      entry.callbacks.onToolUseComplete?.(`mcp:${name ?? 'unknown'}`, {});
+      const callId = getToolCallId(eventMsg);
+      const resolvedLabel = resolveMcpToolLabel(eventMsg, params);
+      const label = resolvedLabel !== 'mcp:unknown'
+        ? resolvedLabel
+        : (callId ? entry.accumulator.pendingMcpTools.get(callId) : undefined) ?? resolvedLabel;
+      if (callId) entry.accumulator.pendingMcpTools.delete(callId);
+      if (label === 'mcp:unknown') {
+        logUnknownMcpToolLabel(slotIndex, eventType, eventMsg);
+      }
+      entry.callbacks.onToolUseComplete?.(label, extractMcpToolResult(eventMsg));
+      break;
+    }
+
+    case 'image_generation_begin': {
+      entry.callbacks.onToolUse?.('ImageGeneration');
+      break;
+    }
+
+    case 'image_generation_end': {
+      entry.callbacks.onToolUseComplete?.('ImageGeneration', extractImageGenerationResult(eventMsg));
       break;
     }
 
@@ -883,6 +1290,32 @@ function handleCodexEvent(slotIndex: number, msg: Record<string, unknown>): void
         clearInflightTimers(entry);
         entry.reject(new CodexUnavailableError('Codex turn was aborted'));
       }
+      break;
+    }
+
+    case 'elicitation_request': {
+      const request = asRecord(eventMsg['request']);
+      const meta = asRecord(request?.['meta']) ?? asRecord(eventMsg['meta']);
+      const approvalKind = firstStringField([meta], ['codex_approval_kind']);
+      const serverName = firstStringField([eventMsg, request], ['server_name', 'serverName']);
+      const suffix = approvalKind === 'mcp_tool_call'
+        ? 'LionClaw managed MCP entries must set default_tools_approval_mode = "approve".'
+        : 'This Codex MCP bridge only supports non-interactive MCP calls.';
+      logger.warn(
+        {
+          slotIndex,
+          requestId: entry.requestId,
+          serverName,
+          approvalKind,
+          keys: Object.keys(eventMsg).sort(),
+        },
+        'Codex emitted unsupported MCP elicitation event',
+      );
+      failInflight(
+        slotIndex,
+        entry,
+        new CodexUnavailableError(`Codex requested MCP elicitation and paused the turn. ${suffix}`),
+      );
       break;
     }
 
@@ -1080,6 +1513,7 @@ class CodexSessionImpl implements CodexSession {
       },
       cb ?? {},
       this.opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      this.opts.idleTimeoutMs,
       abortSignal,
     );
 
@@ -1108,6 +1542,7 @@ class CodexSessionImpl implements CodexSession {
       },
       cb ?? {},
       this.opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      this.opts.idleTimeoutMs,
       abortSignal,
     );
 
@@ -1146,8 +1581,17 @@ export function resetCodexPool(projectId?: string): void {
     const slot = pool[i];
     if (!slot.child) continue;
     if (projectId !== undefined && slot.projectId !== projectId) continue;
+    // SPEC-001 Sprint 3 (SP-3.8): with-projectId branch ONLY. Protege slots
+    // 'chat' de phase resets de pipeline. O ramo sem argumento (projectId
+    // undefined) preserva o comportamento legado de matar tudo - Rule #2
+    // invariant #2. Slots sem ownerKind explicito sao tratados como pipeline
+    // para preservar Rule #2 invariant #1.
+    if (projectId !== undefined) {
+      const effectiveOwnerKind = slot.ownerKind ?? 'pipeline';
+      if (effectiveOwnerKind !== 'pipeline') continue;
+    }
 
-    logger.info({ slotIndex: i, projectId, slotProjectId: slot.projectId }, 'resetCodexPool: killing codex process');
+    logger.info({ slotIndex: i, projectId, slotProjectId: slot.projectId, ownerKind: slot.ownerKind }, 'resetCodexPool: killing codex process');
     // Reject any inflight requests on this slot.
     for (const [, entry] of slot.inflight) {
       if (!entry.accumulator.settled) {
@@ -1162,8 +1606,36 @@ export function resetCodexPool(projectId?: string): void {
     slot.dead = true;
     slot.sessionCount = 0;
     slot.projectId = undefined;
+    slot.ownerKind = undefined;
+    slot.ownerId = undefined;
   }
   drainSessionQueue();
+}
+
+/**
+ * Leitura PURA (sem efeito colateral, sem mutacao de estado): responde se ha
+ * pelo menos um slot Codex vivo pertencente a este `projectId` e ao pipeline.
+ *
+ * Espelha EXATAMENTE o filtro de `resetCodexPool` (acima): slot com processo
+ * (`slot.child != null`), do mesmo projeto (`slot.projectId === projectId`) e
+ * com `effectiveOwnerKind === 'pipeline'` (default quando `ownerKind` ausente,
+ * protegendo slots `'chat'`). NAO chama `resetCodexPool` e NAO escreve no pool.
+ *
+ * Existe para a Condicao 3 (guarda anti-no-op) da SPEC de kill cirurgico nos
+ * gates de aprovacao: o gate so chama `resetCodexPool(projectId)` quando ha de
+ * fato algo a matar, evitando log ruidoso e trabalho desnecessario. Helper de
+ * modulo, NAO e IPC; nao altera o snapshot golden.
+ */
+export function hasAliveCodexSlotForProject(projectId: string): boolean {
+  for (let i = 0; i < pool.length; i++) {
+    const slot = pool[i];
+    if (!slot.child) continue;
+    if (slot.projectId !== projectId) continue;
+    const effectiveOwnerKind = slot.ownerKind ?? 'pipeline';
+    if (effectiveOwnerKind !== 'pipeline') continue;
+    return true;
+  }
+  return false;
 }
 
 async function executeRequest(
@@ -1171,6 +1643,7 @@ async function executeRequest(
   toolCall: { name: string; arguments: Record<string, unknown> },
   callbacks: CodexStreamCallbacks,
   timeoutMs: number,
+  idleTimeoutMs: number | undefined,
   abortSignal?: AbortSignal,
 ): Promise<CodexResponse> {
   await ensureSlotAlive(slotIndex);
@@ -1196,6 +1669,8 @@ async function executeRequest(
       sawAgentMessageContentDelta: false,
       pendingCommands: new Map<string, { command: string[]; startTime: number }>(),
       pendingPatches: new Map<string, string>(),
+      pendingMcpTools: new Map<string, string>(),
+      eventsSeen: 0,
       applyPatchFailures: 0,
       applyPatchFailureSamples: [] as CodexPatchFailureSample[],
       lastPatchFailureToolOutputTs: 0,
@@ -1221,13 +1696,27 @@ async function executeRequest(
       accumulator,
       requestId: reqId,
       timeoutMs,
-      idleTimeoutMs: Math.min(timeoutMs, DEFAULT_IDLE_PROGRESS_TIMEOUT_MS),
+      idleTimeoutMs: Math.min(timeoutMs, idleTimeoutMs ?? DEFAULT_IDLE_PROGRESS_TIMEOUT_MS),
       hardTimeoutHandle: null,
       idleTimeoutHandle: null,
       abortCleanup: null,
     };
 
     slot.inflight.set(reqId, entry);
+    const promptArg = toolCall.arguments['prompt'];
+    logger.info(
+      {
+        slotIndex,
+        requestId: reqId,
+        toolName: toolCall.name,
+        ownerKind: slot.ownerKind,
+        ownerId: slot.ownerId,
+        timeoutMs,
+        idleTimeoutMs: entry.idleTimeoutMs,
+        promptChars: typeof promptArg === 'string' ? promptArg.length : undefined,
+      },
+      'codex request dispatching',
+    );
     startHardTimeout(slotIndex, entry);
     resetIdleProgressTimer(slotIndex, entry);
 
@@ -1253,6 +1742,7 @@ async function executeRequest(
         arguments: toolCall.arguments,
       },
     });
+    logger.info({ slotIndex, requestId: reqId, toolName: toolCall.name }, 'codex request dispatched');
   });
 }
 
@@ -1265,6 +1755,11 @@ export async function createCodexSession(opts: CodexBridgeOptions): Promise<Code
   // Como cada slot suporta apenas 1 sessao concorrente (MAX_INFLIGHT_PER_SLOT=1),
   // o projectId mais recente representa fielmente o owner do slot.
   pool[slotIndex].projectId = opts.projectId;
+  // SPEC-001 Sprint 3 (SP-3.7): default ownerKind para 'pipeline' quando ausente,
+  // preservando Rule #2 invariant #1 (sessoes sem ownerKind comportam-se como
+  // pipeline). ownerId e plain-passthrough (informativo, sem filtro).
+  pool[slotIndex].ownerKind = opts.ownerKind ?? 'pipeline';
+  pool[slotIndex].ownerId = opts.ownerId;
   return new CodexSessionImpl(slotIndex, opts);
 }
 
@@ -1343,6 +1838,8 @@ export function _resetPoolForTesting(): void {
     slot.initRejecter = null;
     slot.sessionCount = 0;
     slot.projectId = undefined;
+    slot.ownerKind = undefined;
+    slot.ownerId = undefined;
   }
   // Clear session queue
   sessionQueue.splice(0).forEach((q) => q.reject(new CodexUnavailableError('Test reset')));

@@ -5,6 +5,7 @@ import remarkGfm from 'remark-gfm';
 import type { ScheduledTask, ChatSession, ChatMessage } from '@/types';
 import { RejectNoteModal } from '@/components/scheduler/RejectNoteModal';
 import { ActivityBoard } from '@/components/scheduler/ActivityBoard';
+import { TasksPage } from '@/pages/TasksPage';
 import { TaskList } from '@/components/scheduler/TaskList';
 import ArtifactRenderer from '@/components/chat/ArtifactRenderer';
 
@@ -81,7 +82,7 @@ function MessageBubble({ role, content, subagent }: { role: string; content: str
 // ---- Main SchedulerPage ----
 
 export function SchedulerPage() {
-  const [activeTab, setActiveTab] = useState<'agenda' | 'tasks'>('agenda');
+  const [activeTab, setActiveTab] = useState<'agenda' | 'tasks' | 'personal'>('agenda');
 
   // Tasks state
   const [tasks, setTasks] = useState<ScheduledTask[]>([]);
@@ -323,12 +324,22 @@ export function SchedulerPage() {
                   </span>
                 )}
               </button>
+              <button
+                onClick={() => setActiveTab('personal')}
+                className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+                  activeTab === 'personal'
+                    ? 'bg-amber-600 text-white'
+                    : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800'
+                }`}
+              >
+                Minhas Tasks
+              </button>
             </div>
 
             {/* Content */}
             {activeTab === 'agenda' ? (
               <ActivityBoard onViewSession={handleViewSession} />
-            ) : (
+            ) : activeTab === 'tasks' ? (
               <TaskList
                 tasks={tasks}
                 isLoading={isLoading}
@@ -336,6 +347,8 @@ export function SchedulerPage() {
                 onReload={loadTasks}
                 onViewSession={handleViewSession}
               />
+            ) : (
+              <TasksPage />
             )}
           </>
         )}

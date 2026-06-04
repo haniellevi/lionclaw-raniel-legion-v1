@@ -93,10 +93,16 @@ function timingSafeEqual(a: string, b: string): boolean {
 
 // ---- Public API ----
 
-export async function setupPassword(password: string): Promise<void> {
+/**
+ * Hashes the password and returns the hash.
+ * Does NOT write to the DB — the caller (ipc-handlers auth:setup-password)
+ * is responsible for persisting the hash inside a SQLite transaction together
+ * with seedDefaultAgents() and setSetting('orchestrator_setup_completed', '').
+ */
+export async function setupPassword(password: string): Promise<string> {
   const hash = await bcrypt.hash(password, SALT_ROUNDS);
-  createAuthRow(hash);
-  logger.info('Password set up');
+  logger.info('Password hashed (caller will persist)');
+  return hash;
 }
 
 export async function login(password: string, totpCode?: string): Promise<{ token: string }> {

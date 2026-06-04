@@ -18,6 +18,14 @@ extraResources:
     filter:
       - "**/*"
       - "!data/**"
+  - from: resources/whisper.cpp
+    to: whisper.cpp
+    filter:
+      - "**/*"
+  - from: resources/ffmpeg
+    to: ffmpeg
+    filter:
+      - "**/*"
 
 mac:
   icon: resources/icon.icns

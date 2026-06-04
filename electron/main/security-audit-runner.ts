@@ -191,6 +191,9 @@ interface AgentRunResult {
     apiRequests: number;
     costUsd: number;
     durationMs: number;
+    costStatus?: 'known' | 'unknown';
+    tokenStatus?: 'reported' | 'not_reported';
+    costUnknownReason?: 'unknown-pricing' | 'no-usage-reported';
   };
   model: string;
   runtime: AgentConfig['runtime'];
@@ -293,7 +296,7 @@ export class SecurityAuditRunner {
     const runAgent = async (agentDef: SecurityAuditAgentDef): Promise<void> => {
       // Resolve modelo + runtime do agente cedo para mostrar no painel ativo durante 'running'
       let initialModel: string | null = null;
-      let initialRuntime: 'cloud' | 'local' | 'external' | 'codex' | null = null;
+      let initialRuntime: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | null = null;
       try {
         const cfg = await resolveAgentQueryConfig(agentDef.agentId);
         initialModel = cfg.model ?? null;
@@ -337,6 +340,19 @@ export class SecurityAuditRunner {
         runtime: initialRuntime,
       };
 
+      const getAdditionalFilesAfterStart = (): number => {
+        let count = 0;
+        for (const fp of tracker.filesRead) {
+          const relative = fp.startsWith(projectPath + path.sep)
+            ? fp.slice(projectPath.length + 1)
+            : fp;
+          if (!tracker.initialFilesSet.has(relative)) {
+            count += 1;
+          }
+        }
+        return count;
+      };
+
       const emitProgress = (
         status: 'queued' | 'running' | 'completed' | 'failed',
         extras?: Partial<{ findingsCount: number; costUsd: number; durationMs: number; model: string | null }>,
@@ -344,18 +360,7 @@ export class SecurityAuditRunner {
         // Count files the agent opened that were NOT in the initial prompt set.
         // tracker.filesRead contains absolute paths (from Read tool file_path);
         // convert to relative before comparing against initialFilesSet.
-        const extrasCount = (() => {
-          let count = 0;
-          for (const fp of tracker.filesRead) {
-            const relative = fp.startsWith(projectPath + path.sep)
-              ? fp.slice(projectPath.length + 1)
-              : fp;
-            if (!tracker.initialFilesSet.has(relative)) {
-              count += 1;
-            }
-          }
-          return count;
-        })();
+        const extrasCount = getAdditionalFilesAfterStart();
 
         emitIPC('pipeline:audit-agent-progress', {
           projectId,
@@ -477,9 +482,19 @@ export class SecurityAuditRunner {
           phaseName: 'Security Audit',
           agentId: agentDef.agentId,
           status: 'failed',
+          durationMs: Date.now() - agentStartedAt.getTime(),
+          toolUses: tracker.toolCallsCount,
+          model: tracker.model ?? undefined,
+          runtime: tracker.runtime ?? undefined,
           startedAt: agentStartedAt.toISOString(),
           completedAt,
-          metadata: { auditAgent: true, findingsCount: 0, agentSlug: agentDef.slug },
+          metadata: {
+            auditAgent: true,
+            findingsCount: 0,
+            agentSlug: agentDef.slug,
+            filesAnalyzed: tracker.initialFilesCount,
+            additionalFilesAfterStart: getAdditionalFilesAfterStart(),
+          },
           sprintIndex: agentDef.order,
         });
 
@@ -607,7 +622,19 @@ export class SecurityAuditRunner {
         runtime: result.runtime,
         startedAt: agentStartedAt.toISOString(),
         completedAt,
-        metadata: { auditAgent: true, findingsCount, agentSlug: agentDef.slug, truncated: isTruncated },
+        metadata: {
+          auditAgent: true,
+          findingsCount,
+          agentSlug: agentDef.slug,
+          truncated: isTruncated,
+          provider: result.provider,
+          filesAnalyzed: tracker.initialFilesCount,
+          additionalFilesAfterStart: getAdditionalFilesAfterStart(),
+          ...(result.metrics.tokenStatus !== undefined && { tokenStatus: result.metrics.tokenStatus }),
+          ...(result.metrics.costStatus !== undefined && { costStatus: result.metrics.costStatus }),
+          ...(result.metrics.costUnknownReason !== undefined && { costUnknownReason: result.metrics.costUnknownReason }),
+        },
+        unknownCostCount: result.metrics.costStatus === 'unknown' ? 1 : 0,
         sprintIndex: agentDef.order,
       });
 

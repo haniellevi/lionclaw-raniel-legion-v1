@@ -53,6 +53,15 @@ export default defineConfig({
         },
       },
     },
+    server: {
+      watch: {
+        ignored: [
+          '**/vendor/open-design/**',
+          '**/.lionclaw/**',
+          '**/.od/**',
+        ],
+      },
+    },
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {

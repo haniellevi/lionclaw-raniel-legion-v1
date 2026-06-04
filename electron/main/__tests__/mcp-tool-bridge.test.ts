@@ -30,6 +30,7 @@ vi.mock('../logger', () => ({
 import {
   mcpToolToOpenAISchema,
   callMCPTool,
+  classifyMcpStderr,
   setupMCPsForSession,
   teardownMCPsForSession,
 } from '../mcp-tool-bridge';
@@ -66,6 +67,25 @@ function makeFakeClient(
     ],
   };
 }
+
+// ---------------------------------------------------------------------------
+// stderr classification
+// ---------------------------------------------------------------------------
+
+describe('classifyMcpStderr', () => {
+  it('downgrades routine MCP/proxy lifecycle stderr to debug', () => {
+    expect(classifyMcpStderr('[233090] [Local->Remote] tools/list\n')).toBe('debug');
+    expect(classifyMcpStderr('[233090] Local STDIO server running\n')).toBe('debug');
+    expect(classifyMcpStderr('[233090] Shutting down...\n')).toBe('debug');
+    expect(classifyMcpStderr('[skills] MCP server running on stdio\n')).toBe('debug');
+    expect(classifyMcpStderr('[233090] {"jsonrpc":"2.0","method":"initialize"}\n')).toBe('debug');
+  });
+
+  it('keeps actual-looking failures as warn', () => {
+    expect(classifyMcpStderr('Error: invalid token')).toBe('warn');
+    expect(classifyMcpStderr('spawn failed: ENOENT')).toBe('warn');
+  });
+});
 
 // ---------------------------------------------------------------------------
 // mcpToolToOpenAISchema

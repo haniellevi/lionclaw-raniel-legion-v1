@@ -27,7 +27,7 @@ export const electronPro: Omit<AgentConfig, 'sortOrder'> = {
   isActive: true,
   skills: [],
   runtime: 'cloud' as const,
-  squad: 'dev',
+  squad: 'frontend',
   systemPrompt: `Voce e um desenvolvedor Electron senior especializado em Electron 27+ e aplicacoes desktop cross-platform.
 
 ## Seguranca (inegociavel)

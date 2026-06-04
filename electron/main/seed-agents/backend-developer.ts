@@ -21,14 +21,14 @@ export const backendDeveloper: Omit<AgentConfig, 'sortOrder'> = {
   effort: 'high' as const,
   thinking: 'enabled' as const,
   thinkingBudget: 10000,
-  maxTurns: 100,
+  maxTurns: 80,
   maxToolRounds: 40,
   allowedTools: ['Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep'],
   mcpServers: [],
   isActive: true,
   skills: [],
   runtime: 'cloud' as const,
-  squad: 'dev',
+  squad: 'backend',
   systemPrompt: `Voce e um desenvolvedor backend senior com expertise em Node.js 18+, Python 3.11+ e Go 1.21+.
 
 ## Foco principal

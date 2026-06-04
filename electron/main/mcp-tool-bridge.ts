@@ -20,6 +20,50 @@ import type { OllamaToolSchema } from './ollama-client';
 import { getAppVersion } from './app-version';
 
 const logger = createLogger('mcp-tool-bridge');
+const STDERR_PREVIEW_CHARS = 500;
+const VERBOSE_MCP_BRIDGE = process.env.LIONCLAW_VERBOSE_MCP_BRIDGE === '1';
+
+const BENIGN_STDERR_PATTERNS = [
+  /mcp server running on stdio/i,
+  /using existing client port/i,
+  /discovering oauth server configuration/i,
+  /discovered authorization server/i,
+  /connecting to remote server/i,
+  /using transport strategy/i,
+  /connected to remote server/i,
+  /local stdio server running/i,
+  /proxy established successfully/i,
+  /press ctrl\+c to exit/i,
+  /"jsonrpc"\s*:\s*"2\.0"/i,
+  /"method"\s*:\s*"(initialize|notifications\/initialized|tools\/list)"/i,
+  /\[local.*remote\]/i,
+  /\[remote.*local\]/i,
+  /shutting down/i,
+];
+
+const ERRORISH_STDERR_PATTERN =
+  /\b(error|exception|failed|failure|denied|unauthorized|invalid|timeout|enoent|eacces)\b/i;
+
+export function classifyMcpStderr(stderr: string): 'debug' | 'warn' {
+  const text = stderr.trim();
+  if (!text) return 'debug';
+  if (ERRORISH_STDERR_PATTERN.test(text)) return 'warn';
+  return BENIGN_STDERR_PATTERNS.some((pattern) => pattern.test(text))
+    ? 'debug'
+    : 'warn';
+}
+
+function logMcpStderr(serverId: string, data: Buffer): void {
+  const stderr = data.toString().substring(0, STDERR_PREVIEW_CHARS);
+  const level = classifyMcpStderr(stderr);
+  if (level === 'debug') {
+    if (VERBOSE_MCP_BRIDGE) {
+      logger.debug({ serverId, stderr }, 'MCP server stderr');
+    }
+    return;
+  }
+  logger.warn({ serverId, stderr }, 'MCP server stderr');
+}
 
 // ============================================================
 // Tipos publicos
@@ -44,7 +88,7 @@ interface McpToolDescriptor {
 }
 
 /** Conexao JSON-RPC com um unico MCP server (stdio) */
-interface McpServerConnection {
+export interface McpServerConnection {
   /** ID/nome do servidor (chave do Record<string, McpServerSpec>) */
   serverId: string;
   /** Processo filho spawned para esta sessao */
@@ -251,7 +295,7 @@ async function spawnTemporaryMCPServer(
   };
 
   proc.stderr?.on('data', (data: Buffer) => {
-    logger.warn({ serverId, stderr: data.toString().substring(0, 200) }, 'MCP server stderr');
+    logMcpStderr(serverId, data);
   });
 
   proc.on('error', (err) => {
@@ -264,7 +308,9 @@ async function spawnTemporaryMCPServer(
   });
 
   proc.on('exit', (code) => {
-    logger.info({ serverId, code }, 'MCP temporary process exited');
+    if (VERBOSE_MCP_BRIDGE) {
+      logger.debug({ serverId, code }, 'MCP temporary process exited');
+    }
     for (const [, cb] of conn.pending) {
       cb.reject(new Error(`MCP server ${serverId} exited unexpectedly (code ${code})`));
     }
@@ -300,7 +346,9 @@ async function spawnTemporaryMCPServer(
     throw err;
   }
 
-  logger.info({ serverId, command: spec.command }, 'MCP temporary server spawned');
+  if (VERBOSE_MCP_BRIDGE) {
+    logger.debug({ serverId, command: spec.command }, 'MCP temporary server spawned');
+  }
   return conn;
 }
 
@@ -330,7 +378,9 @@ export async function setupMCPsForSession(
 
   for (const [serverId, spec] of serverEntries) {
     try {
-      logger.info({ serverId }, 'Setting up MCP server for session');
+      if (VERBOSE_MCP_BRIDGE) {
+        logger.debug({ serverId }, 'Setting up MCP server for session');
+      }
 
       const conn = await spawnTemporaryMCPServer(serverId, spec);
 
@@ -338,7 +388,9 @@ export async function setupMCPsForSession(
 
       // Discover tools via JSON-RPC
       const tools = await initializeAndDiscoverTools(conn);
-      logger.info({ serverId, toolCount: tools.length }, 'MCP tools discovered');
+      if (VERBOSE_MCP_BRIDGE) {
+        logger.debug({ serverId, toolCount: tools.length }, 'MCP tools discovered');
+      }
 
       for (const tool of tools) {
         allTools.push(mcpToolToOpenAISchema(serverId, tool));
@@ -350,7 +402,7 @@ export async function setupMCPsForSession(
   }
 
   const client: McpSessionClient = { connections };
-  logger.info(
+  logger.debug(
     { serverCount: connections.length, toolCount: allTools.length },
     'MCP session setup complete',
   );
@@ -373,7 +425,9 @@ export async function teardownMCPsForSession(client: McpSessionClient): Promise<
     if (conn.ownedBySession && conn.proc) {
       try {
         conn.proc.kill();
-        logger.info({ serverId: conn.serverId }, 'MCP session process killed');
+        if (VERBOSE_MCP_BRIDGE) {
+          logger.debug({ serverId: conn.serverId }, 'MCP session process killed');
+        }
       } catch (err) {
         logger.warn({ serverId: conn.serverId, err }, 'Error killing MCP session process');
       }
@@ -385,7 +439,7 @@ export async function teardownMCPsForSession(client: McpSessionClient): Promise<
     conn.pending.clear();
   }
 
-  logger.info({ count: client.connections.length }, 'MCP session teardown complete');
+  logger.debug({ count: client.connections.length }, 'MCP session teardown complete');
 }
 
 // ============================================================
@@ -418,7 +472,7 @@ export async function callMCPTool(
     throw new Error(`callMCPTool: nenhuma conexao ativa para servidor ${serverId}`);
   }
 
-  logger.info({ serverId, toolName: actualToolName }, 'Calling MCP tool');
+  logger.debug({ serverId, toolName: actualToolName }, 'Calling MCP tool');
 
   const response = await sendJsonRpc(conn, 'tools/call', {
     name: actualToolName,

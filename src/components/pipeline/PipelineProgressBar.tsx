@@ -1,5 +1,5 @@
 import { useState, useMemo } from 'react';
-import { Check, X, Minus, RotateCcw } from 'lucide-react';
+import { Check, X, Minus, RotateCcw, PenTool, Lock } from 'lucide-react';
 import type { PhaseDefinition, PipelinePhaseMetrics } from '@/types';
 import { usePipelineStore } from '@/stores/pipeline-store';
 import { TechGroup } from './TechGroup';
@@ -20,7 +20,6 @@ function resolvePhaseDisplayStatus(
     if (metrics.status === 'completed') return 'completed';
     if (metrics.status === 'failed') return 'failed';
     if (metrics.status === 'skipped') return 'skipped';
-    if (metrics.status === 'running') return 'running';
   }
 
   if (currentPhase === null) return 'pending';
@@ -29,6 +28,7 @@ function resolvePhaseDisplayStatus(
   if (phaseNum === currentPhase) {
     if (phaseStatus === 'failed') return 'failed';
     if (phaseStatus === 'skipped') return 'skipped';
+    if (metrics?.status === 'running') return 'running';
     return 'running';
   }
   return 'pending';
@@ -152,6 +152,8 @@ interface PipelineProgressBarProps {
   phaseMetrics?: PipelinePhaseMetrics[];
   onPhaseClick?: (phaseNumber: number) => void;
   onRequestReset?: (phase: number) => void;
+  /** When true, shows a sidecar-running indicator on the Open Design Studio phase. */
+  sidecarRunning?: boolean;
 }
 
 export function PipelineProgressBar({
@@ -161,6 +163,7 @@ export function PipelineProgressBar({
   phaseMetrics = [],
   onPhaseClick,
   onRequestReset,
+  sidecarRunning = false,
 }: PipelineProgressBarProps) {
   const [hoveredPhase, setHoveredPhase] = useState<number | null>(null);
 
@@ -368,9 +371,18 @@ export function PipelineProgressBar({
                   >
                     {phase.abbreviation}
                   </span>
-                  {/* Bottom line: status icon */}
+                  {/* Bottom line: status icon or special phase icon */}
                   <div className="mt-1 flex items-center justify-center h-3">
-                    <PhaseStatusIcon status={displayStatus} />
+                    {phase.agentId === 'open-design-studio' ? (
+                      <PenTool
+                        size={10}
+                        className={sidecarRunning && isCurrentPhase ? 'text-amber-400' : STATUS_NUM_COLOR[displayStatus]}
+                      />
+                    ) : phase.agentId === 'design-lock' ? (
+                      <Lock size={10} className={STATUS_NUM_COLOR[displayStatus]} />
+                    ) : (
+                      <PhaseStatusIcon status={displayStatus} />
+                    )}
                   </div>
                   {/* History viewing underline indicator */}
                   {isViewingThis && (

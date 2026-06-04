@@ -19,10 +19,10 @@ export const harnessCoder: Omit<AgentConfig, 'sortOrder'> = {
   name: 'Harness Coder',
   description:
     'Implementa sprints do Agent Harness. Recebe features com criterios de aceite e entrega codigo funcional, testado e validado tecnicamente.',
-  model: 'sonnet',
+  model: 'claude-sonnet-4-6',
   effort: 'high' as const,
   thinking: 'adaptive' as const,
-  maxTurns: 100,
+  maxTurns: 80,
   maxToolRounds: 50,
   allowedTools: [
     'Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep',

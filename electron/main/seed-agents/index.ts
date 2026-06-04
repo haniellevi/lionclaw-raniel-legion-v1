@@ -182,34 +182,96 @@ export const SECURITY_SEED_AGENTS = [
   securityResolutionTracker,
 ];
 
-// ---- Dev Agents ----
+// ---- Library Specialist Agents ----
+//
+// Subagents genericos por dominio, disponiveis para delegacao no chat (nao
+// fazem parte de um pipeline). Categoria = campo `squad`:
+//   backend | frontend | database | data-ai | infra | quality
+// (os labels amigaveis ficam na UI; ver SubAgentsPage). Inclui os 5 agentes
+// historicos (antigo squad 'dev') + 14 inseridos no seed em 2026-05-29.
 
-export { frontendDeveloper, FRONTEND_DEVELOPER_ID } from './frontend-developer';
 export { backendDeveloper, BACKEND_DEVELOPER_ID } from './backend-developer';
+export { frontendDeveloper, FRONTEND_DEVELOPER_ID } from './frontend-developer';
 export { electronPro, ELECTRON_PRO_ID } from './electron-pro';
 export { javascriptPro, JAVASCRIPT_PRO_ID } from './javascript-pro';
 export { nextjsDeveloper, NEXTJS_DEVELOPER_ID } from './nextjs-developer';
+export { pythonPro, PYTHON_PRO_ID } from './python-pro';
+export { typescriptPro, TYPESCRIPT_PRO_ID } from './typescript-pro';
+export { reactSpecialist, REACT_SPECIALIST_ID } from './react-specialist';
+export { sqlPro, SQL_PRO_ID } from './sql-pro';
+export { postgresPro, POSTGRES_PRO_ID } from './postgres-pro';
+export { aiEngineer, AI_ENGINEER_ID } from './ai-engineer';
+export { llmArchitect, LLM_ARCHITECT_ID } from './llm-architect';
+export { mlEngineer, ML_ENGINEER_ID } from './ml-engineer';
+export { dataAnalyst, DATA_ANALYST_ID } from './data-analyst';
+export { cloudArchitect, CLOUD_ARCHITECT_ID } from './cloud-architect';
+export { devopsEngineer, DEVOPS_ENGINEER_ID } from './devops-engineer';
+export { codeReviewer, CODE_REVIEWER_ID } from './code-reviewer';
+export { debuggerAgent, DEBUGGER_ID } from './debugger';
+export { securityAuditor, SECURITY_AUDITOR_ID } from './security-auditor';
 
-import { frontendDeveloper, FRONTEND_DEVELOPER_ID } from './frontend-developer';
 import { backendDeveloper, BACKEND_DEVELOPER_ID } from './backend-developer';
+import { frontendDeveloper, FRONTEND_DEVELOPER_ID } from './frontend-developer';
 import { electronPro, ELECTRON_PRO_ID } from './electron-pro';
 import { javascriptPro, JAVASCRIPT_PRO_ID } from './javascript-pro';
 import { nextjsDeveloper, NEXTJS_DEVELOPER_ID } from './nextjs-developer';
+import { pythonPro, PYTHON_PRO_ID } from './python-pro';
+import { typescriptPro, TYPESCRIPT_PRO_ID } from './typescript-pro';
+import { reactSpecialist, REACT_SPECIALIST_ID } from './react-specialist';
+import { sqlPro, SQL_PRO_ID } from './sql-pro';
+import { postgresPro, POSTGRES_PRO_ID } from './postgres-pro';
+import { aiEngineer, AI_ENGINEER_ID } from './ai-engineer';
+import { llmArchitect, LLM_ARCHITECT_ID } from './llm-architect';
+import { mlEngineer, ML_ENGINEER_ID } from './ml-engineer';
+import { dataAnalyst, DATA_ANALYST_ID } from './data-analyst';
+import { cloudArchitect, CLOUD_ARCHITECT_ID } from './cloud-architect';
+import { devopsEngineer, DEVOPS_ENGINEER_ID } from './devops-engineer';
+import { codeReviewer, CODE_REVIEWER_ID } from './code-reviewer';
+import { debuggerAgent, DEBUGGER_ID } from './debugger';
+import { securityAuditor, SECURITY_AUDITOR_ID } from './security-auditor';
 
-export const DEV_AGENT_IDS = [
-  FRONTEND_DEVELOPER_ID,
+export const LIBRARY_AGENT_IDS = [
   BACKEND_DEVELOPER_ID,
+  FRONTEND_DEVELOPER_ID,
   ELECTRON_PRO_ID,
   JAVASCRIPT_PRO_ID,
   NEXTJS_DEVELOPER_ID,
+  PYTHON_PRO_ID,
+  TYPESCRIPT_PRO_ID,
+  REACT_SPECIALIST_ID,
+  SQL_PRO_ID,
+  POSTGRES_PRO_ID,
+  AI_ENGINEER_ID,
+  LLM_ARCHITECT_ID,
+  ML_ENGINEER_ID,
+  DATA_ANALYST_ID,
+  CLOUD_ARCHITECT_ID,
+  DEVOPS_ENGINEER_ID,
+  CODE_REVIEWER_ID,
+  DEBUGGER_ID,
+  SECURITY_AUDITOR_ID,
 ] as const;
 
-export const DEV_SEED_AGENTS = [
-  frontendDeveloper,
+export const LIBRARY_SEED_AGENTS = [
   backendDeveloper,
+  frontendDeveloper,
   electronPro,
   javascriptPro,
   nextjsDeveloper,
+  pythonPro,
+  typescriptPro,
+  reactSpecialist,
+  sqlPro,
+  postgresPro,
+  aiEngineer,
+  llmArchitect,
+  mlEngineer,
+  dataAnalyst,
+  cloudArchitect,
+  devopsEngineer,
+  codeReviewer,
+  debuggerAgent,
+  securityAuditor,
 ];
 
 // ---- Feature Agents ----
@@ -260,17 +322,23 @@ export { architectureMapper, ARCHITECTURE_MAPPER_ID } from './architecture-mappe
 export { architectureTargetTriage, ARCHITECTURE_TARGET_TRIAGE_ID } from './architecture-target-triage';
 export { architectureDiagnostician, ARCHITECTURE_DIAGNOSTICIAN_ID } from './architecture-diagnostician';
 export { architectureDecisionInterviewer, ARCHITECTURE_DECISION_INTERVIEWER_ID } from './architecture-decision-interviewer';
+export { archSpecValidator, ARCH_SPEC_VALIDATOR_ID } from './arch-spec-validator';
+export { architectureSpecEnricher, ARCHITECTURE_SPEC_ENRICHER_ID } from './architecture-spec-enricher';
 
 import { architectureMapper, ARCHITECTURE_MAPPER_ID } from './architecture-mapper';
 import { architectureTargetTriage, ARCHITECTURE_TARGET_TRIAGE_ID } from './architecture-target-triage';
 import { architectureDiagnostician, ARCHITECTURE_DIAGNOSTICIAN_ID } from './architecture-diagnostician';
 import { architectureDecisionInterviewer, ARCHITECTURE_DECISION_INTERVIEWER_ID } from './architecture-decision-interviewer';
+import { archSpecValidator, ARCH_SPEC_VALIDATOR_ID } from './arch-spec-validator';
+import { architectureSpecEnricher, ARCHITECTURE_SPEC_ENRICHER_ID } from './architecture-spec-enricher';
 
 export const ARCHITECTURE_REVIEW_AGENT_IDS = [
   ARCHITECTURE_MAPPER_ID,
   ARCHITECTURE_TARGET_TRIAGE_ID,
   ARCHITECTURE_DIAGNOSTICIAN_ID,
   ARCHITECTURE_DECISION_INTERVIEWER_ID,
+  ARCH_SPEC_VALIDATOR_ID,
+  ARCHITECTURE_SPEC_ENRICHER_ID,
 ] as const;
 
 export const ARCHITECTURE_REVIEW_SEED_AGENTS = [
@@ -278,4 +346,88 @@ export const ARCHITECTURE_REVIEW_SEED_AGENTS = [
   architectureTargetTriage,
   architectureDiagnostician,
   architectureDecisionInterviewer,
+  archSpecValidator,
+  architectureSpecEnricher,
 ];
+
+// ---- Development V2 (Pipe2) Agents ----
+
+export { pipe2PrdCompleto, PIPE2_PRD_COMPLETO_ID } from './pipe2-prd-completo';
+export { pipe2TechFrontend, PIPE2_TECH_FRONTEND_ID } from './pipe2-tech-frontend';
+export { pipe2SpecBuilder, PIPE2_SPEC_BUILDER_ID } from './pipe2-spec-builder';
+export { pipe2SpecValidator, PIPE2_SPEC_VALIDATOR_ID } from './pipe2-spec-validator';
+export { pipe2SpecEnricher, PIPE2_SPEC_ENRICHER_ID } from './pipe2-spec-enricher';
+export { pipe2DesignPlanner, PIPE2_DESIGN_PLANNER_ID } from './pipe2-design-planner';
+export { pipe2DesignPlanValidator, PIPE2_DESIGN_PLAN_VALIDATOR_ID } from './pipe2-design-plan-validator';
+
+import { pipe2PrdCompleto, PIPE2_PRD_COMPLETO_ID } from './pipe2-prd-completo';
+import { pipe2TechFrontend, PIPE2_TECH_FRONTEND_ID } from './pipe2-tech-frontend';
+import { pipe2SpecBuilder, PIPE2_SPEC_BUILDER_ID } from './pipe2-spec-builder';
+import { pipe2SpecValidator, PIPE2_SPEC_VALIDATOR_ID } from './pipe2-spec-validator';
+import { pipe2SpecEnricher, PIPE2_SPEC_ENRICHER_ID } from './pipe2-spec-enricher';
+import { pipe2DesignPlanner, PIPE2_DESIGN_PLANNER_ID } from './pipe2-design-planner';
+import { pipe2DesignPlanValidator, PIPE2_DESIGN_PLAN_VALIDATOR_ID } from './pipe2-design-plan-validator';
+
+export const PIPE2_AGENT_IDS = [
+  PIPE2_PRD_COMPLETO_ID,
+  PIPE2_TECH_FRONTEND_ID,
+  PIPE2_SPEC_BUILDER_ID,
+  PIPE2_SPEC_VALIDATOR_ID,
+  PIPE2_SPEC_ENRICHER_ID,
+  PIPE2_DESIGN_PLANNER_ID,
+  PIPE2_DESIGN_PLAN_VALIDATOR_ID,
+] as const;
+
+export const PIPE2_SEED_AGENTS = [
+  pipe2PrdCompleto,
+  pipe2TechFrontend,
+  pipe2SpecBuilder,
+  pipe2SpecValidator,
+  pipe2SpecEnricher,
+  pipe2DesignPlanner,
+  pipe2DesignPlanValidator,
+];
+
+// ---- Consolidated seed registry (Sprint 1 / SPEC 2.4.bis) ----
+//
+// Single source of truth para lookup de seed agents por id. Antes existiam 11
+// arrays separados e o `ensure.ts` remontava localmente — drift garantido.
+// Agora `ensure.ts` consome `ALL_SEED_AGENTS` daqui.
+//
+// `getSeedAgentById`/`isSeedAgent` sao consumidos pelo motor de sync (Sprint 4)
+// na logica de "restore from seed" — restore so dispara em agents que o registry
+// reconhece, agents custom criados pelo user nao sao tocados.
+
+import type { AgentConfig } from '../../../src/types';
+
+type SeedAgent = Omit<AgentConfig, 'sortOrder'>;
+
+export const ALL_SEED_AGENTS: readonly SeedAgent[] = [
+  ...SKILL_CREATOR_AGENTS,
+  ...HARNESS_SEED_AGENTS,
+  ...PIPELINE_SPEC_SEED_AGENTS,
+  ...ENRICH_SEED_AGENTS,
+  ...LIBRARY_SEED_AGENTS,
+  ...PIPELINE_SEED_AGENTS,
+  ...TECH_SEED_AGENTS,
+  ...SECURITY_SEED_AGENTS,
+  ...FEATURE_SEED_AGENTS,
+  ...ARCHITECTURE_REVIEW_SEED_AGENTS,
+  ...PIPE2_SEED_AGENTS,
+];
+
+const SEED_AGENT_BY_ID = new Map<string, SeedAgent>(
+  ALL_SEED_AGENTS.map((a) => [a.id, a] as const),
+);
+
+export function listSeedAgentIds(): string[] {
+  return ALL_SEED_AGENTS.map((a) => a.id);
+}
+
+export function getSeedAgentById(id: string): SeedAgent | undefined {
+  return SEED_AGENT_BY_ID.get(id);
+}
+
+export function isSeedAgent(id: string): boolean {
+  return SEED_AGENT_BY_ID.has(id);
+}

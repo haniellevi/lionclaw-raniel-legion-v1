@@ -1,8 +1,14 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { Save, CheckCircle, RotateCcw, KeyRound, Volume2, Cpu, BrainCircuit } from 'lucide-react';
+import { CartesiaVoiceSelector } from '@/components/settings/CartesiaVoiceSelector';
 import { VoiceSelector } from '@/components/settings/VoiceSelector';
 import { GoogleOAuthSetup } from '@/components/settings/GoogleOAuthSetup';
-import { CodexSection } from '@/components/settings/CodexSection';
+import { ExternalProvidersPanel } from '@/components/settings/ExternalProvidersPanel';
+import { OrchestratorSelector } from '@/components/settings/OrchestratorSelector';
+import { CompactionModelSelector } from '@/components/settings/CompactionModelSelector';
+import { CompactionTriggerSettings } from '@/components/settings/CompactionTriggerSettings';
+import { TranscriptionModelSelector } from '@/components/settings/TranscriptionModelSelector';
+import { PermissionsContent } from '@/pages/PermissionsPage';
 import { useAuthStore } from '@/stores/auth-store';
 import { useAppStore } from '@/stores/app-store';
 import { useChatStore } from '@/stores/chat-store';
@@ -11,6 +17,7 @@ import type { AppSettings } from '@/types';
 export function SettingsPage() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [saved, setSaved] = useState(false);
+  const [activeTab, setActiveTab] = useState<'orquestrador' | 'geral' | 'permissoes'>('orquestrador');
 
   useEffect(() => {
     window.lionclaw.settings.get().then((s) => {
@@ -27,6 +34,22 @@ export function SettingsPage() {
     setTimeout(() => setSaved(false), 2000);
   };
 
+  const handleSettingsPatch = useCallback(async (patch: Partial<AppSettings>) => {
+    setSettings((prev) => prev ? { ...prev, ...patch } : prev);
+    try {
+      await window.lionclaw.settings.update(patch);
+      setSaved(true);
+      setTimeout(() => setSaved(false), 1500);
+    } catch (err) {
+      console.error('settings update failed:', err);
+      window.lionclaw.settings.get().then((s) => setSettings(s));
+    }
+  }, []);
+
+  const handleOrchestratorSettingsChange = useCallback((patch: Partial<AppSettings>) => {
+    setSettings((prev) => prev ? { ...prev, ...patch } : prev);
+  }, []);
+
   if (!settings) {
     return (
       <div className="flex items-center justify-center h-full">
@@ -37,163 +60,376 @@ export function SettingsPage() {
 
   return (
     <div className="flex-1 overflow-y-auto p-6">
-      <div className="max-w-2xl mx-auto space-y-8">
+      <div className="max-w-2xl mx-auto space-y-6">
         <div>
           <h1 className="text-xl font-semibold text-zinc-100">Settings</h1>
           <p className="text-sm text-zinc-500 mt-1">Configuracoes gerais do LionClaw</p>
         </div>
 
-        {/* API Keys */}
-        <section className="space-y-3">
-          <div className="bg-zinc-900 rounded-lg border border-zinc-800 p-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="text-sm font-medium text-zinc-200 flex items-center gap-2">
-                  <KeyRound size={16} className="text-amber-500" />
-                  API Keys
-                </h3>
-                <p className="text-xs text-zinc-500 mt-1">Gerencie suas chaves de API no Vault</p>
-              </div>
-              <button
-                onClick={() => useAppStore.getState().setPage('vault')}
-                className="text-xs px-3 py-1.5 rounded-lg bg-zinc-700 hover:bg-zinc-600 text-amber-400 transition-colors flex items-center gap-1.5"
-              >
-                <KeyRound size={12} />
-                Abrir Vault
-              </button>
-            </div>
-          </div>
-        </section>
-
-        {/* Model */}
-        <section className="space-y-3">
-          <h2 className="text-sm font-medium text-zinc-300">Modelo padrao</h2>
-          <select
-            value={settings.defaultModel}
-            onChange={(e) => setSettings({ ...settings, defaultModel: e.target.value })}
-            className="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-2.5 text-sm text-zinc-100 outline-none focus:border-amber-500/50"
+        {/* Tab switcher */}
+        <div className="flex gap-1 border-b border-zinc-800">
+          <button
+            onClick={() => setActiveTab('orquestrador')}
+            className={`px-4 py-2 text-sm font-medium transition-colors ${
+              activeTab === 'orquestrador'
+                ? 'text-amber-400 border-b-2 border-amber-500 -mb-px'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
           >
-            <option value="sonnet">Sonnet 4.6</option>
-            <option value="opus">Opus 4.7</option>
-            <option value="haiku">Haiku 4.5</option>
-          </select>
-        </section>
+            Orquestrador
+          </button>
+          <button
+            onClick={() => setActiveTab('geral')}
+            className={`px-4 py-2 text-sm font-medium transition-colors ${
+              activeTab === 'geral'
+                ? 'text-amber-400 border-b-2 border-amber-500 -mb-px'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            Geral
+          </button>
+          <button
+            onClick={() => setActiveTab('permissoes')}
+            className={`px-4 py-2 text-sm font-medium transition-colors ${
+              activeTab === 'permissoes'
+                ? 'text-amber-400 border-b-2 border-amber-500 -mb-px'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            Permissoes
+          </button>
+        </div>
 
-        {/* Theme */}
-        <section className="space-y-3">
-          <h2 className="text-sm font-medium text-zinc-300">Tema</h2>
-          <div className="flex gap-2">
-            {(['dark', 'light', 'system'] as const).map((t) => (
-              <button
-                key={t}
-                onClick={() => setSettings({ ...settings, theme: t })}
-                className={`px-4 py-2 rounded-lg text-sm capitalize transition-colors ${
-                  settings.theme === t
-                    ? 'bg-amber-600 text-white'
-                    : 'bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-zinc-200'
-                }`}
-              >
-                {t}
-              </button>
-            ))}
+        {/* Tab: Orquestrador */}
+        {activeTab === 'orquestrador' && (
+          <div className="space-y-8">
+            {/* Escolha do SDK */}
+            <section className="space-y-3">
+              <h2 className="text-sm font-medium text-zinc-300">Escolha do SDK</h2>
+              <OrchestratorSelector onSettingsChange={handleOrchestratorSettingsChange} />
+            </section>
+
+            <CompactionTriggerSettings
+              settings={settings}
+              onUpdate={handleSettingsPatch}
+            />
+
+            {/* Compaction Model */}
+            <CompactionModelSelector
+              settings={settings}
+              onUpdate={handleSettingsPatch}
+            />
+
+            <TranscriptionModelSelector
+              settings={settings}
+              onUpdate={handleSettingsPatch}
+            />
+
+            {/* Provedores externos */}
+            <section className="space-y-3">
+              <h2 className="text-sm font-medium text-zinc-300">Provedores externos</h2>
+              <ExternalProvidersPanel />
+            </section>
           </div>
-        </section>
+        )}
 
-        {/* Voice */}
-        <section className="space-y-3">
-          <h2 className="text-sm font-medium text-zinc-300 flex items-center gap-2">
-            <Volume2 size={16} className="text-amber-500" />
-            Voice
-          </h2>
+        {/* Tab: Geral */}
+        {activeTab === 'geral' && (
+          <div className="space-y-8">
+            {/* API Keys */}
+            <section className="space-y-3">
+              <div className="bg-zinc-900 rounded-lg border border-zinc-800 p-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-sm font-medium text-zinc-200 flex items-center gap-2">
+                      <KeyRound size={16} className="text-amber-500" />
+                      API Keys
+                    </h3>
+                    <p className="text-xs text-zinc-500 mt-1">Gerencie suas chaves de API no Vault</p>
+                  </div>
+                  <button
+                    onClick={() => useAppStore.getState().setPage('vault')}
+                    className="text-xs px-3 py-1.5 rounded-lg bg-zinc-700 hover:bg-zinc-600 text-amber-400 transition-colors flex items-center gap-1.5"
+                  >
+                    <KeyRound size={12} />
+                    Abrir Vault
+                  </button>
+                </div>
+              </div>
+            </section>
 
-          <div className="flex items-center justify-between bg-zinc-900 rounded-lg border border-zinc-800 px-4 py-3">
-            <div>
-              <p className="text-sm text-zinc-200">Respostas em audio</p>
-              <p className="text-xs text-zinc-500 mt-0.5">
-                Quando ativado, as respostas do agente serao convertidas em audio automaticamente
-              </p>
-            </div>
+            {/* Voice */}
+            <section className="space-y-3">
+              <h2 className="text-sm font-medium text-zinc-300 flex items-center gap-2">
+                <Volume2 size={16} className="text-amber-500" />
+                Voice
+              </h2>
+
+              <div className="flex items-center justify-between bg-zinc-900 rounded-lg border border-zinc-800 px-4 py-3">
+                <div>
+                  <p className="text-sm text-zinc-200">Respostas em audio</p>
+                  <p className="text-xs text-zinc-500 mt-0.5">
+                    Quando ativado, as respostas do agente serao convertidas em audio automaticamente
+                  </p>
+                </div>
+                <button
+                  onClick={() => {
+                    void handleSettingsPatch({ voiceResponseEnabled: !settings.voiceResponseEnabled });
+                  }}
+                  className={`relative w-11 h-6 rounded-full transition-colors ${
+                    settings.voiceResponseEnabled ? 'bg-amber-600' : 'bg-zinc-700'
+                  }`}
+                >
+                  <span
+                    className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white transition-transform ${
+                      settings.voiceResponseEnabled ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {settings.voiceResponseEnabled && (
+                <VoiceSelector
+                  selectedVoiceId={settings.voiceId}
+                  onSelect={(voiceId) => {
+                    void handleSettingsPatch({ voiceId });
+                  }}
+                />
+              )}
+
+              <div className="bg-zinc-900 rounded-lg border border-zinc-800 p-4 space-y-4">
+                <div className="flex items-start justify-between gap-4">
+                  <div>
+                    <p className="text-sm text-zinc-200">Chat ao vivo</p>
+                    <p className="text-xs text-zinc-500 mt-0.5">
+                      Provider usado apenas na conversa em tempo real.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-2 rounded-lg border border-zinc-700 bg-zinc-950 p-0.5 text-xs">
+                    {(['elevenlabs', 'cartesia'] as const).map((provider) => {
+                      const active = (settings.voiceLiveProvider || 'elevenlabs') === provider;
+                      return (
+                        <button
+                          key={provider}
+                          onClick={() => {
+                            void handleSettingsPatch({ voiceLiveProvider: provider });
+                          }}
+                          className={`px-3 py-1.5 rounded-md transition-colors ${
+                            active
+                              ? 'bg-amber-600 text-white'
+                              : 'text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          {provider === 'elevenlabs' ? 'ElevenLabs' : 'Cartesia'}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {(settings.voiceLiveProvider || 'elevenlabs') === 'cartesia' && (
+                  <div className="space-y-3 pt-4 border-t border-zinc-800">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <p className="text-xs font-medium text-zinc-300">Voz da Cartesia</p>
+                        <p className="text-xs text-zinc-500 mt-0.5">
+                          Requer CARTESIA_API_KEY no Vault.
+                        </p>
+                      </div>
+                      <button
+                        onClick={() => useAppStore.getState().setPage('vault')}
+                        className="text-xs px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-amber-400 transition-colors flex items-center gap-1.5"
+                      >
+                        <KeyRound size={12} />
+                        Vault
+                      </button>
+                    </div>
+                    <CartesiaVoiceSelector
+                      selectedVoiceId={settings.cartesiaVoiceId}
+                      onSelect={(cartesiaVoiceId) => {
+                        void handleSettingsPatch({ cartesiaVoiceId });
+                      }}
+                    />
+                    <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-3">
+                      <div className="flex items-center justify-between">
+                        <p className="text-xs font-medium text-zinc-300">Velocidade</p>
+                        <span className="text-xs font-mono text-amber-400">
+                          {(settings.cartesiaSpeed ?? 1.15).toFixed(2)}x
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0.8"
+                        max="1.5"
+                        step="0.05"
+                        value={settings.cartesiaSpeed ?? 1.15}
+                        onChange={(event) => {
+                          void handleSettingsPatch({ cartesiaSpeed: Number(event.target.value) });
+                        }}
+                        className="w-full accent-amber-500"
+                      />
+                      <div className="flex justify-between text-[10px] text-zinc-600">
+                        <span>Mais calma</span>
+                        <span>Mais rapida</span>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </section>
+
+            {/* Integracoes */}
+            <section className="space-y-3">
+              <h2 className="text-sm font-medium text-zinc-300">Integracoes</h2>
+              <GoogleOAuthSetup />
+            </section>
+
+            {/* Memoria */}
+            <OllamaSettings settings={settings} onChange={setSettings} />
+            <MgraphSettings settings={settings} onChange={setSettings} onSave={handleSave} />
+
+            {/* Dreaming */}
+            <section className="space-y-3">
+              <h2 className="text-sm font-medium text-zinc-300 flex items-center gap-2">
+                <BrainCircuit size={16} className="text-amber-500" />
+                Dreaming
+              </h2>
+
+              <div className="bg-zinc-900 rounded-lg border border-zinc-800 divide-y divide-zinc-800">
+                {/* Toggle */}
+                <div className="flex items-center justify-between gap-4 px-4 py-3">
+                  <div className="flex-1 min-w-0">
+                    <p className="text-sm text-zinc-200">Limpeza automatica do MEMORY.md</p>
+                    <p className="text-xs text-zinc-500 mt-0.5">
+                      A cada N interacoes do chat, audita o MEMORY.md procurando entradas obsoletas
+                      (decisoes revertidas, projetos abandonados, workarounds que viraram solucao)
+                      e remove ou atualiza. NAO faz compactacao — a compactacao continua acontecendo
+                      separadamente quando o contexto enche.
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => {
+                      void handleSettingsPatch({
+                        dreamingTurnBasedEnabled: !(settings.dreamingTurnBasedEnabled ?? false),
+                      });
+                    }}
+                    className={`relative w-11 h-6 shrink-0 rounded-full transition-colors ${
+                      (settings.dreamingTurnBasedEnabled ?? false) ? 'bg-amber-600' : 'bg-zinc-700'
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white transition-transform ${
+                        (settings.dreamingTurnBasedEnabled ?? false) ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {/* Interval */}
+                <div className="flex items-center justify-between px-4 py-3">
+                  <div className="pr-3">
+                    <p className="text-sm text-zinc-200">A cada N interacoes do chat</p>
+                    <p className="text-xs text-zinc-500 mt-0.5">
+                      Conta apenas turnos user -&gt; assistant concluidos com sucesso. Erros, aborts
+                      e respostas vazias nao contam. Minimo 10, maximo 500. Default: 20.
+                    </p>
+                  </div>
+                  <input
+                    type="number"
+                    min={10}
+                    max={500}
+                    step={10}
+                    value={settings.dreamingTurnBasedInterval ?? 20}
+                    onChange={(e) => {
+                      const val = parseInt(e.target.value, 10);
+                      void handleSettingsPatch({
+                        dreamingTurnBasedInterval: Number.isFinite(val) ? val : 20,
+                      });
+                    }}
+                    className="w-24 bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-500/50 text-right"
+                  />
+                </div>
+
+                {/* Model */}
+                <div className="px-4 py-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <p className="text-sm text-zinc-200">Modelo (opcional)</p>
+                      <p className="text-xs text-zinc-500 mt-0.5">
+                        Vazio = usa o mesmo modelo da compactacao. Preencha com um ID de modelo
+                        (ex: claude-haiku-4-5-20251001) para usar Claude API direto com um modelo mais barato.
+                      </p>
+                    </div>
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="claude-haiku-4-5-20251001"
+                    value={settings.dreamingTurnBasedModel ?? ''}
+                    onChange={(e) => {
+                      void handleSettingsPatch({ dreamingTurnBasedModel: e.target.value });
+                    }}
+                    className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-500/50 placeholder:text-zinc-600"
+                  />
+                </div>
+              </div>
+            </section>
+
+            {/* Sistema */}
+            <section className="space-y-3">
+              <h2 className="text-sm font-medium text-zinc-300">Sistema</h2>
+
+              <div className="space-y-2">
+                <label className="text-xs text-zinc-400">Timeout da sessao (minutos)</label>
+                <input
+                  type="number"
+                  value={settings.sessionTimeoutMinutes}
+                  onChange={(e) => setSettings({ ...settings, sessionTimeoutMinutes: parseInt(e.target.value) || 60 })}
+                  className="w-32 bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-2.5 text-sm text-zinc-100 outline-none focus:border-amber-500/50"
+                />
+              </div>
+
+              <div className="space-y-2 pt-4 border-t border-zinc-800">
+                <h3 className="text-sm font-medium text-zinc-300">Configuracao inicial</h3>
+                <button
+                  onClick={async () => {
+                    const confirmed = window.confirm(
+                      'Isso vai resetar seu perfil, memoria e historico de conversas. Continuar?'
+                    );
+                    if (!confirmed) return;
+                    await window.lionclaw.onboarding.reset();
+                    await window.lionclaw.chat.stop();
+                    useChatStore.getState().startNewSession();
+                    useAuthStore.getState().checkOnboarding();
+                    useAppStore.getState().setPage('chat');
+                  }}
+                  className="flex items-center gap-2 text-sm text-zinc-400 hover:text-amber-500 transition-colors"
+                >
+                  <RotateCcw size={14} />
+                  Refazer configuracao inicial
+                </button>
+                <p className="text-xs text-zinc-600">
+                  Reinicia o processo de onboarding para atualizar seu perfil e a personalidade do agente.
+                </p>
+              </div>
+            </section>
+
+            {/* Save button */}
             <button
-              onClick={() => setSettings({ ...settings, voiceResponseEnabled: !settings.voiceResponseEnabled })}
-              className={`relative w-11 h-6 rounded-full transition-colors ${
-                settings.voiceResponseEnabled ? 'bg-amber-600' : 'bg-zinc-700'
-              }`}
+              onClick={handleSave}
+              className="flex items-center gap-2 bg-amber-600 hover:bg-amber-500 text-white rounded-lg px-6 py-2.5 text-sm font-medium transition-colors"
             >
-              <span
-                className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white transition-transform ${
-                  settings.voiceResponseEnabled ? 'translate-x-5' : 'translate-x-0'
-                }`}
-              />
+              {saved ? <CheckCircle size={16} /> : <Save size={16} />}
+              {saved ? 'Salvo!' : 'Salvar configuracoes'}
             </button>
           </div>
+        )}
 
-          {settings.voiceResponseEnabled && (
-            <VoiceSelector
-              selectedVoiceId={settings.voiceId}
-              onSelect={(voiceId) => setSettings({ ...settings, voiceId })}
-            />
-          )}
-        </section>
-
-        {/* Google Workspace */}
-        <section className="space-y-3">
-          <h2 className="text-sm font-medium text-zinc-300">Integracoes</h2>
-          <GoogleOAuthSetup />
-        </section>
-
-        {/* Ollama (Local Models) */}
-        <OllamaSettings settings={settings} onChange={setSettings} />
-
-        {/* Codex CLI */}
-        <CodexSection />
-
-        {/* Memory Graph */}
-        <MgraphSettings settings={settings} onChange={setSettings} onSave={handleSave} />
-
-        {/* Session timeout */}
-        <section className="space-y-3">
-          <h2 className="text-sm font-medium text-zinc-300">Timeout da sessao (minutos)</h2>
-          <input
-            type="number"
-            value={settings.sessionTimeoutMinutes}
-            onChange={(e) => setSettings({ ...settings, sessionTimeoutMinutes: parseInt(e.target.value) || 60 })}
-            className="w-32 bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-2.5 text-sm text-zinc-100 outline-none focus:border-amber-500/50"
-          />
-        </section>
-
-        {/* Save button */}
-        <button
-          onClick={handleSave}
-          className="flex items-center gap-2 bg-amber-600 hover:bg-amber-500 text-white rounded-lg px-6 py-2.5 text-sm font-medium transition-colors"
-        >
-          {saved ? <CheckCircle size={16} /> : <Save size={16} />}
-          {saved ? 'Salvo!' : 'Salvar configuracoes'}
-        </button>
-
-        {/* Re-onboarding */}
-        <section className="space-y-3 pt-4 border-t border-zinc-800">
-          <h2 className="text-sm font-medium text-zinc-300">Configuracao inicial</h2>
-          <button
-            onClick={async () => {
-              const confirmed = window.confirm(
-                'Isso vai resetar seu perfil, memoria e historico de conversas. Continuar?'
-              );
-              if (!confirmed) return;
-              await window.lionclaw.onboarding.reset();
-              await window.lionclaw.chat.stop();
-              useChatStore.getState().startNewSession();
-              useAuthStore.getState().checkOnboarding();
-              useAppStore.getState().setPage('chat');
-            }}
-            className="flex items-center gap-2 text-sm text-zinc-400 hover:text-amber-500 transition-colors"
-          >
-            <RotateCcw size={14} />
-            Refazer configuracao inicial
-          </button>
-          <p className="text-xs text-zinc-600">
-            Reinicia o processo de onboarding para atualizar seu perfil e a personalidade do agente.
-          </p>
-        </section>
+        {/* Tab: Permissoes */}
+        {activeTab === 'permissoes' && (
+          <div className="space-y-8">
+            <PermissionsContent />
+          </div>
+        )}
       </div>
     </div>
   );

@@ -1,0 +1,91 @@
+// SPEC-003 §15.1: orchestrator-options test (S4.9).
+// Confirms Gemini Agent Platform group appears with the correct OrchestratorProviderGroup shape.
+
+import { describe, it, expect } from 'vitest';
+import {
+  buildOrchestratorOptions,
+  findOrchestratorGroup,
+  listOpenAiCompatiblePresets,
+} from '../orchestrator-options';
+import { CLAUDE_DEFAULT_MODEL } from '../../constants/claude-models';
+import { VERTEX_MODEL_CATALOG } from '../../constants/vertex-gemini-models';
+
+describe('orchestrator-options: Claude SDK catalog', () => {
+  it('exposes Claude Opus 4.8 while keeping Opus 4.7 as the default', () => {
+    const claude = findOrchestratorGroup('claude-sdk', 'anthropic');
+
+    expect(claude).toBeDefined();
+    expect(claude!.staticModels).toEqual(
+      expect.arrayContaining([
+        { id: 'claude-opus-4-8', displayName: 'Claude Opus 4.8' },
+        { id: 'claude-opus-4-7', displayName: 'Claude Opus 4.7' },
+      ]),
+    );
+    expect(claude!.defaultModel).toBe(CLAUDE_DEFAULT_MODEL);
+    expect(claude!.defaultModel).toBe('claude-opus-4-7');
+  });
+});
+
+describe('orchestrator-options: Gemini Agent Platform group', () => {
+  it('buildOrchestratorOptions includes a vertex-ai group', () => {
+    const groups = buildOrchestratorOptions();
+    const vertex = groups.find(
+      (g) => g.runtime === 'lion-sdk' && g.provider === 'vertex-ai',
+    );
+    expect(vertex).toBeDefined();
+  });
+
+  it('Vertex group has correct displayName, defaultModel, flags', () => {
+    const vertex = findOrchestratorGroup('lion-sdk', 'vertex-ai');
+    expect(vertex).toBeDefined();
+    expect(vertex!.displayName).toBe('Gemini Agent Platform');
+    expect(vertex!.defaultModel).toBe('gemini-3-flash-preview');
+    expect(vertex!.requiresBaseUrl).toBe(false);
+    expect(vertex!.requiresApiKey).toBe(true);
+  });
+
+  it('Vertex staticModels matches VERTEX_MODEL_CATALOG shape', () => {
+    const vertex = findOrchestratorGroup('lion-sdk', 'vertex-ai');
+    expect(vertex!.staticModels.length).toBe(VERTEX_MODEL_CATALOG.length);
+    for (const entry of VERTEX_MODEL_CATALOG) {
+      const option = vertex!.staticModels.find((m) => m.id === entry.id);
+      expect(option).toBeDefined();
+      expect(option!.displayName).toBe(entry.displayName);
+    }
+  });
+
+  it('R2 — existing groups are still present', () => {
+    const groups = buildOrchestratorOptions();
+    const expected: Array<[string, string]> = [
+      ['claude-sdk', 'anthropic'],
+      ['claude-compat-sdk', 'zai'],
+      ['codex-sdk', 'codex'],
+      ['lion-sdk', 'ollama'],
+      ['lion-sdk', 'lmstudio'],
+      ['lion-sdk', 'openai-compatible'],
+      ['lion-sdk', 'vertex-ai'],
+    ];
+    for (const [runtime, provider] of expected) {
+      expect(
+        groups.find((g) => g.runtime === runtime && g.provider === provider),
+      ).toBeDefined();
+    }
+  });
+});
+
+describe('orchestrator-options: OpenAI-compatible setup presets', () => {
+  it('Kimi preset exposes a default model and curated model list', () => {
+    const kimi = listOpenAiCompatiblePresets().find((preset) => preset.id === 'kimi');
+
+    expect(kimi?.baseUrl).toBe('https://api.moonshot.ai');
+    expect(kimi?.defaultModel).toBe('kimi-k2.6');
+    expect(kimi?.models?.some((model) => model.id === 'kimi-k2.6')).toBe(true);
+  });
+
+  it('Custom preset remains manual-only', () => {
+    const custom = listOpenAiCompatiblePresets().find((preset) => preset.id === 'custom');
+
+    expect(custom?.defaultModel).toBe('');
+    expect(custom?.models).toEqual([]);
+  });
+});

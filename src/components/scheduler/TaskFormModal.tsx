@@ -10,6 +10,8 @@ interface Props {
 }
 
 const DAY_NAMES = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sab'];
+const CRON_REFERENCE_UTC_SUNDAY = Date.UTC(2026, 0, 4);
+const CRON_REFERENCE_LOCAL_SUNDAY = new Date(2026, 0, 4).getTime();
 
 type ScheduleMode = 'recurrent' | 'once' | 'interval';
 
@@ -19,26 +21,41 @@ function scheduleTypeToMode(st: ScheduledTask['scheduleType']): ScheduleMode {
   return 'interval';
 }
 
-function parseCronToState(cron: string): { time: string; days: number[] } {
+export function parseCronToState(cron: string): { time: string; days: number[] } {
   try {
     const parts = cron.trim().split(/\s+/);
-    const minute = parts[0]?.padStart(2, '0') || '00';
-    const hour = parts[1]?.padStart(2, '0') || '06';
+    const minute = Number(parts[0] ?? 0);
+    const hour = Number(parts[1] ?? 6);
     const dayOfWeek = parts[4] || '*';
+    const cronDays = dayOfWeek === '*'
+      ? [0, 1, 2, 3, 4, 5, 6]
+      : dayOfWeek.split(',').map(Number).filter((n) => !isNaN(n));
 
-    const time = `${hour}:${minute}`;
-    let days: number[];
-
-    if (dayOfWeek === '*') {
-      days = [0, 1, 2, 3, 4, 5, 6];
-    } else {
-      days = dayOfWeek.split(',').map(Number).filter((n) => !isNaN(n));
-    }
+    const localDates = cronDays.map((day) => new Date(CRON_REFERENCE_UTC_SUNDAY + day * 86400000 + hour * 3600000 + minute * 60000));
+    const firstLocal = localDates[0] ?? new Date(CRON_REFERENCE_UTC_SUNDAY + 6 * 3600000);
+    const time = `${String(firstLocal.getHours()).padStart(2, '0')}:${String(firstLocal.getMinutes()).padStart(2, '0')}`;
+    const days = Array.from(new Set(localDates.map((date) => date.getDay()))).sort();
 
     return { time, days };
   } catch {
     return { time: '06:00', days: [1, 2, 3, 4, 5] };
   }
+}
+
+export function buildUtcCronFromLocalState(time: string, days: number[]): string {
+  const [hourRaw, minuteRaw] = time.split(':');
+  const hour = Number(hourRaw ?? 6);
+  const minute = Number(minuteRaw ?? 0);
+  const selectedDays = days.length === 7 ? [0, 1, 2, 3, 4, 5, 6] : days;
+
+  const utcDates = selectedDays.map((day) => new Date(CRON_REFERENCE_LOCAL_SUNDAY + day * 86400000 + hour * 3600000 + minute * 60000));
+  const firstUtc = utcDates[0] ?? new Date(CRON_REFERENCE_LOCAL_SUNDAY + 6 * 3600000);
+  const utcMinute = String(firstUtc.getUTCMinutes());
+  const utcHour = String(firstUtc.getUTCHours());
+  const utcDays = Array.from(new Set(utcDates.map((date) => date.getUTCDay()))).sort();
+  const dayStr = utcDays.length === 7 ? '*' : utcDays.join(',');
+
+  return `${utcMinute} ${utcHour} * * ${dayStr}`;
 }
 
 function parseIntervalToState(ms: string): { amount: number; unit: 'minutes' | 'hours' | 'days' } {
@@ -137,9 +154,7 @@ export function TaskFormModal({ mode, task, onSave, onClose }: Props) {
 
   function buildScheduleValue(): { type: ScheduledTask['scheduleType']; value: string } {
     if (scheduleMode === 'recurrent') {
-      const [hour, minute] = time.split(':');
-      const dayStr = days.length === 7 ? '*' : days.join(',');
-      return { type: 'cron', value: `${minute} ${hour} * * ${dayStr}` };
+      return { type: 'cron', value: buildUtcCronFromLocalState(time, days) };
     }
     if (scheduleMode === 'interval') {
       const ms = intervalAmount * { minutes: 60000, hours: 3600000, days: 86400000 }[intervalUnit];

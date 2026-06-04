@@ -23,13 +23,24 @@ export interface QueuedMessage {
 class MessageQueue {
   private queue: QueuedMessage[] = [];
   private _processing = false;
+  private _processingStartedAt: number | null = null;
 
   get isProcessing(): boolean {
     return this._processing;
   }
 
   set isProcessing(value: boolean) {
+    if (value === this._processing) return;
     this._processing = value;
+    this._processingStartedAt = value ? Date.now() : null;
+  }
+
+  get processingStartedAt(): number | null {
+    return this._processingStartedAt;
+  }
+
+  get processingDurationMs(): number {
+    return this._processingStartedAt ? Date.now() - this._processingStartedAt : 0;
   }
 
   enqueue(item: QueuedMessage): void {

@@ -31,18 +31,14 @@ const logger = createLogger('status-helper');
  * Status persistido em harness_projects.status. Coberto pelo CHECK constraint
  * pos-V48. NUNCA inclua valores UI-only aqui — TS impede que callers passem
  * 'streaming' / 'awaiting-user' / 'pipeline-completed' pra setProjectStatus.
+ *
+ * Sprint 1 (SPEC 2.7.1): a fonte de verdade desse tipo agora vive em
+ * `src/types/index.ts` (compartilhado com renderer), derivado de
+ * `HarnessProject['status']`. Re-exportamos aqui para preservar todos os
+ * imports existentes do main que apontam pra `./status` / `../pipeline-shared/status`.
  */
-export type HarnessProjectStatus =
-  | 'idle'
-  | 'planning'
-  | 'reviewing'
-  | 'ready'
-  | 'running'
-  | 'paused'
-  | 'done'
-  | 'failed'
-  | 'aborted'
-  | 'interrupted';
+export type { HarnessProjectStatus } from '../../../src/types';
+import type { HarnessProjectStatus } from '../../../src/types';
 
 /**
  * Status apresentado ao usuario. Superset de HarnessProjectStatus com 3 valores

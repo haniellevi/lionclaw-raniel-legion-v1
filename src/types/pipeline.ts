@@ -1,10 +1,15 @@
 // ---- Pipeline Type ----
 
-export type PipelineType = 'development' | 'security' | 'feature' | 'architecture-review';
+export type PipelineType =
+  | 'development'
+  | 'development-v2'
+  | 'security'
+  | 'feature'
+  | 'architecture-review';
 
 // ---- Pipeline Phase Numbers ----
 
-export type PipelinePhaseNumber = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14;
+export type PipelinePhaseNumber = number;
 
 // ---- Security Pipeline Phase Number ----
 
@@ -109,13 +114,111 @@ export const ARCHITECTURE_REVIEW_PIPELINE_PHASES: PhaseDefinition[] = [
   { number: 3,  name: 'Diagnostico Arquitetural',  type: 'auto',         agentId: 'architecture-diagnostician',         abbreviation: 'Diag',   stage: 2, stageName: 'Evidence',  resetable: true  },
   { number: 4,  name: 'Entrevista de Decisao',     type: 'conversation', agentId: 'architecture-decision-interviewer',  abbreviation: 'Decide', stage: 3, stageName: 'Decision',  resetable: true  },
   { number: 5,  name: 'Spec Generation',           type: 'auto',         agentId: 'spec-builder',                       abbreviation: 'Spec',   stage: 4, stageName: 'Spec',      resetable: true  },
-  { number: 6,  name: 'Spec Validation',           type: 'conversation', agentId: 'spec-validator',                     abbreviation: 'Val',    stage: 4, stageName: 'Spec',      resetable: false },
-  { number: 7,  name: 'Spec Enricher',             type: 'conversation', agentId: 'spec-enricher',                      abbreviation: 'Enrich', stage: 4, stageName: 'Spec',      resetable: false },
+  { number: 6,  name: 'Spec Validation',           type: 'conversation', agentId: 'arch-spec-validator',                abbreviation: 'Val',    stage: 4, stageName: 'Spec',      resetable: false },
+  { number: 7,  name: 'Spec Enricher',             type: 'conversation', agentId: 'architecture-spec-enricher',         abbreviation: 'Enrich', stage: 4, stageName: 'Spec',      resetable: false },
   { number: 8,  name: 'Planner',                   type: 'auto',         agentId: 'harness-planner',                    abbreviation: 'Plan',   stage: 5, stageName: 'Execution', resetable: true  },
   { number: 9,  name: 'Sprint Validator',          type: 'conversation', agentId: 'sprint-validator',                   abbreviation: 'SVal',   stage: 5, stageName: 'Execution', resetable: true  },
   { number: 10, name: 'Coder',                     type: 'loop',         agentId: 'harness-coder',                      abbreviation: 'Code',   stage: 5, stageName: 'Execution', resetable: false },
   { number: 11, name: 'Evaluator',                 type: 'loop',         agentId: 'harness-evaluator',                  abbreviation: 'Eval',   stage: 5, stageName: 'Execution', resetable: false },
 ];
+
+// ---- DEVELOPMENT_V2_PIPELINE_PHASES const ----
+
+export const DEVELOPMENT_V2_PIPELINE_PHASES: PhaseDefinition[] = [
+  { number: 1,  name: 'Discovery',            type: 'conversation', agentId: 'discovery-agent',   abbreviation: 'Disc',   stage: 1, stageName: 'Discovery',  resetable: true  },
+  { number: 2,  name: 'User Stories',         type: 'auto',         agentId: 'prd-generator',     abbreviation: 'Story',  stage: 2, stageName: 'PRD',        resetable: true  },
+  { number: 3,  name: 'PRD Validator',        type: 'conversation', agentId: 'prd-validator',     abbreviation: 'Val',    stage: 2, stageName: 'PRD',        resetable: false },
+  { number: 4,  name: 'Design Plan',          type: 'auto',         agentId: 'design-plan',        abbreviation: 'DPlan', stage: 3, stageName: 'Design',     resetable: true  },
+  { number: 5,  name: 'Open Design Studio',   type: 'conversation', agentId: 'open-design-studio',abbreviation: 'ODS',    stage: 3, stageName: 'Design',     resetable: true  },
+  { number: 6,  name: 'Design Lock',          type: 'auto',         agentId: 'design-lock',       abbreviation: 'Lock',   stage: 3, stageName: 'Design',     resetable: false },
+  { number: 7,  name: 'PRD Completo',         type: 'auto',         agentId: 'pipe2-prd-completo',abbreviation: 'PRD+',   stage: 4, stageName: 'PRD+',       resetable: true  },
+  { number: 8,  name: 'Database',             type: 'conversation', agentId: 'tech-database',     abbreviation: 'DB',     stage: 5, stageName: 'Tech',       groupId: 'tech', groupLabel: 'TECH', resetable: false },
+  { number: 9,  name: 'Backend',              type: 'conversation', agentId: 'tech-backend',      abbreviation: 'BE',     stage: 5, stageName: 'Tech',       groupId: 'tech', groupLabel: 'TECH', resetable: false },
+  { number: 10, name: 'Frontend Tecnico',     type: 'conversation', agentId: 'pipe2-tech-frontend',abbreviation: 'FE',    stage: 5, stageName: 'Tech',       groupId: 'tech', groupLabel: 'TECH', resetable: false },
+  { number: 11, name: 'Security',             type: 'conversation', agentId: 'tech-security',     abbreviation: 'SEC',    stage: 5, stageName: 'Tech',       groupId: 'tech', groupLabel: 'TECH', resetable: false },
+  { number: 12, name: 'Spec Generation',      type: 'auto',         agentId: 'pipe2-spec-builder',abbreviation: 'Spec',   stage: 6, stageName: 'Spec',       resetable: true  },
+  { number: 13, name: 'Spec Enricher',        type: 'conversation', agentId: 'pipe2-spec-enricher',abbreviation: 'Enrich',stage: 6, stageName: 'Spec',       resetable: false },
+  { number: 14, name: 'Planner',              type: 'auto',         agentId: 'harness-planner',   abbreviation: 'Plan',   stage: 7, stageName: 'Execution',  resetable: true  },
+  { number: 15, name: 'Sprint Validator',     type: 'conversation', agentId: 'sprint-validator',  abbreviation: 'SVal',   stage: 7, stageName: 'Execution',  resetable: true  },
+  { number: 16, name: 'Coder',                type: 'loop',         agentId: 'harness-coder',     abbreviation: 'Code',   stage: 7, stageName: 'Execution',  resetable: false },
+  { number: 17, name: 'Evaluator',            type: 'loop',         agentId: 'harness-evaluator', abbreviation: 'Eval',    stage: 7, stageName: 'Execution',  resetable: false },
+];
+
+// ---- development-v2 derived sets ----
+
+export const DEVELOPMENT_V2_AUTO_PHASES = new Set([2, 4, 6, 7, 12, 14]);
+export const DEVELOPMENT_V2_LOOP_PHASES = new Set([16, 17]);
+export const DEVELOPMENT_V2_CONVERSATION_PHASES = new Set([1, 3, 5, 8, 9, 10, 11, 12, 13, 15]);
+
+/**
+ * Phases resetable before Design Lock (config.openDesign.locked !== true).
+ * Phase 4 (Design Plan) and phase 5 (Open Design Studio) are resetable before
+ * the Design Lock. After lock, both are excluded to protect the approved design.
+ */
+export const DEVELOPMENT_V2_RESETABLE_PHASES_BEFORE_LOCK = new Set([1, 2, 3, 4, 5]);
+
+/**
+ * Phases resetable after Design Lock (config.openDesign.locked === true).
+ */
+export const DEVELOPMENT_V2_RESETABLE_PHASES_AFTER_LOCK = new Set([7, 8, 9, 10, 11, 12, 13, 14, 15]);
+
+// ---- Runtime helpers ----
+
+/**
+ * Returns the phase definitions array for the given project.
+ */
+function getPhasesForProject(project: { pipelineType?: string }): readonly PhaseDefinition[] {
+  if (project.pipelineType === 'security') return SECURITY_PIPELINE_PHASES;
+  if (project.pipelineType === 'feature') return FEATURE_PIPELINE_PHASES;
+  if (project.pipelineType === 'architecture-review') return ARCHITECTURE_REVIEW_PIPELINE_PHASES;
+  if (project.pipelineType === 'development-v2') return DEVELOPMENT_V2_PIPELINE_PHASES;
+  return PIPELINE_PHASES;
+}
+
+/**
+ * Returns true if `phase` is a valid phase number for the given project's pipeline type.
+ */
+export function isValidPhaseForProject(project: { pipelineType?: string }, phase: number): boolean {
+  return getPhasesForProject(project).some((p) => p.number === phase);
+}
+
+/**
+ * Resolve o numero de fase de um agentId dentro de um pipelineType.
+ * Fonte unica DINAMICA: deriva das tabelas de fases em vez de numeros magicos,
+ * entao renumeracoes (ex: dev-v2 +1 do Design Plan) sao tratadas automaticamente.
+ */
+export function getPhaseNumberForAgent(
+  pipelineType: string | undefined,
+  agentId: string,
+): number | undefined {
+  return getPhasesForProject({ pipelineType }).find((p) => p.agentId === agentId)?.number;
+}
+
+/** True se `phase` e a fase do Coder (harness-coder) do pipelineType. */
+export function isCoderPhaseForProject(pipelineType: string | undefined, phase: number | null): boolean {
+  return phase !== null && phase === getPhaseNumberForAgent(pipelineType, 'harness-coder');
+}
+
+/** True se `phase` e a fase do Evaluator (harness-evaluator) do pipelineType. */
+export function isEvaluatorPhaseForProject(pipelineType: string | undefined, phase: number | null): boolean {
+  return phase !== null && phase === getPhaseNumberForAgent(pipelineType, 'harness-evaluator');
+}
+
+// ---- Development V2 Sprint Metadata ----
+
+/**
+ * Metadata attached to each sprint entry in `sprints<id>.json` when the
+ * pipeline type is `development-v2`. Captures UI-touching information so the
+ * Harness Coder can read the correct design artifact before implementing.
+ *
+ * Per SPEC L946-974.
+ */
+export interface DevelopmentV2SprintMetadata {
+  touchesUI: boolean;
+  affectedScreenIds: string[];
+  affectedComponentIds: string[];
+  designArtifactPath?: string;
+}
 
 // ---- Security Agent Status ----
 
@@ -187,7 +290,7 @@ export interface PipelineProject {
   currentPhase: PipelinePhaseNumber | null;
   /**
    * Whether the pipeline is currently awaiting user input. Derived server-side
-   * in `pipeline:get-project` for conversation phases (1, 3, 5-10, 12) so that
+   * in `pipeline:get-project` for conversation phases so that
    * the frontend can rehydrate the "Aprovar" button state after a main-process
    * restart (see BUG-19).
    */
@@ -402,6 +505,12 @@ export interface PipelinePhaseMetrics {
   completedAt: string | null;
   metadata: Record<string, unknown>;
   createdAt: string;
+  /**
+   * SPEC-005 Sprint 4: count of times this phase ran with unknown cost
+   * (provider did not report usage or has no pricing entry).
+   * Added in DB migration vNN-unknown-cost-tracking.ts.
+   */
+  unknownCostCount?: number;
 }
 
 export interface RoundDetail {
@@ -474,7 +583,7 @@ export interface PipelineAuditAgentProgressEvent {
   findingsCount?: number;
   model?: string | null;
   agentName?: string;
-  runtime?: 'cloud' | 'local' | 'external' | 'codex' | null;
+  runtime?: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | null;
 }
 
 // ---- Audit Agent State (multi-panel security audit) ----
@@ -484,7 +593,7 @@ export interface AuditAgentState {
   slug: string;
   name: string;
   model: string | null;
-  runtime?: 'cloud' | 'local' | 'external' | 'codex' | null;
+  runtime?: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | null;
   status: 'queued' | 'running' | 'completed' | 'failed';
   streamContent: string;
   toolCalls: Array<{ tool: string; input: unknown }>;

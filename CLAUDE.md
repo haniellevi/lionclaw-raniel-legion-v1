@@ -15,6 +15,7 @@ App Electron (main + renderer). Main process: orquestrador Node.js com Agent SDK
 | State management | Zustand |
 | Backend (main process) | Node.js + TypeScript |
 | AI engine principal | @anthropic-ai/claude-agent-sdk |
+| Claude-compat presets | Z.ai (GLM) e MiniMax TokenPlan (MiniMax-M2.7) consumidos via claude-compat-sdk (mesmo executor que Claude SDK oficial, com env override do endpoint) |
 | Runtimes alternativos | Codex CLI bridge, Ollama local, HTTP external |
 | Database | better-sqlite3 + sqlite-vec |
 | Embeddings | @anthropic-ai/sdk (Anthropic Embeddings API) |
@@ -286,11 +287,12 @@ Excecao DOCUMENTADA (D6): orchestrator usa `query()` direto e calcula custo loca
 
 #### Pipeline Engine (`pipeline-engine/index.ts`)
 
-Despacho por `pipelineType` (`security` | `feature` | `dev` | `architecture-review`):
+Despacho por `pipelineType` (`security` | `feature` | `dev` | `architecture-review` | `development-v2`):
 - security             -> `SECURITY_PIPELINE_PHASES` (11 fases, ver secao 5.5)
 - feature              -> `FEATURE_PIPELINE_PHASES` (14 fases)
 - dev                  -> `PIPELINE_PHASES` (variante dev, ver `src/types/pipeline.ts`)
 - architecture-review  -> `ARCHITECTURE_REVIEW_PIPELINE_PHASES` (11 fases, ver secao 5.5)
+- development-v2       -> `DEVELOPMENT_V2_PIPELINE_PHASES` (16 fases, ver secao 5.5)
 
 Cada fase chama `executeAgent` do `agent-runtime/`. Conversational phases pausam aguardando input do usuario (status `awaiting-user`); auto phases rodam ate concluir.
 
@@ -445,6 +447,33 @@ com `manifest.json` + Map/Candidates/Diagnosis/Decisions em MD+JSON, SPEC em MD,
 Fase 2 approve usa payload `{ selectedCandidateId }` no canal `pipeline:approve`. Fase 4 gate
 exige >=1 secao `## DN` no decisions.md (regex check). Fase 5 reusa SPEC_BUILDER_ID com briefing
 arquitetural injetado no user message (mesmo pattern do security pipeline).
+
+#### Development V2 (`DEVELOPMENT_V2_PIPELINE_PHASES`, em `src/types/pipeline.ts`)
+
+Pipeline `development-v2` — 16 fases com Open Design integrado. Identificadores: `pipelineDocsId` (sufixo de artefatos de texto), `runId` (`YYYYMMDD_HHmmss-<hex6>`, gerado na criacao), `designRevisionId` (gerado pelo escape hatch destrutivo, formato `rev-<ts>-<hex6>`). Artefatos em `<projectPath>/.lionclaw/pipelines/development-v2/<runId>/`.
+
+| # | Nome                 | Tipo         | Agente                  |
+|---|----------------------|--------------|-------------------------|
+| 1 | Discovery            | conversation | discovery-agent         |
+| 2 | User Stories         | auto         | prd-generator           |
+| 3 | PRD Validator        | conversation | prd-validator           |
+| 4 | Open Design Studio   | conversation | open-design-studio      |
+| 5 | Design Lock          | auto         | design-lock             |
+| 6 | PRD Completo         | auto         | pipe2-prd-completo      |
+| 7 | Database             | conversation | tech-database           |
+| 8 | Backend              | conversation | tech-backend            |
+| 9 | Frontend Tecnico     | conversation | pipe2-tech-frontend     |
+|10 | Security             | conversation | tech-security           |
+|11 | Spec Generation      | auto         | pipe2-spec-builder      |
+|12 | Spec Enricher        | conversation | pipe2-spec-enricher     |
+|13 | Planner              | auto         | harness-planner         |
+|14 | Sprint Validator     | conversation | sprint-validator        |
+|15 | Coder                | loop         | harness-coder           |
+|16 | Evaluator            | loop         | harness-evaluator       |
+
+Reset antes do lock (locked=false): fases 1-4 resetaveis. Reset apos lock (locked=true): fases 6-14 resetaveis; fase 4 bloqueada. Fases 15/16 nunca resetaveis.
+
+Open Design (fases 4-5): sidecar local (`OPEN_DESIGN_ROOT`), 16 IPC channels `open-design:*` (12 lifecycle + 3 view bridge + 1 destructive-unlock). Lock produz `manifest.json`, `design-contract.json`, `artifact/index.html` e `design-brief.md` em `<runDir>/open-design/snapshots/latest/`. Sprint metadata para sprints de UI: `DevelopmentV2SprintMetadata { touchesUI, affectedScreenIds, affectedComponentIds, designArtifactPath }`.
 
 #### Harness standalone
 
@@ -648,3 +677,5 @@ Owner string convencional: `'pipeline-engine'`, `'harness-engine'`, `'enrich'`, 
 - NAO persistir streams individuais dos 7 agentes da fase 2 do security pipeline - revisita mostra so o consolidado
 - NAO escrever fora de `<runDir>/` durante fases pre-SPEC (1-4) do architecture-review (mapper/triage/diagnostician/interviewer escrevem APENAS em `.lionclaw/pipelines/architecture-review/<runId>/`)
 - NAO criar agentes novos para SPEC builder/validator/enricher do architecture-review - reusa os existentes via briefing no user message do handler (R6 ADR)
+- NAO renderizar artifact HTML do Open Design com `sandbox="allow-scripts allow-same-origin"` — usar APENAS `sandbox="allow-scripts"` sem `allow-same-origin`, com `srcdoc` ou Blob URL. HTML gerado por modelo e conteudo nao confiavel; `allow-same-origin` daria acesso ao DOM do renderer (SPEC L1610-1614, secao 16.5).
+- NAO copiar o diretorio `.od/projects/<id>/` completo no snapshot do design lock — apenas `artifact/index.html`, `design-contract.json`, `design-brief.md` e `manifest.json` sao capturados. O diretorio `.od/projects/` pertence ao sidecar Open Design e nao deve ser incluido em artefatos do pipeline.

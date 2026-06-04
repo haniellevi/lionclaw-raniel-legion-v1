@@ -12,6 +12,27 @@ import { applyMigrationV54 } from './db-migrations/v54-triage-meta-exclusions';
 import { applyMigrationV55 } from './db-migrations/v55-architecture-mapper-layers';
 import { applyMigrationV56 } from './db-migrations/v56-interviewer-strict-format';
 import { applyMigrationV57 } from './db-migrations/v57-drop-token-usage';
+import { applyMigrationV58 } from './db-migrations/v58-development-v2-base';
+import { applyMigrationV59 } from './db-migrations/v59-pipe2-prompts';
+import { applyMigrationV60 } from './db-migrations/v60-fix-model-aliases';
+import { applyMigrationV61 } from './db-migrations/v61-strip-open-design-root';
+import { applyMigrationV62 } from './db-migrations/v62-mcp-visibility';
+import { applyMigrationV63 } from './db-migrations/v63-orchestrator-settings';
+import { applyMigrationV64 } from './db-migrations/v64-zai-agent-runtime';
+import { applyMigrationV65 } from './db-migrations/v65-drop-theme-setting';
+import { applyMigrationV66 } from './db-migrations/v66-lion-session-summaries';
+import { applyMigrationV67 } from './db-migrations/v67-orchestrator-compaction-settings';
+import { applyMigrationV68 } from './db-migrations/v68-orchestrator-compaction-trigger-settings';
+import { applyMigrationV69 } from './db-migrations/v69-voice-transcription-model';
+import { applyMigrationV70 } from './db-migrations/v70-vertex-orchestrator-settings';
+import { applyMigrationV71 } from './db-migrations/v71-minimax-token-plan';
+import { applyMigrationV72 } from './db-migrations/v72-unknown-cost-tracking';
+import { applyMigrationV73 } from './db-migrations/v73-minimax-tp-agent-runtime';
+import { applyMigrationV74 } from './db-migrations/v74-dreaming-state';
+import { applyMigrationV75 } from './db-migrations/v75-seed-agents-maxturns-80';
+import { applyMigrationV76 } from './db-migrations/v76-library-agent-squads';
+import { applyMigrationV77 } from './db-migrations/v77-pipe2-spec-validator-status';
+import { applyMigrationV78 } from './db-migrations/v78-arch-spec-validator';
 import type {
   ChatMessage,
   ChatSession,
@@ -477,6 +498,136 @@ function runMigrations(): void {
     db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(57);
     logger.info('Applied migration v57 - drop token_usage table (UsagePage replaced by CodeBurn embed)');
   }
+
+  if (currentVersion < 58) {
+    applyMigrationV58(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(58);
+    logger.info('Applied migration v58 - development-v2 pipeline base: seed pipe2-* agents');
+  }
+
+  if (currentVersion < 59) {
+    applyMigrationV59(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(59);
+    logger.info('Applied migration v59 - pipe2-* prompts final (Sprint 6)');
+  }
+
+  if (currentVersion < 60) {
+    applyMigrationV60(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(60);
+    logger.info('Applied migration v60 - fix model aliases (opus/sonnet/haiku -> explicit IDs)');
+  }
+
+  if (currentVersion < 61) {
+    applyMigrationV61(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(61);
+    logger.info('Applied migration v61 - strip harness_projects.config.openDesign.openDesignRoot (Open Design vendor Sprint 1)');
+  }
+
+  if (currentVersion < 62) {
+    applyMigrationV62(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(62);
+    logger.info('Applied migration v62 - add mcp_servers.visible_to column (SPEC-001 Sprint 2)');
+  }
+
+  if (currentVersion < 63) {
+    applyMigrationV63(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(63);
+    logger.info('Applied migration v63 - seed orchestrator_* defaults in settings (SPEC-001 Sprint 2)');
+  }
+
+  if (currentVersion < 64) {
+    db.pragma('foreign_keys = OFF');
+    applyMigrationV64(db);
+    db.pragma('foreign_keys = ON');
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(64);
+    logger.info('Applied migration v64 - add zai runtime to agents');
+  }
+
+  if (currentVersion < 65) {
+    applyMigrationV65(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(65);
+    logger.info('Applied migration v65 - drop dead theme setting row');
+  }
+
+  if (currentVersion < 66) {
+    applyMigrationV66(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(66);
+    logger.info('Applied migration v66 - create lion_session_summaries for compaction cache');
+  }
+
+  if (currentVersion < 67) {
+    applyMigrationV67(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(67);
+    logger.info('Applied migration v67 - seed orchestrator_compaction_* defaults in settings');
+  }
+
+  if (currentVersion < 68) {
+    applyMigrationV68(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(68);
+    logger.info('Applied migration v68 - seed Lion-SDK compaction trigger settings');
+  }
+
+  if (currentVersion < 69) {
+    applyMigrationV69(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(69);
+    logger.info('Applied migration v69 - seed voice transcription model setting');
+  }
+
+  if (currentVersion < 70) {
+    applyMigrationV70(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(70);
+    logger.info('Applied migration v70 - seed orchestrator_vertex_* defaults in settings');
+  }
+
+  if (currentVersion < 71) {
+    applyMigrationV71(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(71);
+    logger.info('Applied migration v71 - seed orchestrator_minimax_api_key_ref default in settings');
+  }
+
+  if (currentVersion < 72) {
+    applyMigrationV72(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(72);
+    logger.info('Applied migration v72 - add unknown_cost_count tracking columns');
+  }
+
+  if (currentVersion < 73) {
+    db.pragma('foreign_keys = OFF');
+    applyMigrationV73(db);
+    db.pragma('foreign_keys = ON');
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(73);
+    logger.info('Applied migration v73 - add minimax-tp runtime to agents (SPEC-006)');
+  }
+
+  if (currentVersion < 74) {
+    applyMigrationV74(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(74);
+    logger.info('Applied migration v74: dreaming_state table + 3 settings');
+  }
+
+  if (currentVersion < 75) {
+    applyMigrationV75(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(75);
+    logger.info('Applied migration v75: seed agents maxTurns -> 80');
+  }
+
+  if (currentVersion < 76) {
+    applyMigrationV76(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(76);
+    logger.info('Applied migration v76: library agent squads (categorias)');
+  }
+
+  if (currentVersion < 77) {
+    applyMigrationV77(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(77);
+    logger.info('Applied migration v77: pipe2-spec-validator status header + spec-validation.md');
+  }
+
+  if (currentVersion < 78) {
+    applyMigrationV78(db);
+    db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(78);
+    logger.info('Applied migration v78: seed arch-spec-validator (fase 6 architecture-review)');
+  }
 }
 
 function fixVecTableIfNeeded(): void {
@@ -555,7 +706,8 @@ const MIGRATION_V21 = `
     verdict TEXT CHECK (verdict IN ('pass', 'fail')),
     feedback_summary TEXT,
     started_at TEXT NOT NULL DEFAULT (datetime('now')),
-    completed_at TEXT
+    completed_at TEXT,
+    unknown_cost_count INTEGER NOT NULL DEFAULT 0
   );
 
   CREATE INDEX IF NOT EXISTS idx_harness_rounds_sprint ON harness_rounds(sprint_id);
@@ -1235,7 +1387,7 @@ const MIGRATION_V43 = `
     name TEXT NOT NULL,
     description TEXT DEFAULT '',
     system_prompt TEXT DEFAULT '',
-    model TEXT DEFAULT 'sonnet',
+    model TEXT DEFAULT 'claude-sonnet-4-6',
     allowed_tools TEXT DEFAULT '[]',
     mcp_servers TEXT DEFAULT '[]',
     is_active INTEGER DEFAULT 1,
@@ -1303,7 +1455,7 @@ const MIGRATION_V47 = `
     name TEXT NOT NULL,
     description TEXT DEFAULT '',
     system_prompt TEXT DEFAULT '',
-    model TEXT DEFAULT 'sonnet',
+    model TEXT DEFAULT 'claude-sonnet-4-6',
     allowed_tools TEXT DEFAULT '[]',
     mcp_servers TEXT DEFAULT '[]',
     is_active INTEGER DEFAULT 1,
@@ -1907,7 +2059,7 @@ const MIGRATION_V1 = `
     name TEXT NOT NULL,
     description TEXT NOT NULL,
     system_prompt TEXT NOT NULL,
-    model TEXT DEFAULT 'sonnet',
+    model TEXT DEFAULT 'claude-sonnet-4-6',
     allowed_tools TEXT DEFAULT '[]',
     mcp_servers TEXT DEFAULT '[]',
     is_active INTEGER DEFAULT 1,
@@ -2181,7 +2333,31 @@ export function insertAgent(agent: Omit<AgentConfig, 'sortOrder'> & { sortOrder?
   return getAgent(agent.id)!;
 }
 
-export function updateAgent(id: string, updates: Partial<AgentConfig>): AgentConfig {
+/**
+ * Patch aceito pelo updateAgent. Mesmo shape que `Partial<AgentConfig>`, EXCETO
+ * que os 3 configs de runtime (`localConfig`, `externalConfig`, `codexConfig`)
+ * aceitam tambem `null` — que vira NULL no SQL e LIMPA a coluna no DB.
+ *
+ * Por que existe: o motor `agent-sync` precisa zerar os 2 configs nao-correspondentes
+ * ao runtime alvo quando troca um agent entre runtimes (ex: agent que era `external`
+ * vira `codex` deve ter `external_config = NULL` para nao deixar credencial fantasma).
+ *
+ * Direcao de dependencia (Decisao-2.G): o tipo vive no proprio `db.ts` ao lado de
+ * `updateAgent` que ele tipa. `agent-sync.ts` importa daqui. NUNCA alargar
+ * `Partial<AgentConfig>` globalmente — isso vazaria null pra todos os callers de
+ * `updateAgent` (renderer/preload incluso).
+ *
+ * `Partial<AgentConfig>` permanece estruturalmente assignable para `AgentUpdatePatch`,
+ * entao callers existentes que mandam `Partial<AgentConfig>` continuam tipando OK.
+ */
+export type AgentUpdatePatch =
+  Omit<Partial<AgentConfig>, 'localConfig' | 'externalConfig' | 'codexConfig'> & {
+    localConfig?: AgentConfig['localConfig'] | null;
+    externalConfig?: AgentConfig['externalConfig'] | null;
+    codexConfig?: AgentConfig['codexConfig'] | null;
+  };
+
+export function updateAgent(id: string, updates: AgentUpdatePatch): AgentConfig {
   const fields: string[] = [];
   const values: unknown[] = [];
 
@@ -2199,9 +2375,19 @@ export function updateAgent(id: string, updates: Partial<AgentConfig>): AgentCon
   if (updates.maxTurns !== undefined) { fields.push('max_turns = ?'); values.push(updates.maxTurns); }
   if (updates.skills !== undefined) { fields.push('skills = ?'); values.push(JSON.stringify(updates.skills)); }
   if (updates.runtime !== undefined) { fields.push('runtime = ?'); values.push(updates.runtime); }
-  if (updates.localConfig !== undefined) { fields.push('local_config = ?'); values.push(JSON.stringify(updates.localConfig)); }
-  if (updates.externalConfig !== undefined) { fields.push('external_config = ?'); values.push(JSON.stringify(updates.externalConfig)); }
-  if (updates.codexConfig !== undefined) { fields.push('codex_config = ?'); values.push(updates.codexConfig ? JSON.stringify(updates.codexConfig) : null); }
+  // `null` explicito -> NULL SQL (limpa a coluna). `undefined` -> ignora o campo.
+  if (updates.localConfig !== undefined) {
+    fields.push('local_config = ?');
+    values.push(updates.localConfig === null ? null : JSON.stringify(updates.localConfig));
+  }
+  if (updates.externalConfig !== undefined) {
+    fields.push('external_config = ?');
+    values.push(updates.externalConfig === null ? null : JSON.stringify(updates.externalConfig));
+  }
+  if (updates.codexConfig !== undefined) {
+    fields.push('codex_config = ?');
+    values.push(updates.codexConfig === null ? null : JSON.stringify(updates.codexConfig));
+  }
   if (updates.localMode !== undefined) { fields.push('local_mode = ?'); values.push(updates.localMode); }
   if (updates.maxToolRounds !== undefined) { fields.push('max_tool_rounds = ?'); values.push(updates.maxToolRounds); }
   if (updates.squad !== undefined) { fields.push('squad = ?'); values.push(updates.squad); }
@@ -2315,6 +2501,30 @@ export function setSetting(key: string, value: string): void {
     INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
   `).run(key, value);
+}
+
+// ---- Permission bypass ----
+//
+// Controla a camada de CONFIRMACAO de acoes destrutivas (o popup ConfirmDialog).
+// Quando ligado (default), o permission-guard auto-aprova tudo que normalmente
+// exigiria confirmacao (Bash destrutivo, escrita em arquivo sensivel, MCP
+// destrutivo). Quando desligado, essas acoes pedem confirmacao via popup.
+//
+// Fonte unica de verdade, lida em runtime pelo guard compartilhado por
+// claude-sdk, claude-compat-sdk e lion-sdk. NAO afeta o bloqueio de git
+// (regra de produto independente) nem os pipelines/harness/security (que
+// usam PERM_BYPASS_NO_GUARD e nao passam pelo guard).
+//
+// Default = true: e a preferencia do usuario (bypass total). Ausencia da
+// chave = ligado.
+const PERMISSION_BYPASS_KEY = 'permission:bypass';
+
+export function getPermissionBypass(): boolean {
+  return getSetting(PERMISSION_BYPASS_KEY) !== 'false';
+}
+
+export function setPermissionBypass(enabled: boolean): void {
+  setSetting(PERMISSION_BYPASS_KEY, enabled ? 'true' : 'false');
 }
 
 // ---- Auth ----
@@ -2523,7 +2733,7 @@ export function seedDefaultAgents(): void {
       name: 'Coder',
       description: 'Especialista em codigo, debugging, arquitetura de software',
       systemPrompt: 'Voce e o Coder, um engenheiro de software senior. Escreva codigo limpo, testavel e bem documentado. Use TypeScript por padrao. Siga SOLID principles.',
-      model: 'sonnet',
+      model: 'claude-sonnet-4-6',
       allowedTools: ['Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep', 'WebSearch'],
       mcpServers: [],
       isActive: true,
@@ -2537,7 +2747,7 @@ export function seedDefaultAgents(): void {
       name: 'Researcher',
       description: 'Pesquisa web, analise de documentos, sintese de informacao',
       systemPrompt: 'Voce e o Researcher, especialista em pesquisa e analise. Busque informacoes na web, analise documentos e sintetize insights claros e acionaveis.',
-      model: 'sonnet',
+      model: 'claude-sonnet-4-6',
       allowedTools: ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch'],
       mcpServers: [],
       isActive: true,
@@ -2551,7 +2761,7 @@ export function seedDefaultAgents(): void {
       name: 'Writer',
       description: 'Redacao, emails, documentos, conteudo',
       systemPrompt: 'Voce e o Writer, especialista em comunicacao escrita. Redija textos claros, persuasivos e adaptados ao publico-alvo. Tom informal e direto em portugues brasileiro.',
-      model: 'sonnet',
+      model: 'claude-sonnet-4-6',
       allowedTools: ['Read', 'Write', 'Edit', 'WebSearch'],
       mcpServers: [],
       isActive: true,
@@ -2565,7 +2775,7 @@ export function seedDefaultAgents(): void {
       name: 'Ops',
       description: 'Automacao, scripts, gestao de arquivos, sistema',
       systemPrompt: 'Voce e o Ops, especialista em operacoes e automacao. Execute tarefas no sistema, gerencie arquivos, crie scripts de automacao. Sempre confirme antes de acoes destrutivas.',
-      model: 'sonnet',
+      model: 'claude-sonnet-4-6',
       allowedTools: ['Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep'],
       mcpServers: [],
       isActive: true,
@@ -3340,6 +3550,7 @@ function mapHarnessProject(row: Record<string, unknown>): HarnessProject {
     plannerCacheTokens: (row['planner_cache_tokens'] as number) ?? 0,
     plannerCostUsd: (row['planner_cost_usd'] as number) ?? 0,
     plannerDurationMs: (row['planner_duration_ms'] as number) ?? 0,
+    plannerUnknownCostCount: (row['planner_unknown_cost_count'] as number) ?? 0,
     createdAt: row['created_at'] as string,
     updatedAt: row['updated_at'] as string,
     discoveryNotesPath: row['discovery_notes_path'] as string | undefined,
@@ -3432,6 +3643,11 @@ export function updateHarnessProject(id: string, updates: Partial<{
   plannerCostUsd: number;
   plannerDurationMs: number;
   pipelineDocsId: string | null;
+  /**
+   * SPEC-005 Sprint 2: set to 1 when the planner result had costStatus === 'unknown'.
+   * Idempotent on re-runs (SET, not increment).
+   */
+  plannerUnknownCostCount: number;
 }>): HarnessProject {
   const fields: string[] = [];
   const values: unknown[] = [];
@@ -3452,6 +3668,7 @@ export function updateHarnessProject(id: string, updates: Partial<{
   if (updates.plannerCostUsd !== undefined)      { fields.push('planner_cost_usd = ?');      values.push(updates.plannerCostUsd); }
   if (updates.plannerDurationMs !== undefined)   { fields.push('planner_duration_ms = ?');   values.push(updates.plannerDurationMs); }
   if (updates.pipelineDocsId !== undefined)      { fields.push('pipeline_docs_id = ?');      values.push(updates.pipelineDocsId); }
+  if (updates.plannerUnknownCostCount !== undefined) { fields.push('planner_unknown_cost_count = ?'); values.push(updates.plannerUnknownCostCount); }
 
   if (fields.length > 0) {
     fields.push(`updated_at = datetime('now')`);
@@ -3620,6 +3837,7 @@ function mapHarnessRound(row: Record<string, unknown>): HarnessRound {
     modelUsed: (row['model_used'] as string | null) ?? null,
     metadata: row['metadata'] ? (JSON.parse(row['metadata'] as string) as Record<string, unknown>) : {},
     codexPatchFailures: (row['codex_patch_failures'] as number) ?? 0,
+    unknownCostCount: (row['unknown_cost_count'] as number) ?? 0,
   };
 }
 
@@ -3628,7 +3846,7 @@ export function insertHarnessRound(data: {
   roundNumber: number;
   coderSessionId?: string;
   costSource?: CostSource | null;
-  runtimeUsed?: 'cloud' | 'local' | 'external' | null;
+  runtimeUsed?: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | null;
   providerUsed?: string | null;
   modelUsed?: string | null;
 }): HarnessRound {
@@ -3669,11 +3887,16 @@ export function updateHarnessRound(id: string, updates: Partial<{
   feedbackSummary: string | null;
   completedAt: string | null;
   costSource: CostSource | null;
-  runtimeUsed: 'cloud' | 'local' | 'external' | null;
+  runtimeUsed: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | null;
   providerUsed: string | null;
   modelUsed: string | null;
   metadata: Record<string, unknown>;
   codexPatchFailures: number;
+  /**
+   * SPEC-005 Sprint 2: set to 1 when either coder or evaluator had costStatus === 'unknown'.
+   * Caller responsibility to pass 1 when applicable.
+   */
+  unknownCostCount: number;
 }>): HarnessRound {
   const fields: string[] = [];
   const values: unknown[] = [];
@@ -3703,6 +3926,7 @@ export function updateHarnessRound(id: string, updates: Partial<{
   if (updates.modelUsed !== undefined)           { fields.push('model_used = ?');            values.push(updates.modelUsed); }
   if (updates.metadata !== undefined)            { fields.push('metadata = ?');              values.push(JSON.stringify(updates.metadata)); }
   if (updates.codexPatchFailures !== undefined)  { fields.push('codex_patch_failures = ?');  values.push(updates.codexPatchFailures); }
+  if (updates.unknownCostCount !== undefined)    { fields.push('unknown_cost_count = ?');    values.push(updates.unknownCostCount); }
 
   if (fields.length > 0) {
     values.push(id);
@@ -3744,16 +3968,16 @@ export function getRoundDetailsForSprint(projectId: string, sprintIndex: number)
   ).all(sprintRow.id) as Record<string, unknown>[];
 
   // Fallback: read coder/evaluator model from pipeline_phase_metrics if rounds don't have it.
-  // Phases 10 or 13 = Coder; 11 or 14 = Evaluator.
+  // 10/11 = security + architecture-review, 13/14 = development/feature, 16/17 = development-v2.
   const coderPhaseRow = db.prepare(
     `SELECT model FROM pipeline_phase_metrics
-     WHERE project_id = ? AND sprint_index = ? AND phase_number IN (10, 13)
+     WHERE project_id = ? AND sprint_index = ? AND phase_number IN (10, 13, 16)
      LIMIT 1`,
   ).get(projectId, sprintIndex) as { model: string | null } | undefined;
 
   const evalPhaseRow = db.prepare(
     `SELECT model FROM pipeline_phase_metrics
-     WHERE project_id = ? AND sprint_index = ? AND phase_number IN (11, 14)
+     WHERE project_id = ? AND sprint_index = ? AND phase_number IN (11, 14, 17)
      LIMIT 1`,
   ).get(projectId, sprintIndex) as { model: string | null } | undefined;
 
@@ -4195,8 +4419,11 @@ export interface AuditAgentRow {
   costUsd: number;
   durationMs: number;
   model: string | null;
+  runtime: string | null;
   startedAt?: string | null;
   completedAt?: string | null;
+  filesAnalyzed: number;
+  additionalFilesAfterStart: number;
   toolCallsCount: number;
 }
 
@@ -4205,12 +4432,13 @@ export function getAuditAgentsState(projectId: string): AuditAgentRow[] {
   if (statuses.length === 0) return [];
 
   const metricsRows = db.prepare(`
-    SELECT agent_id, model, cost_usd, duration_ms, tool_uses, started_at, completed_at, status, metadata
+    SELECT agent_id, model, runtime, cost_usd, duration_ms, tool_uses, started_at, completed_at, status, metadata
     FROM pipeline_phase_metrics
     WHERE project_id = ? AND phase_number = 2 AND agent_id IS NOT NULL
   `).all(projectId) as Array<{
     agent_id: string;
     model: string | null;
+    runtime: string | null;
     cost_usd: number;
     duration_ms: number;
     tool_uses: number;
@@ -4225,8 +4453,27 @@ export function getAuditAgentsState(projectId: string): AuditAgentRow[] {
     metricsByAgent.set(m.agent_id, m);
   }
 
+  const parseMetadata = (raw: string | null | undefined): Record<string, unknown> => {
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : {};
+    } catch {
+      return {};
+    }
+  };
+
+  const readNumber = (value: unknown): number | null => {
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  };
+
   return statuses.map((s) => {
     const m = metricsByAgent.get(s.agentId);
+    const metadata = parseMetadata(m?.metadata);
+    const filesAnalyzed = readNumber(metadata['filesAnalyzed']) ?? m?.tool_uses ?? 0;
+    const additionalFilesAfterStart = readNumber(metadata['additionalFilesAfterStart']) ?? 0;
     return {
       agentId: s.agentId,
       agentName: s.agentName,
@@ -4235,8 +4482,11 @@ export function getAuditAgentsState(projectId: string): AuditAgentRow[] {
       costUsd: m?.cost_usd ?? 0,
       durationMs: m?.duration_ms ?? 0,
       model: m?.model ?? null,
+      runtime: m?.runtime ?? null,
       startedAt: s.startedAt ?? m?.started_at ?? null,
       completedAt: s.completedAt ?? m?.completed_at ?? null,
+      filesAnalyzed,
+      additionalFilesAfterStart,
       toolCallsCount: m?.tool_uses ?? 0,
     };
   });
@@ -4493,6 +4743,137 @@ function mapPipelinePhaseMetrics(row: Record<string, unknown>): PipelinePhaseMet
   };
 }
 
+function isLegacyDevelopmentV2PhaseNumbering(
+  projectId: string,
+  phaseRows?: Array<Record<string, unknown>>,
+): boolean {
+  const project = db.prepare(
+    'SELECT pipeline_type FROM harness_projects WHERE id = ?',
+  ).get(projectId) as { pipeline_type: string } | undefined;
+  if (project?.pipeline_type !== 'development-v2') return false;
+
+  const rows = phaseRows ?? db.prepare(`
+    SELECT phase_number, phase_name
+    FROM pipeline_phase_metrics
+    WHERE project_id = ?
+  `).all(projectId) as Array<Record<string, unknown>>;
+
+  const hasOldDesignLock = rows.some(
+    (row) => row['phase_number'] === 5 && row['phase_name'] === 'Design Lock',
+  );
+  const hasNewDesignLock = rows.some(
+    (row) => row['phase_number'] === 6 && row['phase_name'] === 'Design Lock',
+  );
+  return hasOldDesignLock && !hasNewDesignLock;
+}
+
+function hasLegacyDevelopmentV2Phase4OpenDesign(
+  projectId: string,
+  phaseRows?: Array<Record<string, unknown>>,
+): boolean {
+  const project = db.prepare(
+    'SELECT pipeline_type FROM harness_projects WHERE id = ?',
+  ).get(projectId) as { pipeline_type: string } | undefined;
+  if (project?.pipeline_type !== 'development-v2') return false;
+
+  const rows = phaseRows ?? db.prepare(`
+    SELECT phase_number, phase_name
+    FROM pipeline_phase_metrics
+    WHERE project_id = ?
+  `).all(projectId) as Array<Record<string, unknown>>;
+
+  return rows.some(
+    (row) => row['phase_number'] === 4 && row['phase_name'] === 'Open Design Studio',
+  );
+}
+
+function remapLegacyDevelopmentV2MetricPhase(
+  metric: PipelinePhaseMetricsRow,
+  hasPhase4OpenDesign = false,
+): PipelinePhaseMetricsRow {
+  if (hasPhase4OpenDesign && metric.phaseNumber === 4) {
+    return {
+      ...metric,
+      phaseNumber: 5,
+    };
+  }
+  if (metric.phaseNumber < 5) return metric;
+  return {
+    ...metric,
+    phaseNumber: metric.phaseNumber + 1,
+  };
+}
+
+function getProjectPipelineType(projectId: string): string | undefined {
+  const project = db.prepare(
+    'SELECT pipeline_type FROM harness_projects WHERE id = ?',
+  ).get(projectId) as { pipeline_type: string } | undefined;
+  return project?.pipeline_type;
+}
+
+function resolveStoredPhaseForHistoryRead(projectId: string, phaseNumber: number): number {
+  if (!isLegacyDevelopmentV2PhaseNumbering(projectId)) return phaseNumber;
+  const hasPhase4OpenDesign = hasLegacyDevelopmentV2Phase4OpenDesign(projectId);
+  // Old development-v2 projects predate the explicit Open Design Studio phase.
+  // Stored phase 5 is Design Lock, so every persisted history phase after ODS is
+  // one behind the current UI numbering. Harness round messages were also
+  // historically hardcoded to 13/14, so map current Code/Eval directly there.
+  if (hasPhase4OpenDesign && phaseNumber === 5) return 4;
+  if (phaseNumber === 16) return 13;
+  if (phaseNumber === 17) return 14;
+  if (phaseNumber >= 6) return phaseNumber - 1;
+  return phaseNumber;
+}
+
+function resolveStoredPhaseCandidatesForHistoryRead(projectId: string, phaseNumber: number): number[] {
+  const projectType = getProjectPipelineType(projectId);
+  const storedPhase = resolveStoredPhaseForHistoryRead(projectId, phaseNumber);
+
+  if (projectType === 'architecture-review' || projectType === 'security') {
+    if (phaseNumber === 10) return Array.from(new Set([storedPhase, 13]));
+    if (phaseNumber === 11) return Array.from(new Set([storedPhase, 14]));
+  }
+
+  if (projectType === 'development-v2') {
+    if (phaseNumber === 16) return Array.from(new Set([storedPhase, 16, 13]));
+    if (phaseNumber === 17) return Array.from(new Set([storedPhase, 17, 14]));
+  }
+
+  return [storedPhase];
+}
+
+function isSprintLoopPhaseForProject(projectId: string, phaseNumber: number): boolean {
+  switch (getProjectPipelineType(projectId)) {
+    case 'security':
+    case 'architecture-review':
+      return phaseNumber === 10 || phaseNumber === 11;
+    case 'development-v2':
+      return phaseNumber === 16 || phaseNumber === 17;
+    case 'development':
+    case 'feature':
+    default:
+      return phaseNumber === 13 || phaseNumber === 14;
+  }
+}
+
+function getSprintMessagePhaseNumbersForProject(projectId: string): number[] {
+  switch (getProjectPipelineType(projectId)) {
+    case 'security':
+    case 'architecture-review':
+      // Current canonical loop phases plus historical HarnessEngine hardcoded
+      // phases from before pipeline-type-aware persistence.
+      return [10, 11, 13, 14];
+    case 'development-v2':
+      // Current canonical loop phases plus pre-fix hardcoded Coder/Evaluator
+      // messages used by legacy dev-v2 projects.
+      return [16, 17, 13, 14];
+    case 'development':
+    case 'feature':
+    default:
+      return [13, 14];
+  }
+}
+
 /**
  * Save or update a pipeline phase metrics row.
  * If a row for (projectId, phaseNumber, sprintIndex) already exists, it is replaced.
@@ -4520,15 +4901,41 @@ export function savePipelinePhaseMetrics(data: {
   completedAt?: string;
   metadata?: Record<string, unknown>;
   sprintIndex?: number;
+  /**
+   * SPEC-005 Sprint 2: increment when cost was unknown for this call.
+   * Accumulated via ON CONFLICT DO UPDATE (addition). Pass 1 when costStatus === 'unknown'.
+   */
+  unknownCostCount?: number;
 }): number {
   const sprintIdx = data.sprintIndex ?? -1;
+  const unknownCostIncrement = data.unknownCostCount ?? 0;
+
+  // SPEC-005 §11 + Sprint 2.2.6:
+  // Merge metadata with any pre-existing metadata for this (projectId, phaseNumber, sprintIndex)
+  // to avoid clobbering fields like sprintIndex, sprintName, round, maxRounds that earlier
+  // upserts wrote. The caller only passes what it knows; this function fuses the rest.
+  const existingRow = db.prepare(
+    `SELECT metadata FROM pipeline_phase_metrics
+     WHERE project_id = ? AND phase_number = ? AND sprint_index = ?`,
+  ).get(data.projectId, data.phaseNumber, sprintIdx) as { metadata?: string } | undefined;
+
+  const existingMeta: Record<string, unknown> = existingRow?.metadata
+    ? (() => {
+        try { return JSON.parse(existingRow.metadata) as Record<string, unknown>; } catch { return {}; }
+      })()
+    : {};
+  const mergedMeta: Record<string, unknown> = {
+    ...existingMeta,
+    ...(data.metadata ?? {}),
+  };
+
   const result = db.prepare(`
     INSERT INTO pipeline_phase_metrics
       (project_id, phase_number, sprint_index, phase_name, agent_id, status,
        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
        cost_usd, duration_ms, tool_uses, api_requests, messages_count,
-       model, runtime, started_at, completed_at, metadata)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       model, runtime, started_at, completed_at, metadata, unknown_cost_count)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(project_id, phase_number, sprint_index) DO UPDATE SET
       phase_name = excluded.phase_name,
       agent_id = excluded.agent_id,
@@ -4546,7 +4953,8 @@ export function savePipelinePhaseMetrics(data: {
       runtime = excluded.runtime,
       started_at = excluded.started_at,
       completed_at = excluded.completed_at,
-      metadata = excluded.metadata
+      metadata = excluded.metadata,
+      unknown_cost_count = pipeline_phase_metrics.unknown_cost_count + excluded.unknown_cost_count
   `).run(
     data.projectId,
     data.phaseNumber,
@@ -4567,7 +4975,8 @@ export function savePipelinePhaseMetrics(data: {
     data.runtime ?? null,
     data.startedAt ?? null,
     data.completedAt ?? null,
-    JSON.stringify(data.metadata ?? {}),
+    JSON.stringify(mergedMeta),
+    unknownCostIncrement,
   );
 
   return result.lastInsertRowid as number;
@@ -4602,8 +5011,10 @@ export function savePipelineMessage(data: {
 }
 
 /**
- * List all pipeline messages for a specific sprint (phases 13 and 14),
- * ordered by round_index ASC then created_at ASC.
+ * List all pipeline messages for a specific sprint, ordered by round_index ASC
+ * then created_at ASC. Different pipeline types use different loop phase pairs:
+ * 10/11 for security + architecture-review, 13/14 for development/feature, and
+ * 16/17 for development-v2.
  */
 export function listPipelineMessagesForSprint(
   projectId: string,
@@ -4619,12 +5030,14 @@ export function listPipelineMessagesForSprint(
   agentId: string | null;
   createdAt: string;
 }> {
+  const phaseNumbers = getSprintMessagePhaseNumbersForProject(projectId);
+  const placeholders = phaseNumbers.map(() => '?').join(', ');
   const rows = db.prepare(`
     SELECT id, phase_number, role, content, tool_calls, sprint_index, round_index, agent_id, created_at
     FROM pipeline_messages
-    WHERE project_id = ? AND sprint_index = ? AND phase_number IN (13, 14)
+    WHERE project_id = ? AND sprint_index = ? AND phase_number IN (${placeholders})
     ORDER BY round_index ASC, created_at ASC
-  `).all(projectId, sprintIndex) as Array<{
+  `).all(projectId, sprintIndex, ...phaseNumbers) as Array<{
     id: number;
     phase_number: number;
     role: string;
@@ -4668,22 +5081,22 @@ export function deletePipelinePhaseMetricsFromPhase(projectId: string, fromPhase
 }
 
 /**
- * Delete pipeline_messages for a specific sprint (phases 13 and 14 only).
+ * Delete pipeline_messages for a specific sprint across all pipeline loop phase pairs.
  */
 export function deletePipelineMessagesForSprint(projectId: string, sprintIndex: number): void {
   db.prepare(`
     DELETE FROM pipeline_messages
-    WHERE project_id = ? AND sprint_index = ? AND phase_number IN (13, 14)
+    WHERE project_id = ? AND sprint_index = ? AND phase_number IN (10, 11, 13, 14, 16, 17)
   `).run(projectId, sprintIndex);
 }
 
 /**
- * Delete pipeline_phase_metrics for a specific sprint (phases 13 and 14 only).
+ * Delete pipeline_phase_metrics for a specific sprint across all pipeline loop phase pairs.
  */
 export function deletePipelinePhaseMetricsForSprint(projectId: string, sprintIndex: number): void {
   db.prepare(`
     DELETE FROM pipeline_phase_metrics
-    WHERE project_id = ? AND sprint_index = ? AND phase_number IN (13, 14)
+    WHERE project_id = ? AND sprint_index = ? AND phase_number IN (10, 11, 13, 14, 16, 17)
   `).run(projectId, sprintIndex);
 }
 
@@ -4813,12 +5226,15 @@ export function getPipelinePhaseMessages(projectId: string, phaseNumber: number)
   content: string;
   toolCalls?: Array<{ tool: string; input: unknown }>;
 }> {
+  const storedPhaseNumbers = resolveStoredPhaseCandidatesForHistoryRead(projectId, phaseNumber);
+  const placeholders = storedPhaseNumbers.map(() => '?').join(', ');
+  const includeSprintMessages = isSprintLoopPhaseForProject(projectId, phaseNumber) ? 1 : 0;
   const rows = db.prepare(`
     SELECT role, content, tool_calls
     FROM pipeline_messages
-    WHERE project_id = ? AND phase_number = ?
+    WHERE project_id = ? AND phase_number IN (${placeholders}) AND (? = 1 OR sprint_index IS NULL)
     ORDER BY id ASC
-  `).all(projectId, phaseNumber) as Array<{ role: string; content: string; tool_calls: string | null }>;
+  `).all(projectId, ...storedPhaseNumbers, includeSprintMessages) as Array<{ role: string; content: string; tool_calls: string | null }>;
 
   // Merge consecutive same-role messages (fixes historical fragmented data from GAP-01)
   const merged: Array<{ role: 'user' | 'assistant'; content: string; toolCalls?: Array<{ tool: string; input: unknown }> }> = [];
@@ -4866,12 +5282,15 @@ export function getPipelinePhaseMessagesAsChatHistory(
   tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
   tool_call_id?: string;
 }> {
+  const storedPhaseNumbers = resolveStoredPhaseCandidatesForHistoryRead(projectId, phaseNumber);
+  const placeholders = storedPhaseNumbers.map(() => '?').join(', ');
+  const includeSprintMessages = isSprintLoopPhaseForProject(projectId, phaseNumber) ? 1 : 0;
   const rows = db.prepare(`
     SELECT id, role, content, tool_calls
     FROM pipeline_messages
-    WHERE project_id = ? AND phase_number = ?
+    WHERE project_id = ? AND phase_number IN (${placeholders}) AND (? = 1 OR sprint_index IS NULL)
     ORDER BY id ASC
-  `).all(projectId, phaseNumber) as Array<{ id: number; role: string; content: string; tool_calls: string | null }>;
+  `).all(projectId, ...storedPhaseNumbers, includeSprintMessages) as Array<{ id: number; role: string; content: string; tool_calls: string | null }>;
 
   const out: Array<{
     role: 'user' | 'assistant' | 'tool';
@@ -4941,7 +5360,15 @@ export function getPipelineMetrics(projectId: string): PipelineMetrics {
     ORDER BY phase_number ASC
   `).all(projectId) as Record<string, unknown>[];
 
-  const mappedPhases = phases.map(mapPipelinePhaseMetrics);
+  const legacyDevelopmentV2PhaseNumbers = isLegacyDevelopmentV2PhaseNumbering(projectId, phases);
+  const legacyDevelopmentV2Phase4OpenDesign = hasLegacyDevelopmentV2Phase4OpenDesign(projectId, phases);
+  const mappedPhases = phases
+    .map(mapPipelinePhaseMetrics)
+    .map((phase) => (
+      legacyDevelopmentV2PhaseNumbers
+        ? remapLegacyDevelopmentV2MetricPhase(phase, legacyDevelopmentV2Phase4OpenDesign)
+        : phase
+    ));
 
   const totalsRow = db.prepare(`
     SELECT
@@ -4968,9 +5395,17 @@ export function getPipelineMetrics(projectId: string): PipelineMetrics {
     WHERE project_id = ? AND runtime = 'local'
   `).get(projectId) as { local_cost: number };
 
-  // Sprint phases: dev pipeline uses 13/14, security pipeline uses 10/11.
+  // Sprint phases: security/architecture use 10/11, development/feature use
+  // 13/14, and development-v2 uses 16/17.
   const sprintPhases = mappedPhases.filter(
-    (p) => p.phaseNumber === 10 || p.phaseNumber === 11 || p.phaseNumber === 13 || p.phaseNumber === 14,
+    (p) => (
+      p.phaseNumber === 10 ||
+      p.phaseNumber === 11 ||
+      p.phaseNumber === 13 ||
+      p.phaseNumber === 14 ||
+      p.phaseNumber === 16 ||
+      p.phaseNumber === 17
+    ),
   );
 
   // Build agent_id -> display name map for all agents referenced in the metrics
@@ -5082,4 +5517,82 @@ export function systemHasActiveCodexAgents(): boolean {
     `SELECT COUNT(*) as c FROM agents WHERE runtime = 'codex' AND is_active = 1`
   ).get() as { c: number };
   return row.c > 0;
+}
+
+// ---- Dreaming State ----
+
+export interface DreamingState {
+  lastGateRunAt: number | null;
+  lastTurnRunAt: number | null;
+  turnCount: number;
+  totalTurnRuns: number;
+  totalTurnFailsafes: number;
+}
+
+export function getDreamingState(): DreamingState {
+  const row = db.prepare(
+    'SELECT last_gate_run_at, last_turn_run_at, turn_count, total_turn_runs, total_turn_failsafes FROM dreaming_state WHERE id = 1'
+  ).get() as {
+    last_gate_run_at: number | null;
+    last_turn_run_at: number | null;
+    turn_count: number;
+    total_turn_runs: number;
+    total_turn_failsafes: number;
+  } | undefined;
+  if (!row) {
+    // defensive: shouldn't happen — migration inserts row. Return defaults.
+    return { lastGateRunAt: null, lastTurnRunAt: null, turnCount: 0, totalTurnRuns: 0, totalTurnFailsafes: 0 };
+  }
+  return {
+    lastGateRunAt: row.last_gate_run_at,
+    lastTurnRunAt: row.last_turn_run_at,
+    turnCount: row.turn_count,
+    totalTurnRuns: row.total_turn_runs,
+    totalTurnFailsafes: row.total_turn_failsafes,
+  };
+}
+
+export function setLastGateRunAt(ms: number): void {
+  db.prepare('UPDATE dreaming_state SET last_gate_run_at = ? WHERE id = 1').run(ms);
+}
+
+export function setLastTurnRunAt(ms: number): void {
+  db.prepare('UPDATE dreaming_state SET last_turn_run_at = ? WHERE id = 1').run(ms);
+}
+
+/** Atomically increments turn_count by 1. Returns the new value. */
+export function incrementTurnCount(): number {
+  db.prepare('UPDATE dreaming_state SET turn_count = turn_count + 1 WHERE id = 1').run();
+  const row = db.prepare('SELECT turn_count FROM dreaming_state WHERE id = 1').get() as { turn_count: number };
+  return row.turn_count;
+}
+
+export function resetTurnCount(): void {
+  db.prepare('UPDATE dreaming_state SET turn_count = 0 WHERE id = 1').run();
+}
+
+export function incrementTotalTurnRuns(): void {
+  db.prepare('UPDATE dreaming_state SET total_turn_runs = total_turn_runs + 1 WHERE id = 1').run();
+}
+
+export function incrementTotalTurnFailsafes(): void {
+  db.prepare('UPDATE dreaming_state SET total_turn_failsafes = total_turn_failsafes + 1 WHERE id = 1').run();
+}
+
+/**
+ * Le `dreaming_turn_based_interval` da tabela `settings` aplicando clamp:
+ *  - int finito, min 10, max 500, default 20 em NaN/lixo/ausente.
+ *
+ * Defesa em profundidade: clamp na escrita (settings:update) cobre IPC normal,
+ * mas se DB tiver valor corrompido, o clamp na leitura garante que turn-based
+ * ainda funcione (parseInt('abc') === NaN faria trigger nunca disparar).
+ *
+ * IMPORTANTE: este helper NAO toca em `dreaming_state`. Ele apenas le um setting
+ * key-value. Esta em `db.ts` por conveniencia de import junto com os outros.
+ */
+export function getDreamingTurnInterval(): number {
+  const raw = getSetting('dreaming_turn_based_interval') || '20';
+  const parsed = parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return 20;
+  return Math.min(500, Math.max(10, parsed));
 }

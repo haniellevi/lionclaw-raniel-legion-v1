@@ -68,7 +68,7 @@ async function _runDiscovery(): Promise<void> {
     const q = query({
       prompt: 'List MCP servers',
       options: {
-        model: 'haiku',
+        model: 'claude-haiku-4-5-20251001',
         settingSources: ['project', 'user'],
         allowedTools: [],
         maxTurns: 1,

@@ -1,9 +1,9 @@
-import { app, BrowserWindow, shell, powerMonitor, ipcMain, protocol, net } from 'electron';
+import { app, BrowserWindow, Menu, shell, powerMonitor, ipcMain, protocol, net } from 'electron';
 import { pathToFileURL } from 'url';
 import fs from 'fs';
 import path from 'path';
 import { autoUpdater } from 'electron-updater';
-import { initDatabase, seedToolDefaults, getSetting } from './db';
+import { initDatabase, seedToolDefaults, getSetting, setSetting } from './db';
 import { ensureAllSeedAgents } from './seed-agents/ensure';
 import { registerIPCHandlers } from './ipc-handlers';
 import { startScheduler, stopScheduler } from './scheduler';
@@ -20,8 +20,18 @@ import { HarnessEngine } from './harness-engine';
 import { PipelineEngine } from './pipeline-engine';
 import { startIngestQueueWatcher, stopIngestQueueWatcher } from './graph-ingest';
 import { formatAppVersionLabel, getAppVersion } from './app-version';
+import { getOpenDesignConfig } from './open-design/config';
+import { startLocalIpcServer, stopLocalIpcServer, registerWindowProvider } from './local-ipc';
+import { syncCodexMcpConfig } from './codex-sdk/mcp-config-sync';
+import { restoreHiggsfieldSessionFromVault } from './higgsfield-auth';
+import { getRemoteSeedMcps } from './seed-mcps';
 
 const logger = createLogger('main');
+
+if (process.platform === 'linux' && process.env.LIONCLAW_ENABLE_HARDWARE_ACCELERATION !== '1') {
+  app.disableHardwareAcceleration();
+  app.commandLine.appendSwitch('disable-gpu');
+}
 
 // Prevent EPIPE and other uncaught errors from crashing the app with a dialog
 process.on('uncaughtException', (err) => {
@@ -54,6 +64,11 @@ let harnessEngine: HarnessEngine | null = null;
 let pipelineEngine: PipelineEngine | null = null;
 
 function createWindow(): void {
+  const preloadPath = path.join(__dirname, '../preload/index.js');
+  if (!fs.existsSync(preloadPath)) {
+    logger.error({ preloadPath }, 'Preload script not found before creating window');
+  }
+
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 800,
@@ -66,7 +81,7 @@ function createWindow(): void {
     backgroundColor: '#09090b',
     show: false,
     webPreferences: {
-      preload: path.join(__dirname, '../preload/index.js'),
+      preload: preloadPath,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
@@ -87,6 +102,10 @@ function createWindow(): void {
   mainWindow.webContents.on('console-message', (_event, level, message, line, sourceId) => {
     const levelStr = ['VERBOSE', 'INFO', 'WARNING', 'ERROR'][level] || 'LOG';
     logger.info({ levelStr, line, sourceId }, `[RENDERER] ${message}`);
+  });
+
+  mainWindow.webContents.on('preload-error', (_event, preloadPath, error) => {
+    logger.error({ preloadPath, error }, 'Preload script failed');
   });
 
   if (process.env.NODE_ENV === 'development') {
@@ -432,6 +451,59 @@ function copyDirectorySync(src: string, dest: string): void {
 }
 
 /**
+ * One-shot migration: inject YAML frontmatter into ~/.lionclaw/skills/dreaming/SKILL.md
+ * for machines that already had the skill installed without frontmatter.
+ *
+ * NON-FATAL by design — any IO failure is logged as a warning and boot continues.
+ * The setting flag is only set AFTER a successful write (or when no action is needed).
+ * Idempotent: if flag 'dreaming_frontmatter_migrated' is already 'true', returns early.
+ *
+ * MUST be called AFTER initDatabase() + seedToolDefaults() + ensureAllSeedAgents()
+ * because it relies on getSetting/setSetting (which require an initialized DB).
+ */
+function ensureDreamingSkillFrontmatter(): void {
+  try {
+    if (getSetting('dreaming_frontmatter_migrated') === 'true') return;
+
+    const userSkillPath = path.join(getLionClawHome(), 'skills', 'dreaming', 'SKILL.md');
+
+    if (!fs.existsSync(userSkillPath)) {
+      // Skill does not exist yet; nothing to migrate. Fresh installs get the
+      // bundled version (with frontmatter) via copyDefaultSkills() on first boot.
+      setSetting('dreaming_frontmatter_migrated', 'true');
+      return;
+    }
+
+    const content = fs.readFileSync(userSkillPath, 'utf-8');
+
+    if (content.startsWith('---')) {
+      // Frontmatter already present (recent installs or already migrated).
+      setSetting('dreaming_frontmatter_migrated', 'true');
+      return;
+    }
+
+    const frontmatter = [
+      '---',
+      'name: dreaming',
+      'description: Analisa conversas recentes, filtra memoria de trabalho e mantem MEMORY.md enxuto.',
+      'category: memory',
+      '---',
+      '',
+    ].join('\n');
+
+    // Flag is set ONLY after a successful write. If writeFileSync throws,
+    // the flag stays unset and the next boot will retry.
+    fs.writeFileSync(userSkillPath, frontmatter + content, 'utf-8');
+    setSetting('dreaming_frontmatter_migrated', 'true');
+    logger.info({ skill: 'dreaming' }, 'Injected frontmatter into existing skill');
+  } catch (err) {
+    // NON-FATAL: log and move on. Flag not set — next boot will retry.
+    // Boot MUST NOT break because of this migration.
+    logger.warn({ err }, 'ensureDreamingSkillFrontmatter failed; will retry on next boot');
+  }
+}
+
+/**
  * Generate CLAUDE.md dynamically from SOUL, RULES, USER, MEMORY.
  * This file is read automatically by the Claude Code SDK from the CWD.
  * Regenerated on every boot with current data.
@@ -672,6 +744,78 @@ function ensureBuiltinMCPServers(): void {
       logger.info({ id: srv.id, serverPath }, 'Built-in MCP server registered');
     }
   }
+
+  // Remote MCPs: HTTP/SSE servers proxied via `mcp-remote` (stdio<->HTTP bridge
+  // with OAuth handling). The bridge stores tokens in ~/.mcp-auth/, opens a
+  // browser on first activation, then runs silently on subsequent boots.
+  // Definicoes vivem em seed-mcps.ts (registry declarativo, fonte unica).
+  const remoteServers = getRemoteSeedMcps();
+
+  for (const srv of remoteServers) {
+    const command = srv.command;
+    const args = srv.args;
+    const envKeys = srv.envKeys;
+    const existingEntry = existing.find((s) => s.id === srv.id);
+    if (existingEntry) {
+      const shouldBeActive = srv.isActive === false ? existingEntry.isActive : true;
+      updateMCPServer(srv.id, { command, args, envKeys, isActive: shouldBeActive });
+      logger.info({ id: srv.id, command, args, envKeys, isActive: shouldBeActive }, 'Remote MCP server updated');
+    } else {
+      createMCPServer({
+        id: srv.id,
+        name: srv.name,
+        command,
+        args,
+        envKeys,
+        isActive: srv.isActive,
+      });
+      logger.info({ id: srv.id, command, args, envKeys }, 'Remote MCP server registered');
+    }
+  }
+
+  // SPEC-001 §11.6 helper MCPs (visible only to Codex SDK + Lion SDK surfaces).
+  // Dist layout differs from the standard built-ins: dist/<id>/src/index.js.
+  const helperServers = [
+    { id: 'lionclaw-agents', name: 'LionClaw Agents' },
+    { id: 'lionclaw-skills', name: 'LionClaw Skills' },
+    { id: 'lionclaw-user-question', name: 'LionClaw User Question' },
+  ];
+
+  for (const helper of helperServers) {
+    const candidates = [
+      path.join(__dirname, `../../mcp-servers/${helper.id}/dist/${helper.id}/src/index.js`),
+      path.join(app.getAppPath(), `mcp-servers/${helper.id}/dist/${helper.id}/src/index.js`),
+    ];
+    const serverPath = candidates.find((p) => fs.existsSync(p));
+
+    if (!serverPath) {
+      logger.warn({ id: helper.id, candidates }, 'Helper MCP server not found - skipping');
+      continue;
+    }
+
+    const existingEntry = existing.find((s) => s.id === helper.id);
+    if (existingEntry) {
+      updateMCPServer(helper.id, {
+        command: 'node',
+        args: [serverPath],
+        envKeys: [],
+        isActive: true,
+        visibleTo: 'codex-lion-only',
+      });
+      logger.info({ id: helper.id, serverPath }, 'Helper MCP server updated');
+    } else {
+      createMCPServer({
+        id: helper.id,
+        name: helper.name,
+        command: 'node',
+        args: [serverPath],
+        envKeys: [],
+        isActive: true,
+        visibleTo: 'codex-lion-only',
+      });
+      logger.info({ id: helper.id, serverPath }, 'Helper MCP server registered');
+    }
+  }
 }
 
 // Register custom protocol for serving local assets (must be before app.ready)
@@ -684,6 +828,12 @@ protocol.registerSchemesAsPrivileged([
 
 app.whenReady().then(async () => {
   logger.info('LionClaw starting...');
+
+  // Hide GTK menubar on Linux (default Electron menu is noisy and unused on this app).
+  // macOS keeps its native menu; Windows menubar is hidden via BrowserWindow's titleBarStyle.
+  if (process.platform === 'linux') {
+    Menu.setApplicationMenu(null);
+  }
 
   // Set dock icon on macOS (needed for dev mode)
   if (process.platform === 'darwin' && app.dock) {
@@ -768,6 +918,57 @@ html,body,#root{width:100%;height:100%;overflow:hidden;background:#191919}
       return new Response(html, { headers: { 'Content-Type': 'text/html' } });
     }
 
+    // Serve locked design HTML: lionclaw-asset://host/locked-design/{projectId}
+    // O HTML do design pode importar Google Fonts, Three.js do CDN, etc. — a
+    // CSP do app inteira (index.html) restringe a `'self' lionclaw-asset:`, o
+    // que quebra esses recursos quando o iframe usa `srcdoc` (herda o CSP do
+    // parent). Servindo via protocolo dedicado, podemos emitir um CSP proprio
+    // permissivo APENAS para o iframe sandboxed do LockedDesignViewer.
+    if (pathname.startsWith('/locked-design/')) {
+      try {
+        const projectId = decodeURIComponent(pathname.replace('/locked-design/', ''));
+        const cfg = getOpenDesignConfig(projectId);
+        if (!cfg?.runDir) {
+          return new Response('Design nao travado', { status: 404, headers: { 'Content-Type': 'text/plain' } });
+        }
+        const htmlPath = cfg.artifactHtmlPath
+          ?? path.join(cfg.runDir, 'open-design', 'snapshots', 'latest', 'artifact', 'index.html');
+        const snapshotDir = cfg.snapshotDir
+          ?? path.join(cfg.runDir, 'open-design', 'snapshots', 'latest');
+        const resolvedHtml = path.resolve(htmlPath);
+        const resolvedDir = path.resolve(snapshotDir);
+        if (!resolvedHtml.startsWith(resolvedDir + path.sep) && resolvedHtml !== resolvedDir) {
+          return new Response('path fora do snapshotDir', { status: 403, headers: { 'Content-Type': 'text/plain' } });
+        }
+        if (!fs.existsSync(resolvedHtml)) {
+          return new Response('Arquivo nao encontrado', { status: 404, headers: { 'Content-Type': 'text/plain' } });
+        }
+        const html = fs.readFileSync(resolvedHtml, 'utf-8');
+        // CSP permissiva apenas para esse documento — runs em iframe sandboxed
+        // pelo LockedDesignViewer (sem allow-same-origin), entao mesmo com
+        // permissoes amplas o iframe nao acessa o DOM/cookies do app host.
+        const previewCsp = [
+          "default-src * data: blob: 'unsafe-inline' 'unsafe-eval'",
+          "script-src * data: blob: 'unsafe-inline' 'unsafe-eval'",
+          "style-src * data: blob: 'unsafe-inline'",
+          "font-src * data: blob:",
+          "img-src * data: blob:",
+          "connect-src * data: blob:",
+        ].join('; ');
+        return new Response(html, {
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Content-Security-Policy': previewCsp,
+          },
+        });
+      } catch (err) {
+        return new Response(`Erro ao servir design: ${(err as Error).message}`, {
+          status: 500,
+          headers: { 'Content-Type': 'text/plain' },
+        });
+      }
+    }
+
     // Serve static files from resources/ directory
     const candidates = [
       path.join(__dirname, '../../resources', pathname),
@@ -796,6 +997,7 @@ html,body,#root{width:100%;height:100%;overflow:hidden;background:#191919}
   initDatabase();
   seedToolDefaults();
   await ensureAllSeedAgents();
+  ensureDreamingSkillFrontmatter();
   logger.info('Database initialized');
 
   // Register external provider vault entries (OpenRouter, OpenAI) so they appear in the Vault UI
@@ -821,12 +1023,29 @@ html,body,#root{width:100%;height:100%;overflow:hidden;background:#191919}
   // 2.5 Ensure built-in MCP servers exist
   ensureBuiltinMCPServers();
 
+  // 2.6 Start local IPC server BEFORE spawning helper MCPs so they can read
+  //     ipc-endpoint.json at startup (SPEC §15 boot order; SPEC §11.6).
+  await startLocalIpcServer();
+
+  // 2.7 Restore remote MCP OAuth sessions materialized from Vault before any
+  //     SDK or MCP subprocess starts. Higgsfield uses mcp-remote's OAuth store,
+  //     with the Vault as the encrypted source of truth.
+  try {
+    await restoreHiggsfieldSessionFromVault();
+  } catch (error) {
+    logger.warn({ error }, 'Failed to restore Higgsfield MCP session from Vault');
+  }
+
   // 3. Start MCP servers
   try {
     await startActiveMCPServers();
   } catch (error) {
     logger.error({ error }, 'Failed to start some MCP servers');
   }
+
+  // 3.1 Sync Codex MCP config (LIONCLAW_MANAGED block in ~/.codex/config.toml).
+  //     Stub in Sprint 8; real body lands in Sprint 9 (SPEC §11.3).
+  await syncCodexMcpConfig();
 
   // 3.5 Discover SDK MCP servers in background
   discoverSDKMcpServers().catch((err) => {
@@ -837,15 +1056,29 @@ html,body,#root{width:100%;height:100%;overflow:hidden;background:#191919}
   startScheduler(getMainWindow);
   logger.info('Scheduler started');
 
-  // 5. Start Telegram bot (if configured)
-  try {
-    await startTelegramBot(getMainWindow);
-  } catch (error) {
+  // 5. Start Telegram bot in background (fire-and-forget). Telegram startup
+  //    awaits getSecret() which can hang silently on keytar/keychain reads,
+  //    so it MUST NOT block window creation. Boot order anchor preserved per
+  //    SPEC-001 §16 #47: startTelegramBot still appears before createWindow.
+  void startTelegramBot(getMainWindow).catch((error) => {
     logger.error({ error }, 'Failed to start Telegram bot');
-  }
+  });
 
   // 6. Create the window
   createWindow();
+
+  // 6.1 Expose the main window to the local-ipc server so the
+  //     ask_user_question RPC can reach the renderer (SPEC §11.6).
+  registerWindowProvider(getMainWindow);
+
+  // 6.5 Kick off Open Design vendor install in background (SPEC L457-462).
+  // Idempotente: no-op se sentinela + node_modules ja presentes; senao
+  // dispara `pnpm install --frozen-lockfile`. UI observa via IPC.
+  void import('./open-design/boot-installer')
+    .then((m) => m.ensureVendorReady())
+    .catch((err) => {
+      logger.error({ err }, 'open-design: ensureVendorReady kickoff failed');
+    });
 
   // 6. Initialize auto-updater (production only)
   if (process.env.NODE_ENV !== 'development') {
@@ -929,10 +1162,15 @@ app.on('before-quit', async (e) => {
   try { await stopTelegramBot(); } catch { /* ignore */ }
   stopScheduler();
   stopAllMCPServers();
+  try { await stopLocalIpcServer(); } catch { /* ignore */ }
   stopKnowledgeBridge();
   try {
     const { shutdownCodexBridge } = await import('./codex-bridge');
     await shutdownCodexBridge();
+  } catch { /* ignore */ }
+  try {
+    const { stopAll } = await import('./open-design/manager');
+    await stopAll();
   } catch { /* ignore */ }
   logger.info('Cleanup complete, quitting');
   app.exit(0);

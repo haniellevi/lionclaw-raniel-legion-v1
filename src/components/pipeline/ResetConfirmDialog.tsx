@@ -40,6 +40,13 @@ export function ResetConfirmDialog({
   onConfirmed,
 }: ResetConfirmDialogProps) {
   const { getResetPreview, resetPhase, resetSprint } = usePipelineStore();
+  const pipelineType = usePipelineStore((s) => s.projects.find((p) => p.id === projectId)?.pipelineType);
+
+  // Reset da fase Open Design Studio (dev-v2 fase 5): faz FULL-WIPE irreversivel
+  // do design (sidecar + snapshot + lock). O preview de arquivos nao reflete
+  // isso (a delecao e via wipeOpenDesign), entao avisamos explicitamente.
+  const isOpenDesignReset =
+    target !== null && isPhaseTarget(target) && pipelineType === 'development-v2' && target.phase === 5;
 
   const [preview, setPreview] = useState<PipelineResetPreview | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
@@ -150,6 +157,19 @@ export function ResetConfirmDialog({
                     {preview.sprintsAffected.map((i) => `S${i + 1}`).join(', ')}
                   </span>
                 </p>
+              )}
+
+              {/* Open Design: aviso especifico de full-wipe do design */}
+              {isOpenDesignReset && (
+                <div className="flex items-start gap-2.5 bg-red-500/15 border border-red-500/40 rounded-lg px-3 py-2.5">
+                  <AlertTriangle size={14} className="text-red-400 shrink-0 mt-0.5" />
+                  <p className="text-xs text-red-200 leading-relaxed">
+                    <b>O design do Open Design sera APAGADO permanentemente</b> (projeto do sidecar
+                    + snapshot do lock) deste projeto. Ao reabrir o Studio, um novo design sera
+                    recriado do zero a partir do briefing da fase anterior. Os outros projetos e a
+                    conexao do Open Design nao sao afetados.
+                  </p>
+                </div>
               )}
 
               {/* Warning box */}

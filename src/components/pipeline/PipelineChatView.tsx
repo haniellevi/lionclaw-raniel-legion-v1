@@ -32,7 +32,7 @@ function MessageBubble({
   const allTools = toolCalls ?? streamingTools ?? [];
 
   return (
-    <div className={`flex gap-3 items-start ${isUser ? 'flex-row-reverse' : ''}`}>
+    <div className={`flex gap-3 items-start min-w-0 ${isUser ? 'flex-row-reverse' : ''}`}>
       <div
         className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
           isUser ? 'bg-zinc-700' : 'bg-amber-500/10'
@@ -46,7 +46,7 @@ function MessageBubble({
       </div>
 
       <div
-        className={`rounded-xl px-4 py-3 text-sm max-w-[85%] ${
+        className={`rounded-xl px-4 py-3 text-sm max-w-[85%] min-w-0 overflow-hidden ${
           isUser
             ? 'bg-amber-600 text-white'
             : 'bg-zinc-900 text-zinc-300 border border-zinc-800'
@@ -371,7 +371,11 @@ export function PipelineChatView({
 
   const isEmpty = messages.length === 0 && !showStreamBubble;
 
-  const showReport = !isViewingHistory && currentPhase !== null && REPORT_PHASES.has(currentPhase);
+  const showReport =
+    !isViewingHistory &&
+    currentPhase !== null &&
+    (REPORT_PHASES.has(currentPhase) ||
+      (pipelineType === 'development-v2' && currentPhase === 12));
 
   // Show document button for the phase being viewed if it has a document
   const viewPhaseForDoc = displayPhase;
@@ -399,6 +403,7 @@ export function PipelineChatView({
             {hasPhaseDoc && viewPhaseForDoc !== null && (
               <PhaseDocumentButton
                 phase={viewPhaseForDoc}
+                label={phaseDocuments[viewPhaseForDoc]?.label}
                 onClick={() => void usePipelineStore.getState().openPhaseDocument(viewPhaseForDoc)}
               />
             )}
@@ -417,6 +422,7 @@ export function PipelineChatView({
         <div className="flex items-center justify-end px-4 py-2 shrink-0 border-b border-zinc-800/60">
           <PhaseDocumentButton
             phase={viewPhaseForDoc}
+            label={phaseDocuments[viewPhaseForDoc]?.label}
             onClick={() => void usePipelineStore.getState().openPhaseDocument(viewPhaseForDoc)}
           />
         </div>
@@ -458,7 +464,7 @@ export function PipelineChatView({
             />
           )}
 
-          <div ref={messagesEndRef} />
+          <div ref={messagesEndRef} className="h-3" />
         </div>
       </div>
 

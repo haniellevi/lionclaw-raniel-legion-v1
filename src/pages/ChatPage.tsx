@@ -1,20 +1,21 @@
 import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
-import { Send, Square, User, Wrench, Loader2, AlertTriangle, CheckCircle2, Copy, Check, CheckCircle, Paperclip } from 'lucide-react';
+import { Send, Square, User, Wrench, Loader2, AlertTriangle, CheckCircle2, Copy, Check, CheckCircle, Paperclip, AudioLines, Cpu } from 'lucide-react';
+import { formatModelLabel } from '@/utils/model-display';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useChatStore } from '@/stores/chat-store';
 import { useAuthStore } from '@/stores/auth-store';
 import { useAppStore } from '@/stores/app-store';
 import { TokenCounter } from '@/components/chat/TokenCounter';
-import { ConfirmDialog } from '@/components/chat/ConfirmDialog';
 import { AskQuestionDialog } from '@/components/chat/AskQuestionDialog';
 import { AskQuestionInline } from '@/components/chat/AskQuestionInline';
 import { AgentThinking } from '@/components/chat/AgentThinking';
 import ArtifactRenderer from '@/components/chat/ArtifactRenderer';
-import { VoiceRecorder } from '@/components/chat/VoiceRecorder';
+import { VoiceRecorder, type VoiceRecorderHandle } from '@/components/chat/VoiceRecorder';
+import { VoiceConversationPanel } from '@/components/chat/VoiceConversationPanel';
 import { AudioPlayer } from '@/components/chat/AudioPlayer';
 import { SlashCommandPicker, type SlashCommand } from '@/components/chat/SlashCommandPicker';
-import type { ConfirmAction, AskQuestionRequest, AskQuestionResponse, ChatAttachment } from '@/types';
+import type { AskQuestionRequest, AskQuestionResponse, ChatAttachment } from '@/types';
 
 const SLASH_COMMANDS: SlashCommand[] = [];
 
@@ -28,13 +29,14 @@ export function ChatPage() {
     sendMessage,
     stopStreaming,
     currentUsage,
+    currentContext,
     sessions,
+    telegramSessions,
     currentSessionId,
-    pendingConfirmation,
-    setPendingConfirmation,
     pendingAskQuestion,
     setPendingAskQuestion,
     isCompacting,
+    isDreaming,
   } = useChatStore();
 
   const { onboardingCompleted } = useAuthStore();
@@ -42,8 +44,13 @@ export function ChatPage() {
     pendingChatMessage, pendingChatAgent, clearPendingChat,
   } = useAppStore();
 
-  const currentSession = sessions.find((s) => s.id === currentSessionId);
-  const isReadOnly = (currentSession != null && currentSession.status !== 'active') || isCompacting;
+  const currentSession = sessions.find((s) => s.id === currentSessionId)
+    ?? telegramSessions.find((s) => s.id === currentSessionId);
+  // Sessao telegram e SEMPRE read-only na UI: e so acompanhamento; digitar aqui
+  // vazaria a mensagem pro lane do desktop/orchestrator.
+  const isReadOnly =
+    (currentSession != null && (currentSession.status !== 'active' || currentSession.type === 'telegram'))
+    || isCompacting;
 
   const { drafts, setDraft, clearDraft } = useChatStore();
   const sessionKey = currentSessionId || '__new__';
@@ -53,10 +60,35 @@ export function ChatPage() {
   }, [sessionKey, setDraft]);
   const [error, setError] = useState<string | null>(null);
   const [onboardingSent, setOnboardingSent] = useState(false);
+  const wasOnboardingCompletedRef = useRef(onboardingCompleted);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [voicePanelOpen, setVoicePanelOpen] = useState(false);
+
+  // Modelo atual do orquestrador (badge no input). Refetch ao focar a janela
+  // para refletir mudancas feitas em Settings sem precisar de evento dedicado.
+  const [orchestratorModel, setOrchestratorModel] = useState<string>('');
+  useEffect(() => {
+    let alive = true;
+    const refresh = async () => {
+      try {
+        const settings = await window.lionclaw.settings.get();
+        if (alive) setOrchestratorModel((settings?.orchestratorModel as string) || '');
+      } catch {
+        /* settings indisponivel durante boot/HMR; ignora */
+      }
+    };
+    refresh();
+    window.addEventListener('focus', refresh);
+    return () => {
+      alive = false;
+      window.removeEventListener('focus', refresh);
+    };
+  }, []);
+  const orchestratorModelLabel = useMemo(() => formatModelLabel(orchestratorModel), [orchestratorModel]);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const legacyVoiceRecorderRef = useRef<VoiceRecorderHandle | null>(null);
 
   // Slash command picker state
   const slashPickerRef = useRef<{ onKeyDown: (e: React.KeyboardEvent) => boolean }>({ onKeyDown: () => false });
@@ -90,10 +122,17 @@ export function ChatPage() {
 
   // Reset onboardingSent flag when re-entering onboarding
   useEffect(() => {
-    if (!onboardingCompleted) {
+    if (wasOnboardingCompletedRef.current && !onboardingCompleted) {
       setOnboardingSent(false);
     }
+    wasOnboardingCompletedRef.current = onboardingCompleted;
   }, [onboardingCompleted]);
+
+  useEffect(() => {
+    if (isReadOnly && voicePanelOpen) {
+      setVoicePanelOpen(false);
+    }
+  }, [isReadOnly, voicePanelOpen]);
 
   // Consume pending chat message set by other pages (e.g. SkillsPage "Criar com Assistente")
   useEffect(() => {
@@ -139,13 +178,9 @@ export function ChatPage() {
     return unsub;
   }, []);
 
-  // Subscribe to confirm requests
-  useEffect(() => {
-    const unsub = window.lionclaw.chat.onConfirmRequest((action: ConfirmAction) => {
-      setPendingConfirmation(action);
-    });
-    return unsub;
-  }, [setPendingConfirmation]);
+  // Confirmacao de acoes destrutivas: o listener e o ConfirmDialog vivem
+  // GLOBALMENTE em App.tsx (um unico owner). ChatPage nao se inscreve em
+  // onConfirmRequest para evitar dialog duplicado na pagina de chat.
 
   // Subscribe to ask question requests
   useEffect(() => {
@@ -154,12 +189,6 @@ export function ChatPage() {
     });
     return unsub;
   }, [setPendingAskQuestion]);
-
-  const handleConfirmResponse = async (approved: boolean) => {
-    if (!pendingConfirmation) return;
-    await window.lionclaw.chat.confirmResponse(pendingConfirmation.id, approved);
-    setPendingConfirmation(null);
-  };
 
   const handleAskResponse = async (response: AskQuestionResponse) => {
     await window.lionclaw.chat.askResponse(response);
@@ -417,14 +446,7 @@ export function ChatPage() {
         )}
       </div>
 
-      {/* Confirm Dialog (modal overlay) */}
-      {pendingConfirmation && (
-        <ConfirmDialog
-          action={pendingConfirmation}
-          onApprove={() => handleConfirmResponse(true)}
-          onDeny={() => handleConfirmResponse(false)}
-        />
-      )}
+      {/* Confirm Dialog renderizado globalmente em App.tsx (owner unico). */}
 
       {/* Ask Question Dialog (inline, above input) */}
       {pendingAskQuestion && (
@@ -443,18 +465,47 @@ export function ChatPage() {
         </div>
       )}
 
+      {voicePanelOpen && (
+        <VoiceConversationPanel
+          disabled={isReadOnly}
+          onClose={() => setVoicePanelOpen(false)}
+          onSendMessage={sendMessage}
+          streamingContent={streamingContent}
+          isStreaming={isStreaming}
+          toolCalls={toolCalls}
+          currentUsage={currentUsage}
+        />
+      )}
+
       {/* Input area */}
-      <div className="border-t border-zinc-800 px-4 py-3" onDrop={handleDrop} onDragOver={handleDragOver}>
+      <div className="relative border-t border-zinc-800 px-4 py-3" onDrop={handleDrop} onDragOver={handleDragOver}>
+        {/* Badge do modelo do orquestrador (lateral direita, na borda) */}
+        {orchestratorModelLabel && (
+          <div
+            className="absolute -top-3 right-4 z-10 inline-flex items-center gap-1 rounded-full border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-400"
+            title={`Orquestrador: ${orchestratorModel}`}
+          >
+            <Cpu size={10} className="text-amber-500" />
+            {orchestratorModelLabel}
+          </div>
+        )}
         <div className="max-w-3xl mx-auto">
           {/* Token counter */}
-          {currentUsage && (
+          {(currentUsage || currentContext || isCompacting || isDreaming) && (
             <div className="flex justify-center mb-2">
               <TokenCounter
-                inputTokens={currentUsage.inputTokens}
-                outputTokens={currentUsage.outputTokens}
-                cacheReadTokens={currentUsage.cacheReadTokens}
-                cacheCreationTokens={currentUsage.cacheCreationTokens}
+                inputTokens={currentUsage?.inputTokens ?? 0}
+                outputTokens={currentUsage?.outputTokens ?? 0}
+                cacheReadTokens={currentUsage?.cacheReadTokens}
+                cacheCreationTokens={currentUsage?.cacheCreationTokens}
                 isStreaming={isStreaming}
+                costUsd={currentUsage?.costUsd}
+                contextTokens={currentContext?.contextTokens}
+                contextWindowTokens={currentContext?.contextWindowTokens}
+                compactionThresholdPercent={currentContext?.compactionThresholdPercent}
+                contextSource={currentContext?.source}
+                isCompacting={isCompacting}
+                isDreaming={isDreaming}
               />
             </div>
           )}
@@ -502,6 +553,27 @@ export function ChatPage() {
               onChange={handleFileSelect}
               className="hidden"
             />
+            <button
+              onClick={() => {
+                if (isReadOnly) return;
+                setVoicePanelOpen((open) => {
+                  const nextOpen = !open;
+                  if (nextOpen) {
+                    legacyVoiceRecorderRef.current?.cancel();
+                  }
+                  return nextOpen;
+                });
+              }}
+              disabled={isReadOnly}
+              className={`p-1.5 rounded-lg transition-colors disabled:opacity-30 disabled:cursor-not-allowed ${
+                voicePanelOpen
+                  ? 'bg-amber-600 text-white hover:bg-amber-500'
+                  : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-400 hover:text-amber-400'
+              }`}
+              title={voicePanelOpen ? 'Fechar conversa por voz' : 'Conversa por voz'}
+            >
+              <AudioLines size={16} />
+            </button>
             <textarea
               ref={inputRef}
               value={input}
@@ -530,27 +602,30 @@ export function ChatPage() {
             >
               <Send size={16} />
             </button>
-            <VoiceRecorder
-              onAudioReady={(audioBase64, transcription) => {
-                const audioAttachment: ChatAttachment = {
-                  id: crypto.randomUUID(),
-                  type: 'audio',
-                  filename: 'audio.webm',
-                  mimeType: 'audio/webm',
-                  data: audioBase64,
-                  size: Math.ceil(audioBase64.length * 3 / 4),
-                  preview: transcription,
-                };
-                const text = transcription || '[Audio]';
-                sendMessage(text, undefined, [
-                  ...attachments,
-                  audioAttachment,
-                ]);
-                setAttachments([]);
-                clearDraft(sessionKey);
-              }}
-              disabled={isReadOnly}
-            />
+            <div className="opacity-55 transition-opacity hover:opacity-100" title="Gravacao manual legada">
+              <VoiceRecorder
+                ref={legacyVoiceRecorderRef}
+                onAudioReady={(audioBase64, transcription) => {
+                  const audioAttachment: ChatAttachment = {
+                    id: crypto.randomUUID(),
+                    type: 'audio',
+                    filename: 'audio.webm',
+                    mimeType: 'audio/webm',
+                    data: audioBase64,
+                    size: Math.ceil(audioBase64.length * 3 / 4),
+                    preview: transcription,
+                  };
+                  const text = transcription || '[Audio]';
+                  sendMessage(text, undefined, [
+                    ...attachments,
+                    audioAttachment,
+                  ]);
+                  setAttachments([]);
+                  clearDraft(sessionKey);
+                }}
+                disabled={isReadOnly || voicePanelOpen}
+              />
+            </div>
           </div>
           <p className="text-[10px] text-zinc-600 text-center mt-1.5">
             {isStreaming ? 'Voce pode enviar mensagens enquanto o agente trabalha' : 'Enter para enviar, Shift+Enter para nova linha'}
@@ -606,6 +681,11 @@ function CodeBlock({ className, children }: { className?: string; children: Reac
 
 // ---- Custom Markdown Components ----
 
+function isLocalFilesystemImageSrc(src: unknown): boolean {
+  if (typeof src !== 'string') return false;
+  return /^(?:\/(?:Users|var|private|tmp|Volumes|home|opt|mnt)\/|[A-Za-z]:[\\/])/.test(src);
+}
+
 const markdownComponents: Components = {
   code({ className, children, ...props }) {
     const isInline = !className && typeof children === 'string' && !children.includes('\n');
@@ -617,6 +697,16 @@ const markdownComponents: Components = {
   pre({ children }) {
     // Children is already a CodeBlock, just pass through
     return <>{children}</>;
+  },
+  img({ src, alt }) {
+    if (isLocalFilesystemImageSrc(src)) return null;
+    return (
+      <img
+        src={typeof src === 'string' ? src : undefined}
+        alt={alt ?? ''}
+        className="max-w-full rounded-lg border border-zinc-800"
+      />
+    );
   },
 };
 

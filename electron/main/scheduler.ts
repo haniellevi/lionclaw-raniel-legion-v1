@@ -12,9 +12,19 @@ const logger = createLogger('scheduler');
 let schedulerInterval: ReturnType<typeof setInterval> | null = null;
 let getWindowFn: (() => BrowserWindow | null) | null = null;
 const runningTasks = new Set<string>();
+export const SCHEDULER_CRON_TIMEZONE = 'UTC';
 
 export function startScheduler(getWindow: () => BrowserWindow | null): void {
+  if (schedulerInterval) {
+    logger.warn('Scheduler already started, ignoring duplicate start');
+    return;
+  }
+
   getWindowFn = getWindow;
+  const reconciled = reconcileActiveCronNextRuns(getDb());
+  if (reconciled > 0) {
+    logger.info({ count: reconciled, timezone: SCHEDULER_CRON_TIMEZONE }, 'Reconciled active cron next_run values');
+  }
 
   // Check tasks every 30 seconds
   schedulerInterval = setInterval(() => {
@@ -50,6 +60,7 @@ async function checkAndRunTasks(): Promise<void> {
     const scheduleValue = task['schedule_value'] as string;
     const subagent = task['subagent'] as string | null;
     const notify = (task['notify'] as number) === 1;
+    const scheduledFor = task['next_run'] as string;
 
     // Skip if already running
     if (runningTasks.has(taskId)) {
@@ -59,7 +70,11 @@ async function checkAndRunTasks(): Promise<void> {
 
     // Lock: mark as running + clear next_run BEFORE async execution
     runningTasks.add(taskId);
-    db.prepare(`UPDATE scheduled_tasks SET next_run = NULL WHERE id = ?`).run(taskId);
+    if (!claimScheduledTaskForRun(db, taskId, scheduledFor)) {
+      runningTasks.delete(taskId);
+      logger.debug({ taskId, taskName, scheduledFor }, 'Task already claimed by another scheduler, skipping');
+      continue;
+    }
 
     logger.info({ taskId, taskName }, 'Running scheduled task');
 
@@ -71,7 +86,6 @@ async function checkAndRunTasks(): Promise<void> {
     });
 
     // 2. Insert task run with session reference
-    const scheduledFor = task['next_run'] as string || new Date().toISOString();
     const runResult = db.prepare(`
       INSERT INTO task_runs (task_id, started_at, status, session_id, scheduled_for)
       VALUES (?, datetime('now'), 'running', ?, ?)
@@ -157,11 +171,33 @@ async function runTaskAsync(
   }
 }
 
-function calculateNextRun(scheduleType: string, scheduleValue: string): Date | null {
+export function claimScheduledTaskForRun(
+  db: { prepare: (sql: string) => { run: (...params: unknown[]) => { changes?: number } } },
+  taskId: string,
+  scheduledFor: string,
+): boolean {
+  const result = db.prepare(`
+    UPDATE scheduled_tasks
+    SET next_run = NULL
+    WHERE id = ?
+      AND status = 'active'
+      AND next_run = ?
+  `).run(taskId, scheduledFor);
+  return result.changes === 1;
+}
+
+export function calculateNextRun(
+  scheduleType: string,
+  scheduleValue: string,
+  currentDate = new Date(),
+): Date | null {
   switch (scheduleType) {
     case 'cron': {
       try {
-        const interval = CronExpressionParser.parse(scheduleValue);
+        const interval = CronExpressionParser.parse(scheduleValue, {
+          currentDate,
+          tz: SCHEDULER_CRON_TIMEZONE,
+        });
         return interval.next().toDate();
       } catch {
         logger.error({ scheduleValue }, 'Invalid cron expression');
@@ -171,7 +207,7 @@ function calculateNextRun(scheduleType: string, scheduleValue: string): Date | n
     case 'interval': {
       const ms = parseInt(scheduleValue, 10);
       if (isNaN(ms)) return null;
-      return new Date(Date.now() + ms);
+      return new Date(currentDate.getTime() + ms);
     }
     case 'once': {
       const date = new Date(scheduleValue);
@@ -180,6 +216,41 @@ function calculateNextRun(scheduleType: string, scheduleValue: string): Date | n
     default:
       return null;
   }
+}
+
+export function reconcileActiveCronNextRuns(
+  db: {
+    prepare: (sql: string) => {
+      all?: (...params: unknown[]) => Array<Record<string, unknown>>;
+      run?: (...params: unknown[]) => unknown;
+    };
+  },
+  currentDate = new Date(),
+): number {
+  const select = db.prepare(`
+    SELECT id, schedule_value, next_run
+    FROM scheduled_tasks
+    WHERE status = 'active'
+      AND schedule_type = 'cron'
+  `);
+  const rows = select.all?.() ?? [];
+  const update = db.prepare('UPDATE scheduled_tasks SET next_run = ? WHERE id = ?');
+  let updated = 0;
+
+  for (const row of rows) {
+    const id = row['id'] as string;
+    const scheduleValue = row['schedule_value'] as string;
+    const currentNextRun = (row['next_run'] as string | null) ?? null;
+    const nextRun = calculateNextRun('cron', scheduleValue, currentDate);
+    const nextRunIso = nextRun?.toISOString() ?? null;
+
+    if (nextRunIso !== currentNextRun) {
+      update.run?.(nextRunIso, id);
+      updated++;
+    }
+  }
+
+  return updated;
 }
 
 function showNotification(title: string, body: string): void {
@@ -357,7 +428,10 @@ function projectOccurrences(
     try {
       // Start iterating from whichever is earlier: now or period start
       const startFrom = new Date(Math.min(from.getTime(), Date.now()));
-      const interval = CronExpressionParser.parse(scheduleValue, { currentDate: startFrom });
+      const interval = CronExpressionParser.parse(scheduleValue, {
+        currentDate: startFrom,
+        tz: SCHEDULER_CRON_TIMEZONE,
+      });
       for (let i = 0; i < maxOccurrences; i++) {
         const next = interval.next().toDate();
         if (next >= to) break;

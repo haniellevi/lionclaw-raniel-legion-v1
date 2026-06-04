@@ -1,3 +1,5 @@
+import type { OrchestratorRuntime, OrchestratorProvider, OpenAiCompatiblePreset } from '../../src/types';
+
 // Precos por 1M tokens (em USD)
 // Fonte: https://www.anthropic.com/pricing
 export const MODEL_PRICING: Record<string, { input: number; output: number; cacheRead: number; cacheCreation: number }> = {
@@ -5,7 +7,9 @@ export const MODEL_PRICING: Record<string, { input: number; output: number; cach
   'sonnet': { input: 3.00, output: 15.00, cacheRead: 0.30, cacheCreation: 3.75 },
   'opus': { input: 5.00, output: 25.00, cacheRead: 0.50, cacheCreation: 6.25 },
   'haiku': { input: 1.00, output: 5.00, cacheRead: 0.10, cacheCreation: 1.25 },
+  'claude-opus-4-8': { input: 5.00, output: 25.00, cacheRead: 0.50, cacheCreation: 6.25 },
   'claude-opus-4-7': { input: 5.00, output: 25.00, cacheRead: 0.50, cacheCreation: 6.25 },
+  'claude-opus-4-6': { input: 5.00, output: 25.00, cacheRead: 0.50, cacheCreation: 6.25 },
   'claude-sonnet-4-6': { input: 3.00, output: 15.00, cacheRead: 0.30, cacheCreation: 3.75 },
   'claude-haiku-4-5-20251001': { input: 1.00, output: 5.00, cacheRead: 0.10, cacheCreation: 1.25 },
   // legacy (deprecado, retire em Jun/2026)
@@ -41,6 +45,117 @@ export const MODEL_PRICING: Record<string, { input: number; output: number; cach
   'or:anthropic/claude-sonnet-4-5': { input: 3.00,  output: 15.00, cacheRead: 0.30, cacheCreation: 3.75 },
   'or:anthropic/claude-opus-4':     { input: 15.00, output: 75.00, cacheRead: 1.50, cacheCreation: 18.75 },
   'or:anthropic/claude-haiku-4-5':  { input: 1.00,  output: 5.00,  cacheRead: 0.10, cacheCreation: 1.25 },
+
+  // Z.ai GLM (direto, runtime claude-compat-sdk, provider zai)
+  // Fonte: platform.z.ai/docs/pricing (Mai/2026 — valores aproximados, documentados como tal)
+  'glm-4.7':      { input: 0.38,  output: 1.74,  cacheRead: 0, cacheCreation: 0 },
+  'glm-4.5-air':  { input: 0.14,  output: 0.56,  cacheRead: 0, cacheCreation: 0 },
+  'glm-5.1':      { input: 1.00,  output: 4.00,  cacheRead: 0, cacheCreation: 0 },
+  'glm-5-turbo':  { input: 0.50,  output: 2.00,  cacheRead: 0, cacheCreation: 0 },
+
+  // MiniMax (oficial — platform.minimax.io/document/Pricing)
+  // Atualizado para pricing oficial direto MiniMax (substitui valores anteriores
+  // derivados de OpenRouter or:minimax/*). Mesmo pricing serve runtime
+  // claude-compat-sdk (TokenPlan) e runtime external (pay-as-you-go) — origem unica.
+  // NOTA: chaves LOWERCASE porque `calculateCost` faz `model.toLowerCase()` no input.
+  // O model.id em CLAUDE_COMPAT_PRESETS continua case original ('MiniMax-M2.7').
+  'minimax-m2.7':           { input: 0.30, output: 1.20, cacheRead: 0.06, cacheCreation: 0.375 },
+  'minimax-m2.7-highspeed': { input: 0.60, output: 2.40, cacheRead: 0.06, cacheCreation: 0.375 },
+  'minimax-m2.5':           { input: 0.30, output: 1.20, cacheRead: 0.03, cacheCreation: 0.375 },
+  'minimax-m2.5-highspeed': { input: 0.60, output: 2.40, cacheRead: 0.03, cacheCreation: 0.375 },
+  // MiniMax-M3 (lancou 31/05/2026; disponivel via MiniMax Token Plan + pay-as-you-go).
+  // Standard tier <=512K (pos-promo de 7 dias; durante a promo input/output caem 50% p/ 0.30/1.20).
+  // Tier >512K (input 1.20 / output 4.80) NAO modelado — MODEL_PRICING e flat (mesma limitacao do resto da tabela).
+  'minimax-m3':             { input: 0.60, output: 2.40, cacheRead: 0.12, cacheCreation: 0.375 },
+  'm2-her':                 { input: 0.30, output: 1.20, cacheRead: 0,    cacheCreation: 0     },
+
+  // ---- SPEC-005 Sprint 1: Direct providers (new entries only) ----
+
+  // DeepSeek direto — api-docs.deepseek.com/quick_start/pricing (Mai/2026)
+  // Cache read confirmed. Cache creation (context caching) $0/1M (not charged separately).
+  // NOTA: chaves lowercase porque calculateCost normaliza o modelo para lowercase antes do lookup.
+  'deepseek-chat':       { input: 0.27,    output: 1.10,  cacheRead: 0.07,    cacheCreation: 0 },
+  'deepseek-reasoner':   { input: 0.55,    output: 2.19,  cacheRead: 0.14,    cacheCreation: 0 },
+  // DeepSeek V4 (fonte oficial: api-docs.deepseek.com/quick_start/pricing).
+  // V4-Pro tem desconto promocional de 75% vigente. Valores abaixo sao o PROMOCIONAL ativo.
+  // Pricing original (sem desconto): input cacheMiss $1.74, cacheHit $0.0145, output $3.48.
+  // Se/quando o desconto expirar, atualizar para os valores originais.
+  'deepseek-v4-flash':   { input: 0.14,    output: 0.28,  cacheRead: 0.0028,  cacheCreation: 0 },
+  'deepseek-v4-pro':     { input: 0.435,   output: 0.87,  cacheRead: 0.003625, cacheCreation: 0 },
+
+  // Qwen direto (DashScope international) — alibabacloud.com/help/en/model-studio/models (Mai/2026)
+  // qwen3-max: $0.40/$1.20 confirmado no endpoint internacional.
+  // qwen3-coder-plus: $1/$5 confirmado (Alibaba Model Studio).
+  // qwen3-coder (variante base): pricing nao confirmado; pricingKey: null in catalog.
+  'qwen3-max':         { input: 0.40,  output: 1.20,  cacheRead: 0,     cacheCreation: 0 },
+  'qwen3-coder-plus':  { input: 1.00,  output: 5.00,  cacheRead: 0,     cacheCreation: 0 },
+
+  // MiniMax pay-as-you-go direto — pricing oficial em platform.minimax.io/document/Pricing
+  // ja foi gravado mais acima (minimax-m2.7, minimax-m2.5, *-highspeed, m2-her).
+  // Esta linha mantida apenas para retrocompat de configs antigas que usavam pricingKey
+  // 'minimax-m2' (Sprint 1). Aponta para o pricing do M2.7 (sucessor natural).
+  'minimax-m2':        { input: 0.30,  output: 1.20,  cacheRead: 0.06, cacheCreation: 0.375 },
+
+  // Kimi (Moonshot) — platform.moonshot.ai (oficial).
+  // kimi-k2.6: cache hit $0.16, cache miss $0.95, output $4.00. Cache read = cache hit price.
+  // kimi-k2-turbo-preview — pricing nao confirmado; pricingKey: null no catalogo.
+  'kimi-k2.6':         { input: 0.95,  output: 4.00,  cacheRead: 0.16,  cacheCreation: 0 },
+
+  // Gemini Agent Platform — pricing oficial Google AI / Vertex.
+  // Flash Lite Preview 09-2025: confirmado em ai.google.dev/pricing.
+  // NOTA: pricing oficial distingue modalidades (texto/img/video vs audio) e tem
+  // cache storage por hora. O shape atual de MODEL_PRICING so cobre texto/imagem/video
+  // por 1M tokens. Para audio, custo sera SUBESTIMADO (cobramos $0.10 mas real e $0.30).
+  // Para storage de cache contextual (cobrado $1/1M por hora), tambem fica fora do calculo.
+  // Esses limites estao documentados; tratam-se de aproximacao razoavel para texto/codigo.
+  'gemini-2.5-flash-lite-preview-09-2025': { input: 0.10, output: 0.40, cacheRead: 0.01, cacheCreation: 0 },
+
+  // Gemini 2.5 Pro Preview e Gemini 2.5 Flash Preview ficam com pricingKey: null
+  // no catalogo ate pricing oficial ser trazido.
+};
+
+// Pricing para OpenAI-compat presets (lion-sdk, provider openai-compatible).
+// Keyado por presetId -> model -> pricing entry.
+// Fonte: docs oficiais de cada provedor (Mai/2026).
+const KIMI_MODEL_PRICING: Record<string, { input: number; output: number; cacheRead: number; cacheCreation: number }> = {
+  // Moonshot AI — platform.kimi.ai / platform.kimi.com (Mai/2026)
+  'moonshot-v1-8k':    { input: 0.12,   output: 0.12,   cacheRead: 0, cacheCreation: 0 },
+  'moonshot-v1-32k':   { input: 0.24,   output: 0.24,   cacheRead: 0, cacheCreation: 0 },
+  'moonshot-v1-128k':  { input: 0.81,   output: 0.81,   cacheRead: 0, cacheCreation: 0 },
+  'kimi-k2-instruct':  { input: 0.7448, output: 4.655,  cacheRead: 0, cacheCreation: 0 },
+};
+
+export const PRESET_MODEL_PRICING: Record<
+  string,
+  Record<string, { input: number; output: number; cacheRead: number; cacheCreation: number }>
+> = {
+  kimi: KIMI_MODEL_PRICING,
+  'kimi-cn': KIMI_MODEL_PRICING,
+  qwen: {
+    // Alibaba Cloud — DashScope pricing (Mai/2026)
+    'qwen-plus':         { input: 0.40,   output: 1.20,   cacheRead: 0, cacheCreation: 0 },
+    'qwen-turbo':        { input: 0.20,   output: 0.60,   cacheRead: 0, cacheCreation: 0 },
+    'qwen-max':          { input: 2.40,   output: 9.60,   cacheRead: 0, cacheCreation: 0 },
+    'qwen3-235b-a22b':   { input: 0.325,  output: 1.95,   cacheRead: 0, cacheCreation: 0 },
+    'qwen3-32b':         { input: 0.20,   output: 0.60,   cacheRead: 0, cacheCreation: 0 },
+  },
+  deepseek: {
+    // DeepSeek — platform.deepseek.com/api-docs (Mai/2026)
+    'deepseek-chat':     { input: 0.27,   output: 1.10,   cacheRead: 0.07, cacheCreation: 0 },
+    'deepseek-reasoner': { input: 0.55,   output: 2.19,   cacheRead: 0.14, cacheCreation: 0 },
+    'deepseek-v3':       { input: 0.27,   output: 1.10,   cacheRead: 0.07, cacheCreation: 0 },
+    'deepseek-r1':       { input: 0.55,   output: 2.19,   cacheRead: 0.14, cacheCreation: 0 },
+  },
+  minimax: {
+    // MiniMax — platform.minimaxi.com (Mai/2026)
+    'MiniMax-Text-01':   { input: 0.40,   output: 2.20,   cacheRead: 0, cacheCreation: 0 },
+    'abab6.5s-chat':     { input: 0.10,   output: 0.10,   cacheRead: 0, cacheCreation: 0 },
+    'abab6.5g-chat':     { input: 0.15,   output: 0.15,   cacheRead: 0, cacheCreation: 0 },
+    'minimax-m2':        { input: 0.30,   output: 1.20,   cacheRead: 0.059, cacheCreation: 0 },
+    // MiniMax-M3 (pay-as-you-go, standard <=512K pos-promo). Lookup e match EXATO por id (sem lowercase),
+    // entao a chave precisa casar o model.id do preset openai-compatible ('MiniMax-M3').
+    'MiniMax-M3':        { input: 0.60,   output: 2.40,   cacheRead: 0.12,  cacheCreation: 0 },
+  },
 };
 
 const WEB_SEARCH_COST_PER_REQUEST = 0.01; // $10 per 1,000 searches
@@ -152,4 +267,71 @@ export function formatTokens(tokens: number): string {
     return `${(tokens / 1_000).toFixed(1)}K`;
   }
   return String(tokens);
+}
+
+export interface PricingCalculateInput {
+  runtime: OrchestratorRuntime;
+  provider: OrchestratorProvider;
+  model: string;
+  presetId?: OpenAiCompatiblePreset | string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
+}
+
+/**
+ * Wrapper de calculo de custo ciente de runtime/provider.
+ *
+ * - Local providers (ollama / lmstudio) -> { costUsd: 0 }
+ * - OpenAI-compat custom sem entry na tabela -> { costUsd: null }
+ * - Tudo mais -> chamar calculateCost e retornar { costUsd: number }
+ */
+export function pricingCalculate(
+  input: PricingCalculateInput,
+): { costUsd: number | null } {
+  const { runtime, provider, model, presetId, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens } = input;
+
+  // Local providers: sempre $0
+  if (runtime === 'lion-sdk' && (provider === 'ollama' || provider === 'lmstudio')) {
+    return { costUsd: 0 };
+  }
+
+  // OpenAI-compat preset: tentar lookup na tabela de presets primeiro
+  if (provider === 'openai-compatible' && presetId) {
+    if (presetId === 'custom') {
+      // Custom sem tabela -> omitir custo
+      return { costUsd: null };
+    }
+    const presetTable = PRESET_MODEL_PRICING[presetId];
+    if (presetTable) {
+      const presetPricing = presetTable[model];
+      if (presetPricing) {
+        let inputCost: number;
+        if (cacheReadTokens !== undefined || cacheCreationTokens !== undefined) {
+          const pureInput = inputTokens - (cacheReadTokens || 0) - (cacheCreationTokens || 0);
+          inputCost = (pureInput / 1_000_000) * presetPricing.input
+            + ((cacheReadTokens || 0) / 1_000_000) * presetPricing.cacheRead
+            + ((cacheCreationTokens || 0) / 1_000_000) * presetPricing.cacheCreation;
+        } else {
+          inputCost = (inputTokens / 1_000_000) * presetPricing.input;
+        }
+        const outputCost = (outputTokens / 1_000_000) * presetPricing.output;
+        const costUsd = Math.round((inputCost + outputCost) * 1_000_000) / 1_000_000;
+        return { costUsd };
+      }
+    }
+    // Preset reconhecido mas modelo desconhecido -> omitir custo
+    return { costUsd: null };
+  }
+
+  // Vertex Gemini: pricing tiered/preview/varies; ate validacao oficial, sem custo estimado.
+  // Para habilitar custo no futuro: adicionar entries em MODEL_PRICING e remover este branch.
+  if (runtime === 'lion-sdk' && provider === 'vertex-ai') {
+    return { costUsd: null };
+  }
+
+  // Tudo mais (claude-sdk, codex-sdk, claude-compat-sdk, zai, openrouter, etc)
+  const costUsd = calculateCost(model, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens);
+  return { costUsd };
 }

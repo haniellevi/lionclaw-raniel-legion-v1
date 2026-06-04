@@ -7,10 +7,10 @@ export const featPrdValidator: Omit<AgentConfig, 'sortOrder'> = {
   name: 'Feature PRD Validator',
   description:
     'Valida user stories contra o feature-discovery-notes E o codigo real do repo. Identifica conflitos com a arquitetura existente.',
-  model: 'sonnet',
+  model: 'claude-sonnet-4-6',
   effort: 'high' as const,
   thinking: 'adaptive' as const,
-  maxTurns: 60,
+  maxTurns: 80,
   maxToolRounds: 30,
   allowedTools: ['Read', 'Write', 'Edit', 'Glob', 'Grep'],
   mcpServers: [],

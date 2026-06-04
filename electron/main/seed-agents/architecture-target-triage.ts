@@ -21,11 +21,11 @@ export const architectureTargetTriage: Omit<AgentConfig, 'sortOrder'> = {
   name: 'Architecture Target Triage',
   description:
     'Fase 2 do pipeline architecture-review: le o Map e propoe candidatos numerados de aprofundamento. Recomenda 1 e aguarda escolha do usuario.',
-  model: 'sonnet',
+  model: 'claude-sonnet-4-6',
   effort: 'high' as const,
   thinking: 'enabled' as const,
   thinkingBudget: 4000,
-  maxTurns: 50,
+  maxTurns: 80,
   maxToolRounds: 25,
   allowedTools: ['Read', 'Glob', 'Grep', 'Bash', 'Write', 'Edit'],
   mcpServers: [],

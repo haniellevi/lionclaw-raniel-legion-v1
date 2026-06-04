@@ -20,6 +20,7 @@ import {
   deleteVaultNote,
 } from './mgraph-engine';
 import type { IngestEstimate, IngestSettings, IngestJob, VaultOperation } from '../../src/types';
+import { transcribeAudioFile } from './voice-engine';
 
 const logger = createLogger('graph-ingest');
 const execAsync = promisify(exec);
@@ -411,43 +412,9 @@ export async function extractAudio(filePath: string): Promise<string> {
 }
 
 async function transcribeWithWhisper(filePath: string): Promise<string> {
-  const { getSecret } = await import('./secrets-vault');
-  const apiKey = await getSecret('OPENAI_API_KEY');
-  if (!apiKey) throw new Error('OPENAI_API_KEY not configured for Whisper STT');
-
-  const audioBuffer = fs.readFileSync(filePath);
-  const ext = path.extname(filePath).toLowerCase().replace('.', '');
-  const mimeMap: Record<string, string> = {
-    mp3: 'audio/mpeg',
-    wav: 'audio/wav',
-    ogg: 'audio/ogg',
-    webm: 'audio/webm',
-    m4a: 'audio/mp4',
-    flac: 'audio/flac',
-  };
-  const mimeType = mimeMap[ext] || 'audio/mpeg';
-  const blob = new Blob([audioBuffer], { type: mimeType });
-
-  const formData = new FormData();
-  formData.append('file', blob, path.basename(filePath));
-  formData.append('model', 'whisper-1');
-  formData.append('language', 'pt');
-  formData.append('response_format', 'json');
-
-  const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${apiKey}` },
-    body: formData,
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Whisper STT failed: ${response.status} ${errorText}`);
-  }
-
-  const result = (await response.json()) as { text?: string };
-  logger.info({ filePath, textLength: result.text?.length }, 'Whisper transcription complete');
-  return result.text || '';
+  const text = await transcribeAudioFile(filePath);
+  logger.info({ filePath, textLength: text.length }, 'Whisper transcription complete');
+  return text;
 }
 
 async function transcribeWithElevenLabs(filePath: string): Promise<string> {

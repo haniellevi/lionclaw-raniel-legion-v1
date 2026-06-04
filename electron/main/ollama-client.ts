@@ -177,6 +177,8 @@ interface OllamaToolCall {
 export interface OllamaChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string | null;
+  /** Kimi/Moonshot reasoning models require this on assistant tool-call history. */
+  reasoning_content?: string;
   tool_calls?: OllamaToolCall[];
   tool_call_id?: string;
 }
@@ -186,6 +188,7 @@ interface OllamaChatApiResponse {
   model: string;
   message?: {
     content?: string;
+    reasoning_content?: string;
     tool_calls?: OllamaToolCall[];
   };
   eval_count?: number;
@@ -218,6 +221,20 @@ export interface OllamaChatResult {
   reportedCostUsd?: number;
   /** Numero de chamadas HTTP realizadas (1 por round) */
   apiRequests: number;
+  /**
+   * True quando o JSON da resposta continha o campo `usage`. False quando ausente.
+   *
+   * Diferente de "valor de tokens zero" — zero pode ser legitimo em cache hit total.
+   * Usado por external-executor para distinguir "provider nao reportou usage" de
+   * "provider reportou usage com valor zero".
+   *
+   * Para Ollama nativo (/api/chat), sera true quando houver eval_count ou prompt_eval_count.
+   * Para OpenAI-compatible em streaming, sera true quando include_usage: true trouxer
+   * o evento de usage no stream. False quando ausente.
+   *
+   * SPEC-005 Sprint 2.2.1.
+   */
+  usageReported?: boolean;
 }
 
 /** Opcoes para ollamaChatWithTools */
@@ -341,7 +358,11 @@ async function fetchChatNonStreaming(
 
     const data = await res.json() as Record<string, unknown>;
     const choices = data.choices as Array<{
-      message: { content?: string; tool_calls?: Array<{ id?: string; function: { name: string; arguments: string | Record<string, unknown> } }> }
+      message: {
+        content?: string;
+        reasoning_content?: string;
+        tool_calls?: Array<{ id?: string; function: { name: string; arguments: string | Record<string, unknown> } }>;
+      }
     }> | undefined;
     const usage = data.usage as {
       prompt_tokens?: number;
@@ -367,6 +388,7 @@ async function fetchChatNonStreaming(
       model: (data.model as string) || model,
       message: {
         content: choices?.[0]?.message?.content,
+        reasoning_content: choices?.[0]?.message?.reasoning_content,
         tool_calls: toolCalls && toolCalls.length > 0 ? toolCalls : undefined,
       },
       eval_count: usage?.completion_tokens ?? usage?.total_tokens,
@@ -458,6 +480,8 @@ async function fetchChatStreamingWithTools(
 
     // Acumuladores para o stream
     let accumulatedContent = '';
+    let accumulatedReasoningContent = '';
+    let sawReasoningContent = false;
     const accumulatedToolCalls: Array<{
       id?: string;
       type?: string;
@@ -507,6 +531,7 @@ async function fetchChatStreamingWithTools(
         const choices = event.choices as Array<{
           delta?: {
             content?: string;
+            reasoning_content?: string;
             tool_calls?: Array<{
               index?: number;
               id?: string;
@@ -525,6 +550,14 @@ async function fetchChatStreamingWithTools(
         if (typeof delta.content === 'string' && delta.content.length > 0) {
           accumulatedContent += delta.content;
           if (onTextDelta) onTextDelta(delta.content);
+        }
+
+        // Kimi/Moonshot may stream reasoning_content alongside tool calls. If
+        // we omit it from the next assistant history message, Moonshot rejects
+        // the follow-up request with "reasoning_content is missing".
+        if (typeof delta.reasoning_content === 'string') {
+          sawReasoningContent = true;
+          accumulatedReasoningContent += delta.reasoning_content;
         }
 
         // Tool call deltas: acumula por index, concatenando fragments
@@ -581,6 +614,7 @@ async function fetchChatStreamingWithTools(
       model,
       message: {
         content: accumulatedContent,
+        reasoning_content: sawReasoningContent ? accumulatedReasoningContent : undefined,
         tool_calls: toolCalls && toolCalls.length > 0 ? toolCalls : undefined,
       },
       eval_count: usage?.completion_tokens ?? usage?.total_tokens,
@@ -666,6 +700,10 @@ export async function ollamaChatWithTools(
   let roundCount = 0;
   let finalContent = '';
   let finalModel = model;
+  // SPEC-005: track whether any round reported usage.
+  // Detect by PRESENCE of usage, not by value (zero can be a legitimate cache-hit total).
+  // For Ollama native, treat as reported when eval_count or prompt_eval_count is present.
+  let anyUsageReported = false;
 
   logger.info(
     { model, baseUrl, provider, tools: allTools.map((t) => t.function.name), maxRounds },
@@ -705,6 +743,18 @@ export async function ollamaChatWithTools(
       totalCacheHitTokens += apiResponse.cache_hit_tokens ?? 0;
       totalReportedCostUsd += apiResponse.reported_cost_usd ?? 0;
       finalModel = apiResponse.model || model;
+      // SPEC-005: For Ollama native, presence of eval_count or prompt_eval_count = usage reported.
+      // For OpenAI-compatible streaming (fetchChatStreamingWithTools), the usage field
+      // is surfaced via eval_count/prompt_eval_count when include_usage=true is set.
+      // For non-streaming (fetchChatNonStreaming), same mapping via usage.completion_tokens/prompt_tokens.
+      // We detect presence by checking if the field is non-undefined in the raw response.
+      // The mapping in fetchChatNonStreaming/fetchChatStreamingWithTools copies:
+      //   eval_count = usage.completion_tokens ?? usage.total_tokens
+      //   prompt_eval_count = usage.prompt_tokens
+      // So if either is non-undefined (even 0), usage was reported.
+      if (apiResponse.eval_count !== undefined || apiResponse.prompt_eval_count !== undefined) {
+        anyUsageReported = true;
+      }
 
       const msgContent = apiResponse.message?.content ?? '';
       const toolCalls = apiResponse.message?.tool_calls;
@@ -734,7 +784,7 @@ export async function ollamaChatWithTools(
           tool_calls: toolCallsWithIds,
         });
       } else {
-        messages.push({
+        const assistantMessage: OllamaChatMessage = {
           role: 'assistant',
           content: msgContent || null,
           tool_calls: toolCallsWithIds.map(tc => ({
@@ -745,7 +795,13 @@ export async function ollamaChatWithTools(
               arguments: JSON.stringify(tc.function.arguments),
             },
           })),
-        } as unknown as OllamaChatMessage);
+        } as unknown as OllamaChatMessage;
+        if (apiResponse.message?.reasoning_content !== undefined) {
+          assistantMessage.reasoning_content = apiResponse.message.reasoning_content;
+        }
+        messages.push({
+          ...assistantMessage,
+        });
       }
 
       // Executa cada tool e adiciona resultado ao historico.
@@ -845,6 +901,9 @@ export async function ollamaChatWithTools(
         totalPromptTokens += finalResponse.prompt_eval_count ?? 0;
         totalCacheHitTokens += finalResponse.cache_hit_tokens ?? 0;
         totalReportedCostUsd += finalResponse.reported_cost_usd ?? 0;
+        if (finalResponse.eval_count !== undefined || finalResponse.prompt_eval_count !== undefined) {
+          anyUsageReported = true;
+        }
         if (onText && finalContent) {
           onText(finalContent);
         }
@@ -867,6 +926,7 @@ export async function ollamaChatWithTools(
     cacheHitTokens: totalCacheHitTokens > 0 ? totalCacheHitTokens : undefined,
     reportedCostUsd: totalReportedCostUsd > 0 ? totalReportedCostUsd : undefined,
     apiRequests: roundCount,
+    usageReported: anyUsageReported,
   };
 }
 

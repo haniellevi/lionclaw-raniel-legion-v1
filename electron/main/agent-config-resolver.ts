@@ -25,6 +25,7 @@ const CONVERSATIONAL_AGENTS_NEEDING_INVITE = new Set([
   'tech-frontend',
   'tech-security',
   'spec-enricher',
+  'architecture-spec-enricher',
   'sprint-validator',
 ]);
 
@@ -162,6 +163,18 @@ export async function resolveAgentQueryConfig(agentId: string): Promise<AgentQue
         },
       });
       const skillsTools = getMCPToolsFromRegistry(['skills']);
+      if (skillsTools.length === 0) {
+        // Corrida da descoberta de tools MCP (fire-and-forget no boot,
+        // mcp-manager.ts:31): o registry do 'skills' ainda nao foi populado
+        // (ou a descoberta falhou). O agente recebe as INSTRUCOES de skills no
+        // prompt, mas SEM as tools mcp__skills__* no allowedTools — logo nao
+        // consegue chama-las. Skills e o unico MCP que os subagents realmente
+        // usam, por isso o aviso. Re-spawnar apos a descoberta resolve.
+        logger.warn(
+          { agentId: agent.id, skills: agent.skills },
+          'Skills MCP sem tools no registry: agente subira com instrucoes de skills mas sem as tools mcp__skills__* chamaveis (descoberta de tools MCP ainda nao concluida ou falhou)',
+        );
+      }
       tools.push(...skillsTools);
     }
 

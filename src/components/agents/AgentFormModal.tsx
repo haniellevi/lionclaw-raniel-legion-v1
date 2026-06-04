@@ -1,12 +1,23 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { X, Save, RefreshCw, AlertTriangle, Key, Wifi } from 'lucide-react';
-import type { AgentConfig, ExternalConfig, ExternalProvider, CodexConfig, MCPServerConfig, Skill } from '@/types';
+import type {
+  AgentConfig,
+  ExternalConfig,
+  ExternalProvider,
+  CodexConfig,
+  MCPServerConfig,
+  Skill,
+  ProviderStatusEntry,
+} from '@/types';
 import { PROVIDER_PRESETS, MODEL_CATALOG } from '@/lib/provider-presets';
 import type { CatalogedModel } from '@/lib/provider-presets';
+import { AGENT_CATEGORIES, CANONICAL_CATEGORY_VALUES, normalizeCategory } from '@/lib/agent-categories';
 import { ApiKeyStatusIndicator } from './ApiKeyStatusIndicator';
 import type { ApiKeyStatus } from './ApiKeyStatusIndicator';
 import { ContextWindowDisplay } from './ContextWindowDisplay';
 import { CODEX_MODELS, CODEX_DEFAULT_MODEL, CODEX_REASONING_EFFORT } from '@/constants/codex-models';
+import { CLAUDE_COMPAT_PRESETS } from '@/constants/claude-compat-presets';
+import { CLAUDE_MODELS } from '@/constants/claude-models';
 
 const TOOL_IDS = [
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'NotebookEdit',
@@ -17,11 +28,16 @@ const LOCAL_ALLOWED_TOOLS = [
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'WebSearch', 'WebFetch',
 ] as const;
 
-const CLOUD_MODELS = [
-  { value: 'sonnet', label: 'Claude Sonnet 4.6' },
-  { value: 'opus', label: 'Claude Opus 4.7' },
-  { value: 'haiku', label: 'Claude Haiku 4.5' },
-];
+const CLOUD_MODELS = CLAUDE_MODELS.map((m) => ({
+  value: m.id,
+  label: m.displayName,
+}));
+
+const ZAI_MODELS = CLAUDE_COMPAT_PRESETS.find((p) => p.id === 'zai')?.models ?? [];
+const ZAI_DEFAULT_MODEL = ZAI_MODELS[0]?.id ?? 'glm-4.7';
+
+const MINIMAX_TP_MODELS = CLAUDE_COMPAT_PRESETS.find((p) => p.id === 'minimax')?.models ?? [];
+const MINIMAX_TP_DEFAULT_MODEL = MINIMAX_TP_MODELS[0]?.id ?? 'MiniMax-M2.7';
 
 const EFFORT_OPTIONS = [
   { value: 'low', label: 'Low' },
@@ -37,9 +53,14 @@ const THINKING_OPTIONS = [
 ];
 
 const EXTERNAL_PROVIDERS: Array<{ value: ExternalProvider; label: string }> = [
-  { value: 'openrouter', label: 'OpenRouter' },
-  { value: 'openai', label: 'OpenAI' },
-  { value: 'openai-compatible', label: 'Custom (OpenAI Compatible)' },
+  { value: 'openrouter',            label: 'OpenRouter' },
+  { value: 'openai',                label: 'OpenAI' },
+  { value: 'kimi',                  label: 'Kimi (Moonshot)' },
+  { value: 'deepseek',              label: 'DeepSeek' },
+  { value: 'qwen',                  label: 'Qwen (DashScope)' },
+  { value: 'minimax-payg',          label: 'MiniMax (Pay-as-you-go)' },
+  { value: 'gemini-agent-platform', label: 'Gemini Agent Platform' },
+  { value: 'openai-compatible',     label: 'Custom (OpenAI Compatible)' },
 ];
 
 // Returns true if the model+provider combo supports explicit reasoning params
@@ -51,6 +72,16 @@ function modelSupportsReasoning(provider: ExternalProvider, model: string): bool
   if (provider === 'openrouter') {
     if (model.startsWith('openai/gpt-5')) return true;
     if (model.startsWith('qwen/qwen3.6') ) return true;
+  }
+  // Catalog-based providers: check reasoning capability
+  if (
+    provider === 'kimi' ||
+    provider === 'deepseek' ||
+    provider === 'qwen' ||
+    provider === 'minimax-payg'
+  ) {
+    const catalogEntry = MODEL_CATALOG[provider]?.find((m) => m.id === model);
+    if (catalogEntry?.reasoning && catalogEntry.reasoning.kind !== 'none') return true;
   }
   return false;
 }
@@ -73,21 +104,35 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
   // Shared fields
   const [name, setName] = useState(agent?.name || '');
   const [description, setDescription] = useState(agent?.description || '');
-  const [runtime, setRuntime] = useState<'cloud' | 'local' | 'external' | 'codex'>(agent?.runtime || 'cloud');
+  const [runtime, setRuntime] = useState<AgentConfig['runtime']>(agent?.runtime || 'cloud');
   const [systemPrompt, setSystemPrompt] = useState(agent?.systemPrompt || '');
   const [allowedTools, setAllowedTools] = useState<Set<string>>(new Set(agent?.allowedTools || []));
   const [mcpServers, setMcpServers] = useState<Set<string>>(new Set(agent?.mcpServers || []));
   const [skills, setSkills] = useState<Set<string>>(new Set(agent?.skills || []));
-  const [squad, setSquad] = useState<string>(agent?.squad || 'Desenvolvimento');
+  const [squad, setSquad] = useState<string>(agent?.squad || '');
   const [effort, setEffort] = useState<AgentConfig['effort']>(agent?.effort || 'medium');
   const [thinking, setThinking] = useState<AgentConfig['thinking']>(agent?.thinking || 'adaptive');
   const [thinkingBudget, setThinkingBudget] = useState<string>(agent?.thinkingBudget?.toString() || '');
 
   // Cloud-specific
   const [cloudModel, setCloudModel] = useState<string>(
-    agent?.runtime !== 'local' && agent?.runtime !== 'external' ? (agent?.model || 'sonnet') : 'sonnet',
+    agent?.runtime === 'cloud' ? (agent?.model || 'claude-sonnet-4-6') : 'claude-sonnet-4-6',
   );
   const [maxTurns, setMaxTurns] = useState<string>(agent?.maxTurns?.toString() || '');
+
+  // Z.ai-specific
+  const [zaiModel, setZaiModel] = useState<string>(
+    agent?.runtime === 'zai' ? (agent.model || ZAI_DEFAULT_MODEL) : ZAI_DEFAULT_MODEL,
+  );
+  const [zaiStatus, setZaiStatus] = useState<ProviderStatusEntry | null>(null);
+  const [zaiChecking, setZaiChecking] = useState(false);
+
+  // MiniMax TokenPlan-specific
+  const [minimaxTpModel, setMinimaxTpModel] = useState<string>(
+    agent?.runtime === 'minimax-tp' ? (agent.model || MINIMAX_TP_DEFAULT_MODEL) : MINIMAX_TP_DEFAULT_MODEL,
+  );
+  const [minimaxTpStatus, setMinimaxTpStatus] = useState<ProviderStatusEntry | null>(null);
+  const [minimaxTpChecking, setMinimaxTpChecking] = useState(false);
 
   // Local-specific
   const [localProvider, setLocalProvider] = useState<string>(agent?.localConfig?.provider || 'ollama');
@@ -116,11 +161,15 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
   const [extApiKeyRef, setExtApiKeyRef] = useState<string>(
     agent?.externalConfig?.apiKeyRef || PROVIDER_PRESETS['openrouter']?.vaultKey || '',
   );
+  // Defaults sugeridos para External SubAgents (SPEC-005). Aplicados quando o
+  // agente nao tem valor previo salvo, mas o usuario pode sobrescrever.
   const [extTemperature, setExtTemperature] = useState<string>(
-    agent?.externalConfig?.temperature?.toString() || '',
+    agent?.externalConfig?.temperature?.toString()
+      ?? (agent?.runtime === 'external' ? '0.7' : ''),
   );
   const [extMaxTokens, setExtMaxTokens] = useState<string>(
-    agent?.externalConfig?.maxTokens?.toString() || '',
+    agent?.externalConfig?.maxTokens?.toString()
+      ?? (agent?.runtime === 'external' ? '8000' : ''),
   );
   // Custom-provider-only fields
   const [extCustomVaultSlug, setExtCustomVaultSlug] = useState<string>('');
@@ -130,8 +179,9 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
   const [extContextWindow, setExtContextWindow] = useState<string>(
     agent?.externalConfig?.contextWindow?.toString() || '',
   );
+  // Default 50 para External (loops mais longos que Local); preserva valor salvo se existir.
   const [extMaxToolRounds, setExtMaxToolRounds] = useState<string>(
-    agent?.runtime === 'external' && agent.maxToolRounds ? agent.maxToolRounds.toString() : '5',
+    agent?.runtime === 'external' && agent.maxToolRounds ? agent.maxToolRounds.toString() : '50',
   );
 
   // Codex-specific. Sandbox is fixed at 'workspace-write' (the only sensible default
@@ -164,6 +214,58 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
   useEffect(() => {
     if (runtime === 'codex') void refreshCodexStatus();
   }, [runtime, refreshCodexStatus]);
+
+  const refreshZaiStatus = useCallback(async () => {
+    setZaiChecking(true);
+    try {
+      const status = await window.lionclaw.provider.check({
+        runtime: 'claude-compat-sdk',
+        provider: 'zai',
+      });
+      if ('error' in status) {
+        setZaiStatus({
+          runtime: 'claude-compat-sdk',
+          provider: 'zai',
+          connected: false,
+          reason: status.error,
+        });
+      } else {
+        setZaiStatus(status);
+      }
+    } finally {
+      setZaiChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (runtime === 'zai') void refreshZaiStatus();
+  }, [runtime, refreshZaiStatus]);
+
+  const refreshMinimaxTpStatus = useCallback(async () => {
+    setMinimaxTpChecking(true);
+    try {
+      const status = await window.lionclaw.provider.check({
+        runtime: 'claude-compat-sdk',
+        provider: 'minimax',
+      });
+      if ('error' in status) {
+        setMinimaxTpStatus({
+          runtime: 'claude-compat-sdk',
+          provider: 'minimax',
+          connected: false,
+          reason: (status as { error: string }).error,
+        });
+      } else {
+        setMinimaxTpStatus(status);
+      }
+    } finally {
+      setMinimaxTpChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (runtime === 'minimax-tp') void refreshMinimaxTpStatus();
+  }, [runtime, refreshMinimaxTpStatus]);
 
   const handleCodexLogin = useCallback(async () => {
     await window.lionclaw.codex.openLogin();
@@ -264,22 +366,40 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
     return () => { cancelled = true; };
   }, [runtime, extApiKeyRef, apiKeyStatus]);
 
-  // Provider change: auto-fill baseUrl and reset model
+  // Provider change: auto-fill baseUrl, model, apiKeyRef, extraHeaders from preset
   const handleProviderChange = (provider: ExternalProvider) => {
     setExtProvider(provider);
     setApiKeyStatus('unconfigured');
     setApiKeyError('');
     setExtApiKeyInput('');
 
+    // Defaults sugeridos para qualquer external provider quando o usuario nao
+    // tinha valor previo. Evita criar agente vazio que falha por max tokens 0
+    // ou temperatura sem sentido. Sobrescreve apenas se o campo estiver vazio.
+    if (!extTemperature || extTemperature.trim().length === 0) {
+      setExtTemperature('0.7');
+    }
+    if (!extMaxTokens || extMaxTokens.trim().length === 0) {
+      setExtMaxTokens('8000');
+    }
+    if (!maxToolRounds || maxToolRounds.trim().length === 0 || maxToolRounds === '5') {
+      // '5' e o default antigo do Local; para External usar 50 (loops mais longos).
+      setMaxToolRounds('50');
+    }
+
     if (provider === 'openai-compatible') {
       setExtBaseUrl('');
       setExtModel('');
       setExtApiKeyRef('');
+      setExtExtraHeaders('');
     } else {
       const preset = PROVIDER_PRESETS[provider];
       setExtBaseUrl(preset?.baseUrl || '');
       setExtModel(preset?.defaultModel || '');
       setExtApiKeyRef(preset?.vaultKey || '');
+      setExtExtraHeaders(
+        preset?.extraHeaders ? JSON.stringify(preset.extraHeaders, null, 2) : '',
+      );
 
       // Check if key is already in vault
       if (preset?.vaultKey) {
@@ -317,6 +437,16 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
           },
           keyValue,
         );
+        if ('error' in result) {
+          setApiKeyStatus('error');
+          setApiKeyError(result.error);
+          return;
+        }
+      } else if (extProvider === 'gemini-agent-platform') {
+        const result = await window.lionclaw.provider.connect({
+          provider: 'vertex-ai',
+          apiKey: keyValue,
+        });
         if ('error' in result) {
           setApiKeyStatus('error');
           setApiKeyError(result.error);
@@ -412,13 +542,18 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
     systemPrompt.trim().length >= 10;
 
   const externalKeyBlocking = runtime === 'external' && apiKeyStatus !== 'ok';
+  const zaiKeyBlocking = runtime === 'zai' && (!zaiStatus || !zaiStatus.connected);
+  const minimaxTpKeyBlocking = runtime === 'minimax-tp' && (!minimaxTpStatus || !minimaxTpStatus.connected);
 
-  const isValid = baseFieldsValid && !externalKeyBlocking;
+  const isValid = baseFieldsValid && !externalKeyBlocking && !zaiKeyBlocking && !minimaxTpKeyBlocking;
 
   // Derived state for external section
   const catalogModels: CatalogedModel[] = extProvider !== 'openai-compatible'
     ? (MODEL_CATALOG[extProvider] ?? [])
     : [];
+
+  // MCP tools selected when runtime is external — these will be dropped at runtime
+  const selectedMcpTools = Array.from(allowedTools).filter((t) => t.startsWith('mcp__'));
 
   const selectedCatalogModel = catalogModels.find((m) => m.id === extModel);
   const reasoningSupported = modelSupportsReasoning(extProvider, extModel);
@@ -430,7 +565,11 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
     name: name || '',
     description: '',
     systemPrompt: '',
-    model: cloudModel,
+    model: runtime === 'minimax-tp'
+      ? minimaxTpModel
+      : runtime === 'zai'
+        ? zaiModel
+        : cloudModel,
     allowedTools: [],
     mcpServers: [],
     isActive: true,
@@ -445,19 +584,24 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
   function buildExternalConfig(): ExternalConfig {
     const vaultKey = resolveVaultKey();
     let parsedHeaders: Record<string, string> | undefined;
-    if (extProvider !== 'openai-compatible') {
-      parsedHeaders = PROVIDER_PRESETS[extProvider]?.extraHeaders;
-    } else {
+    if (extProvider === 'openai-compatible') {
       try {
         parsedHeaders = extExtraHeaders.trim() ? JSON.parse(extExtraHeaders) as Record<string, string> : undefined;
       } catch {
         parsedHeaders = undefined;
       }
+    } else {
+      parsedHeaders = PROVIDER_PRESETS[extProvider]?.extraHeaders;
     }
+
+    // For gemini-agent-platform: no baseUrl (SDK Google gerencia endpoint internamente),
+    // and protocol is 'google-genai'. All other providers use 'openai-compatible'.
+    const isGemini = extProvider === 'gemini-agent-platform';
 
     return {
       provider: extProvider,
-      baseUrl: extBaseUrl,
+      protocol: isGemini ? 'google-genai' : 'openai-compatible',
+      baseUrl: isGemini ? undefined : extBaseUrl,
       model: extModel,
       apiKeyRef: vaultKey,
       temperature: extTemperature ? parseFloat(extTemperature) : undefined,
@@ -498,7 +642,11 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
             ? 'haiku'
             : runtime === 'codex'
               ? codexModel
-              : cloudModel,
+              : runtime === 'minimax-tp'
+                ? minimaxTpModel
+                : runtime === 'zai'
+                  ? zaiModel
+                  : cloudModel,
         allowedTools:
           runtime === 'local' && localMode === 'simple'
             ? []
@@ -529,7 +677,9 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
               : undefined,
         externalConfig: externalCfg,
         codexConfig: buildCodexConfig(),
-        squad,
+        // Normaliza a categoria para a forma canonica (lowercase + alias),
+        // impedindo duplicatas como 'Backend' vs 'backend'.
+        squad: normalizeCategory(squad),
       });
       onClose();
     } finally {
@@ -538,9 +688,11 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
   };
 
   const vaultKeyResolved = resolveVaultKey();
+  // Gemini Agent Platform has no baseUrl (SDK Google manages the endpoint);
+  // for all other providers, baseUrl is required to save+test.
   const canSaveKey = extApiKeyInput.trim().length > 0 && (
     extProvider !== 'openai-compatible' || extCustomVaultSlug.trim().length > 0
-  ) && extBaseUrl.trim().length > 0;
+  ) && (extProvider === 'gemini-agent-platform' || extBaseUrl.trim().length > 0);
 
   return (
     <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50">
@@ -588,13 +740,20 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
                 list="squad-options"
                 value={squad}
                 onChange={(e) => setSquad(e.target.value)}
-                placeholder="Ex: Desenvolvimento"
+                placeholder="Ex: backend, frontend, quality"
                 className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-amber-500/50 transition-colors"
               />
               <datalist id="squad-options">
-                {existingSquads.map((sq) => (
-                  <option key={sq} value={sq} />
+                {/* Categorias canonicas (mesma lista em qualquer instalacao) */}
+                {AGENT_CATEGORIES.map((c) => (
+                  <option key={c.value} value={c.value}>{c.label}</option>
                 ))}
+                {/* Categorias custom que ja existem no banco mas nao sao canonicas */}
+                {existingSquads
+                  .filter((sq) => !CANONICAL_CATEGORY_VALUES.includes(sq))
+                  .map((sq) => (
+                    <option key={sq} value={sq} />
+                  ))}
               </datalist>
             </div>
           </div>
@@ -604,10 +763,12 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
             <label className="block text-xs text-zinc-400 mb-1">Runtime</label>
             <select
               value={runtime}
-              onChange={(e) => setRuntime(e.target.value as 'cloud' | 'local' | 'external' | 'codex')}
+              onChange={(e) => setRuntime(e.target.value as AgentConfig['runtime'])}
               className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-500/50 transition-colors"
             >
               <option value="cloud">Cloud (Claude SDK)</option>
+              <option value="zai">Z.ai (GLM via assinatura)</option>
+              <option value="minimax-tp">MiniMax TokenPlan</option>
               <option value="local">Local (Ollama / LM Studio)</option>
               <option value="external">External (OpenRouter, OpenAI, Custom)</option>
               <option value="codex">Codex (OpenAI via OAuth)</option>
@@ -679,6 +840,241 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
                     className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-amber-500/50 transition-colors"
                   />
                 </div>
+              </div>
+            </div>
+          )}
+
+          {/* Z.AI SECTION */}
+          {runtime === 'zai' && (
+            <div className="space-y-4 p-3 rounded-lg border border-zinc-700 bg-zinc-800/30">
+              <h5 className="text-xs font-medium text-cyan-400 uppercase tracking-wide">Configuracao Z.ai</h5>
+
+              <div>
+                <label className="block text-xs text-zinc-400 mb-1">Modelo GLM</label>
+                <select
+                  value={zaiModel}
+                  onChange={(e) => setZaiModel(e.target.value)}
+                  className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-500/50 transition-colors"
+                >
+                  {ZAI_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>{m.displayName}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-zinc-400 mb-1">Effort</label>
+                  <select
+                    value={effort}
+                    onChange={(e) => setEffort(e.target.value as AgentConfig['effort'])}
+                    className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-500/50 transition-colors"
+                  >
+                    {EFFORT_OPTIONS.map((o) => (
+                      <option key={o.value} value={o.value}>{o.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-zinc-400 mb-1">Thinking</label>
+                  <select
+                    value={thinking}
+                    onChange={(e) => setThinking(e.target.value as AgentConfig['thinking'])}
+                    className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-500/50 transition-colors"
+                  >
+                    {THINKING_OPTIONS.map((o) => (
+                      <option key={o.value} value={o.value}>{o.label}</option>
+                    ))}
+                  </select>
+                </div>
+                {thinking === 'enabled' && (
+                  <div>
+                    <label className="block text-xs text-zinc-400 mb-1">Budget (tokens)</label>
+                    <input
+                      type="number"
+                      value={thinkingBudget}
+                      onChange={(e) => setThinkingBudget(e.target.value)}
+                      placeholder="Ex: 10000"
+                      className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-amber-500/50 transition-colors"
+                    />
+                  </div>
+                )}
+                <div>
+                  <label className="block text-xs text-zinc-400 mb-1">Max Turnos</label>
+                  <input
+                    type="number"
+                    value={maxTurns}
+                    onChange={(e) => setMaxTurns(e.target.value)}
+                    placeholder="Sem limite"
+                    min={1}
+                    max={100}
+                    className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-amber-500/50 transition-colors"
+                  />
+                </div>
+              </div>
+
+              <div className="p-2 rounded-lg bg-zinc-800 border border-zinc-700">
+                {zaiChecking ? (
+                  <p className="text-xs text-zinc-500">Verificando Z.ai...</p>
+                ) : zaiStatus?.connected ? (
+                  <div className="flex items-center gap-2">
+                    <span className="w-2 h-2 rounded-full bg-green-500" />
+                    <p className="text-xs text-green-400">Z.ai conectado via Vault global</p>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="flex items-center gap-2">
+                      <span className="w-2 h-2 rounded-full bg-red-500" />
+                      <p className="text-xs text-red-400">Z.ai nao conectado</p>
+                    </div>
+                    {zaiStatus?.reason && (
+                      <p className="text-[10px] text-zinc-500">{zaiStatus.reason}</p>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={refreshZaiStatus}
+                disabled={zaiChecking}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-700 hover:bg-zinc-600 text-xs text-zinc-100 transition-colors disabled:opacity-50"
+              >
+                {zaiChecking ? 'Verificando...' : 'Reverificar conexao'}
+              </button>
+
+              <div className="p-2 rounded-lg bg-zinc-800/50 border border-zinc-700/50">
+                <p className="text-xs text-zinc-500">
+                  Usa o Claude Agent SDK em processo separado apontando para Z.ai. Tools, MCPs e Skills do LionClaw continuam disponiveis para este runtime.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* MINIMAX TOKENPLAN SECTION */}
+          {runtime === 'minimax-tp' && (
+            <div className="space-y-4 p-3 rounded-lg border border-zinc-700 bg-zinc-800/30">
+              <h5 className="text-xs font-medium text-purple-400 uppercase tracking-wide">Configuracao MiniMax TokenPlan</h5>
+
+              <div>
+                <label className="block text-xs text-zinc-400 mb-1">Modelo</label>
+                <select
+                  value={minimaxTpModel}
+                  onChange={(e) => setMinimaxTpModel(e.target.value)}
+                  className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-500/50 transition-colors"
+                >
+                  {MINIMAX_TP_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.displayName}
+                      {m.supportTier === 'parameter-only' && ' (parameter-only)'}
+                      {m.supportTier === 'highspeed-only' && ' (highspeed only)'}
+                    </option>
+                  ))}
+                </select>
+                {(() => {
+                  const sel = MINIMAX_TP_MODELS.find((m) => m.id === minimaxTpModel);
+                  if (sel?.notes) {
+                    return <p className="text-xs text-yellow-600 mt-1">{sel.notes}</p>;
+                  }
+                  return null;
+                })()}
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-zinc-400 mb-1">Effort</label>
+                  <select
+                    value={effort}
+                    onChange={(e) => setEffort(e.target.value as AgentConfig['effort'])}
+                    className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-500/50 transition-colors"
+                  >
+                    {EFFORT_OPTIONS.map((o) => (
+                      <option key={o.value} value={o.value}>{o.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-zinc-400 mb-1">Thinking</label>
+                  <select
+                    value={thinking}
+                    onChange={(e) => setThinking(e.target.value as AgentConfig['thinking'])}
+                    className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-500/50 transition-colors"
+                  >
+                    {THINKING_OPTIONS.map((o) => (
+                      <option key={o.value} value={o.value}>{o.label}</option>
+                    ))}
+                  </select>
+                </div>
+                {thinking === 'enabled' && (
+                  <div>
+                    <label className="block text-xs text-zinc-400 mb-1">Budget (tokens)</label>
+                    <input
+                      type="number"
+                      value={thinkingBudget}
+                      onChange={(e) => setThinkingBudget(e.target.value)}
+                      placeholder="Ex: 10000"
+                      className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-amber-500/50 transition-colors"
+                    />
+                  </div>
+                )}
+                <div>
+                  <label className="block text-xs text-zinc-400 mb-1">Max Turnos</label>
+                  <input
+                    type="number"
+                    value={maxTurns}
+                    onChange={(e) => setMaxTurns(e.target.value)}
+                    placeholder="Sem limite"
+                    min={1}
+                    max={100}
+                    className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-amber-500/50 transition-colors"
+                  />
+                </div>
+              </div>
+
+              <div className="p-2 rounded-lg bg-zinc-800 border border-zinc-700">
+                {minimaxTpChecking ? (
+                  <p className="text-xs text-zinc-500">Verificando MiniMax TokenPlan...</p>
+                ) : minimaxTpStatus?.connected ? (
+                  <div className="flex items-center gap-2">
+                    <span className="w-2 h-2 rounded-full bg-green-500" />
+                    <p className="text-xs text-green-400">MiniMax TokenPlan conectado via Vault global</p>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="flex items-center gap-2">
+                      <span className="w-2 h-2 rounded-full bg-red-500" />
+                      <p className="text-xs text-red-400">
+                        {minimaxTpStatus?.reason === 'secret-missing'
+                          ? 'Chave removida do Vault - reconectar em Settings'
+                          : 'Nao conectado - configurar em Settings > Provedores externos'}
+                      </p>
+                    </div>
+                    {minimaxTpStatus?.reason && minimaxTpStatus.reason !== 'secret-missing' && (
+                      <p className="text-[10px] text-zinc-500">{minimaxTpStatus.reason}</p>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={refreshMinimaxTpStatus}
+                disabled={minimaxTpChecking}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-700 hover:bg-zinc-600 text-xs text-zinc-100 transition-colors disabled:opacity-50"
+              >
+                {minimaxTpChecking ? 'Verificando...' : 'Reverificar conexao'}
+              </button>
+
+              <div className="p-2 rounded-lg bg-purple-900/20 border border-purple-700/30">
+                <p className="text-xs text-purple-300">
+                  Usando key compartilhada com Settings &gt; MiniMax TokenPlan. Configurada via Provedores externos.
+                </p>
+              </div>
+
+              <div className="p-2 rounded-lg bg-zinc-800/50 border border-zinc-700/50">
+                <p className="text-xs text-zinc-500">
+                  Usa o Claude Agent SDK em processo separado apontando para MiniMax. Tools, MCPs e Skills do LionClaw continuam disponiveis para este runtime. Custo exibido e estimativa equivalente pay-as-you-go.
+                </p>
               </div>
             </div>
           )}
@@ -828,20 +1224,22 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
                 </select>
               </div>
 
-              {/* Base URL */}
-              <div>
-                <label className="block text-xs text-zinc-400 mb-1">Base URL</label>
-                <input
-                  value={extBaseUrl}
-                  onChange={(e) => setExtBaseUrl(e.target.value)}
-                  placeholder="https://openrouter.ai/api/v1"
-                  className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-amber-500/50 transition-colors"
-                  readOnly={extProvider !== 'openai-compatible'}
-                />
-                {extProvider !== 'openai-compatible' && (
-                  <p className="text-[10px] text-zinc-600 mt-1">Auto-preenchido pelo preset do provider.</p>
-                )}
-              </div>
+              {/* Base URL — hidden for gemini-agent-platform (SDK Google manages endpoint) */}
+              {extProvider !== 'gemini-agent-platform' && (
+                <div>
+                  <label className="block text-xs text-zinc-400 mb-1">Base URL</label>
+                  <input
+                    value={extBaseUrl}
+                    onChange={(e) => setExtBaseUrl(e.target.value)}
+                    placeholder="https://openrouter.ai/api/v1"
+                    className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-amber-500/50 transition-colors"
+                    readOnly={extProvider !== 'openai-compatible'}
+                  />
+                  {extProvider !== 'openai-compatible' && (
+                    <p className="text-[10px] text-zinc-600 mt-1">Auto-preenchido pelo preset do provider.</p>
+                  )}
+                </div>
+              )}
 
               {/* Custom-only: vault key slug */}
               {extProvider === 'openai-compatible' && (
@@ -864,6 +1262,16 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
                       Vault key: HARNESS_CUSTOM_{extCustomVaultSlug.toUpperCase()}_KEY
                     </p>
                   )}
+                </div>
+              )}
+
+              {/* Gemini: shared key note */}
+              {extProvider === 'gemini-agent-platform' && (
+                <div className="p-2 rounded-lg bg-blue-500/10 border border-blue-500/30">
+                  <p className="text-xs text-blue-300">
+                    Usando key compartilhada com Settings &gt; Vertex Gemini.
+                    A referencia fica congelada no agente apos salvar.
+                  </p>
                 </div>
               )}
 
@@ -1313,6 +1721,18 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
             />
           </div>
         </div>
+
+        {/* MCP warning banner for external runtime */}
+        {runtime === 'external' && selectedMcpTools.length > 0 && (
+          <div className="px-5 py-2 bg-yellow-100 border-t border-yellow-400 text-yellow-800">
+            <div className="flex items-start gap-2">
+              <AlertTriangle size={14} className="mt-0.5 shrink-0 text-yellow-700" />
+              <p className="text-xs">
+                Atencao: o runtime External nao suporta MCP. As {selectedMcpTools.length} tool{selectedMcpTools.length !== 1 ? 's' : ''} MCP selecionada{selectedMcpTools.length !== 1 ? 's' : ''} serao ignoradas em runtime.
+              </p>
+            </div>
+          </div>
+        )}
 
         {/* Footer */}
         <div className="flex items-center justify-end gap-2 px-5 py-4 border-t border-zinc-800">

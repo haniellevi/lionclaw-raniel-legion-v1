@@ -128,7 +128,9 @@ async function keytarDelete(key: string): Promise<void> {
 export async function getSecret(key: string): Promise<string | null> {
   try {
     const value = await keytarGet(key);
-    logger.debug({ key }, 'keytar: secret retrieved');
+    // Successful reads are intentionally silent. MCP wrappers can request
+    // several env keys on every Codex startup; logging each hit floods the app
+    // log and exposes secret names even though values are never printed.
     return value;
   } catch (error) {
     logger.warn({ key, error }, 'keytar unavailable for get, falling back to encrypted file');

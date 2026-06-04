@@ -18,7 +18,7 @@ export const securityStandardsChecker: Omit<AgentConfig, 'sortOrder'> = {
   effort: 'medium' as const,
   thinking: 'enabled' as const,
   thinkingBudget: 6000,
-  maxTurns: 20,
+  maxTurns: 80,
   maxToolRounds: 15,
   allowedTools: ['Read', 'Grep', 'Glob'],
   mcpServers: [],

@@ -22,7 +22,7 @@ export const repoProfiler: Omit<AgentConfig, 'sortOrder'> = {
   effort: 'low' as const,
   thinking: 'disabled' as const,
   thinkingBudget: 0,
-  maxTurns: 8,
+  maxTurns: 80,
   maxToolRounds: 8,
   allowedTools: ['Read', 'Glob', 'Grep'],
   mcpServers: [],

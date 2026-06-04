@@ -108,6 +108,83 @@ export function getPipelineDocsContext(
 }
 
 // ---------------------------------------------------------------------------
+// Design snapshot paths (development-v2 phase 5 lock outputs)
+// ---------------------------------------------------------------------------
+//
+// Antes: o snapshot do design ficava em
+//   `<projectPath>/.lionclaw/pipelines/development-v2/<runId>/open-design/snapshots/latest/`
+// Problema: caminho oculto sob `.lionclaw/`, fora do `cwd` dos agentes do
+// pipeline (Codex/Claude), que precisam ler o design-contract.json e o HTML.
+//
+// Agora: tudo vai pra `<projectPath>/docs/Docs<docsId>/design/` — junto com
+// PRD/stories/discovery. Agentes acessam diretamente sem permission tricks.
+//
+// 5 arquivos oficiais do Design Lock (SPEC L844-852):
+//   - artifact.html
+//   - design-contract.json
+//   - design-brief.md
+//   - manifest.json
+//   - design-lock-report.md
+
+export interface DesignSnapshotPaths {
+  snapshotDir: string;
+  artifactHtmlPath: string;
+  contractPath: string;
+  briefPath: string;
+  manifestPath: string;
+  lockReportPath: string;
+}
+
+/**
+ * Resolve os 5 paths do snapshot do design dentro de
+ * `<projectPath>/docs/Docs<docsId>/design/`. Cria o diretorio se ainda nao
+ * existe. Retorna `null` se `pipelineDocsId` for null (projeto sem docs
+ * context — caso anomalo no dev-v2, mas defensivo).
+ */
+export function resolveDesignSnapshotPaths(
+  projectPath: string,
+  pipelineDocsId: string | null,
+): DesignSnapshotPaths | null {
+  if (!pipelineDocsId) return null;
+  const ctx = getPipelineDocsContext(projectPath, pipelineDocsId);
+  if (!ctx) return null;
+
+  const snapshotDir = path.join(ctx.docsDir, 'design');
+  if (!fs.existsSync(snapshotDir)) fs.mkdirSync(snapshotDir, { recursive: true });
+
+  return {
+    snapshotDir,
+    artifactHtmlPath: path.join(snapshotDir, 'artifact.html'),
+    contractPath: path.join(snapshotDir, 'design-contract.json'),
+    briefPath: path.join(snapshotDir, 'design-brief.md'),
+    manifestPath: path.join(snapshotDir, 'manifest.json'),
+    lockReportPath: path.join(snapshotDir, 'design-lock-report.md'),
+  };
+}
+
+/**
+ * Resolve o artifact oficial da fase 4 do Development V2: o prompt final
+ * enviado ao Open Design. Esse prompt eh o output da fase antes do Design Lock.
+ */
+export function resolveOpenDesignPromptPath(
+  projectPath: string,
+  pipelineDocsId: string | null,
+): string {
+  if (pipelineDocsId) {
+    const ctx = getPipelineDocsContext(projectPath, pipelineDocsId);
+    if (ctx) {
+      const designDir = path.join(ctx.docsDir, 'design');
+      if (!fs.existsSync(designDir)) fs.mkdirSync(designDir, { recursive: true });
+      return path.join(designDir, 'open-design-prompt.md');
+    }
+  }
+
+  const fallbackDir = path.join(projectPath, '.lionclaw', 'open-design');
+  if (!fs.existsSync(fallbackDir)) fs.mkdirSync(fallbackDir, { recursive: true });
+  return path.join(fallbackDir, 'open-design-prompt.md');
+}
+
+// ---------------------------------------------------------------------------
 // Project document path resolvers (SPEC, SPEC_PROGRESS, PRD, Discovery)
 // ---------------------------------------------------------------------------
 //

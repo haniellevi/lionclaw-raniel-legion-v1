@@ -24,6 +24,7 @@ import {
   SECURITY_PIPELINE_PHASES,
   FEATURE_PIPELINE_PHASES,
   ARCHITECTURE_REVIEW_PIPELINE_PHASES,
+  DEVELOPMENT_V2_PIPELINE_PHASES,
   type PipelineType,
   type PhaseDefinition,
 } from '@/types/pipeline';
@@ -38,17 +39,17 @@ function phasesForPipelineType(pipelineType: PipelineType): PhaseDefinition[] {
   if (pipelineType === 'security') return SECURITY_PIPELINE_PHASES;
   if (pipelineType === 'feature') return FEATURE_PIPELINE_PHASES;
   if (pipelineType === 'architecture-review') return ARCHITECTURE_REVIEW_PIPELINE_PHASES;
+  if (pipelineType === 'development-v2') return DEVELOPMENT_V2_PIPELINE_PHASES;
   return PIPELINE_PHASES;
 }
 
-// Loop phase numbers (coder + evaluator) — 13/14 em dev/feature, 10/11 em
-// security/architecture-review. Usado pelas tabelas de sprint pra separar
-// linhas de loop das de auto/conversation.
+// Loop phase numbers (coder + evaluator) resolvidos DINAMICAMENTE pela tabela de
+// fases via agentId. Imune a renumeracoes (ex: dev-v2 16/17 apos o Design Plan).
 function loopPhaseNumbers(pipelineType: PipelineType): { coder: number; evaluator: number } {
-  if (pipelineType === 'security' || pipelineType === 'architecture-review') {
-    return { coder: 10, evaluator: 11 };
-  }
-  return { coder: 13, evaluator: 14 };
+  const phases = phasesForPipelineType(pipelineType);
+  const coder = phases.find((p) => p.agentId === 'harness-coder')?.number ?? 13;
+  const evaluator = phases.find((p) => p.agentId === 'harness-evaluator')?.number ?? 14;
+  return { coder, evaluator };
 }
 
 // ---- Phase CSS variables (--phase-1 through --phase-14) ----
@@ -102,6 +103,123 @@ function formatCost(usd: number): string {
   if (usd < 0.001) return '<$0.001';
   if (usd < 0.01) return `$${usd.toFixed(4)}`;
   return `$${usd.toFixed(3)}`;
+}
+
+/**
+ * SPEC-005 Sprint 4: formata custo levando em conta costStatus do metadata.
+ * Se costStatus === 'unknown', exibe "Custo nao estimado" independente do valor.
+ *
+ * SPEC-006: se costEstimationKind === 'subscription-equivalent-payg', exibe
+ * prefixo "~" e sufixo "(est. PAYG)" para indicar que e estimativa, nao cobranca real.
+ */
+export function formatCostWithMeta(
+  costUsd: number,
+  metadata?: Record<string, unknown>,
+): string {
+  const costStatus = (metadata?.costStatus as string | undefined) ?? 'known';
+  if (costStatus === 'unknown') return 'Custo nao estimado';
+  const costEstimationKind = metadata?.costEstimationKind as string | undefined;
+  if (costEstimationKind === 'subscription-equivalent-payg') {
+    // Estimativa equivalente PAYG: prefixo ~ e sufixo para diferenciar de cobranca real.
+    const base = formatCost(costUsd);
+    return `~${base} (est. PAYG)`;
+  }
+  return formatCost(costUsd);
+}
+
+/**
+ * SPEC-005 Sprint 4: formata tokens levando em conta tokenStatus do metadata.
+ * Se tokenStatus === 'not_reported', exibe "tokens nao reportados".
+ */
+export function formatTokensWithMeta(
+  inputTokens: number,
+  outputTokens: number,
+  metadata?: Record<string, unknown>,
+): string {
+  const tokenStatus = (metadata?.tokenStatus as string | undefined) ?? 'reported';
+  if (tokenStatus === 'not_reported') return 'tokens nao reportados';
+  const total = inputTokens + outputTokens;
+  return formatTokens(total);
+}
+
+/**
+ * SPEC-005 Sprint 4: resolve o provider para filtros/relatorios.
+ * Fases novas tem metadata.provider. Fases legadas usam runtime como fallback.
+ */
+export function resolveProviderForDisplay(
+  metadata: Record<string, unknown> | undefined,
+  runtime: string | null,
+): string {
+  return (metadata?.provider as string | undefined) ?? runtime ?? 'unknown';
+}
+
+function isUnknownCostPhase(phase: PipelinePhaseMetrics): boolean {
+  return phase.metadata?.costStatus === 'unknown' || (phase.unknownCostCount ?? 0) > 0;
+}
+
+function formatAggregatedCost(costUsd: number, hasUnknownCost: boolean): string {
+  if (!hasUnknownCost) return formatCost(costUsd);
+  if (costUsd > 0) return `${formatCost(costUsd)} + nao estim.`;
+  return 'Custo nao estimado';
+}
+
+function isSyntheticSecurityAuditWrapperPhase(
+  phase: PipelinePhaseMetrics,
+  pipelineType: PipelineType,
+): boolean {
+  return pipelineType === 'security'
+    && phase.phaseNumber === 2
+    && phase.agentId === 'multi-agent'
+    && phase.metadata?.auditAgent !== true;
+}
+
+function buildDisplayMetrics(
+  metrics: PipelineMetricsResult,
+  pipelineType: PipelineType,
+): PipelineMetricsResult {
+  const phases = metrics.phases.filter(
+    (phase) => !isSyntheticSecurityAuditWrapperPhase(phase, pipelineType),
+  );
+  const sprintPhases = metrics.sprintPhases.filter(
+    (phase) => !isSyntheticSecurityAuditWrapperPhase(phase, pipelineType),
+  );
+
+  const totals = phases.reduce(
+    (acc, phase) => ({
+      inputTokens: acc.inputTokens + phase.inputTokens,
+      outputTokens: acc.outputTokens + phase.outputTokens,
+      cacheTokens: acc.cacheTokens + phase.cacheReadTokens + phase.cacheCreationTokens,
+      costUsd: acc.costUsd + phase.costUsd,
+      durationMs: acc.durationMs + phase.durationMs,
+      toolUses: acc.toolUses + phase.toolUses,
+      apiRequests: acc.apiRequests + phase.apiRequests,
+    }),
+    {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheTokens: 0,
+      costUsd: 0,
+      durationMs: 0,
+      toolUses: 0,
+      apiRequests: 0,
+    },
+  );
+
+  const cloudCost = phases
+    .filter((phase) => phase.runtime !== 'local')
+    .reduce((acc, phase) => acc + phase.costUsd, 0);
+  const localCost = phases
+    .filter((phase) => phase.runtime === 'local')
+    .reduce((acc, phase) => acc + phase.costUsd, 0);
+
+  return {
+    ...metrics,
+    totals,
+    cloudCost,
+    localCost,
+    phases,
+    sprintPhases,
+  };
 }
 
 function formatDuration(ms: number): string {
@@ -241,7 +359,7 @@ function BarRow({ label, value, maxValue, formattedValue, barColor, barCssVar, b
           }}
         />
       </div>
-      <span className="text-xs text-zinc-400 w-20 text-right shrink-0 font-mono">
+      <span className="text-xs text-zinc-400 w-32 text-right shrink-0 font-mono">
         {formattedValue}
       </span>
       {extra !== undefined && (
@@ -257,9 +375,11 @@ function BarRow({ label, value, maxValue, formattedValue, barColor, barCssVar, b
 
 interface KpiSectionProps {
   metrics: PipelineMetricsResult;
+  pipelineType: PipelineType;
 }
 
-function KpiSection({ metrics }: KpiSectionProps) {
+function KpiSection({ metrics, pipelineType }: KpiSectionProps) {
+  const { coder: coderNum, evaluator: evalNum } = loopPhaseNumbers(pipelineType);
   const { totals } = metrics;
   const totalTokens = totals.inputTokens + totals.outputTokens + totals.cacheTokens;
 
@@ -278,12 +398,17 @@ function KpiSection({ metrics }: KpiSectionProps) {
   const codexCostKpi = metrics.phases
     .filter((p) => p.runtime === 'codex')
     .reduce((sum, p) => sum + p.costUsd, 0);
-  const trueCloudCostKpi = Math.max(0, metrics.cloudCost - externalCostKpi - codexCostKpi);
+  const zaiCostKpi = metrics.phases
+    .filter((p) => p.runtime === 'zai')
+    .reduce((sum, p) => sum + p.costUsd, 0);
+  const hasZaiKpi = metrics.phases.some((p) => p.runtime === 'zai');
+  const trueCloudCostKpi = Math.max(0, metrics.cloudCost - externalCostKpi - codexCostKpi - zaiCostKpi);
 
   const costSubParts: string[] = [`Cloud: ${formatCost(trueCloudCostKpi)}`];
   if (metrics.localCost > 0) costSubParts.push(`Local: ${formatCost(metrics.localCost)}`);
   if (externalCostKpi > 0)   costSubParts.push(`Ext: ${formatCost(externalCostKpi)}`);
   if (codexCostKpi > 0)      costSubParts.push(`Codex: ${formatCost(codexCostKpi)}`);
+  if (hasZaiKpi)             costSubParts.push(`Z.ai: ${formatCost(zaiCostKpi)}`);
 
   return (
     <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
@@ -303,8 +428,7 @@ function KpiSection({ metrics }: KpiSectionProps) {
         label="Total Rounds"
         value={String(
           metrics.sprintPhases.filter((p) =>
-            p.phaseNumber === 10 || p.phaseNumber === 11 ||
-            p.phaseNumber === 13 || p.phaseNumber === 14,
+            p.phaseNumber === coderNum || p.phaseNumber === evalNum,
           ).length,
         )}
         sub={`${metrics.sprintPhases.length} execucoes de loop`}
@@ -348,17 +472,22 @@ function PhaseBarChart({ phases, pipelineType }: PhaseBarChartProps) {
     );
   }
 
-  const phaseMap = new Map<number, number>();
+  const phaseMap = new Map<number, { costUsd: number; hasUnknownCost: boolean }>();
   for (const p of phases) {
-    phaseMap.set(p.phaseNumber, (phaseMap.get(p.phaseNumber) ?? 0) + p.costUsd);
+    const existing = phaseMap.get(p.phaseNumber) ?? { costUsd: 0, hasUnknownCost: false };
+    phaseMap.set(p.phaseNumber, {
+      costUsd: existing.costUsd + p.costUsd,
+      hasUnknownCost: existing.hasUnknownCost || isUnknownCostPhase(p),
+    });
   }
 
   const rows = Array.from(phaseMap.entries())
     .sort(([a], [b]) => phaseSortKey(a) - phaseSortKey(b))
-    .map(([phaseNumber, costUsd]) => ({
+    .map(([phaseNumber, data]) => ({
       phaseNumber,
       label: phaseDisplayNames[phaseNumber] ?? `Fase ${phaseNumber}`,
-      costUsd,
+      costUsd: data.costUsd,
+      hasUnknownCost: data.hasUnknownCost,
       type: classifyPhase(phaseNumber, pipelineType),
     }));
 
@@ -372,7 +501,7 @@ function PhaseBarChart({ phases, pipelineType }: PhaseBarChartProps) {
           label={`${phaseDisplayLabel(row.phaseNumber)}. ${row.label}`}
           value={row.costUsd}
           maxValue={maxCost}
-          formattedValue={formatCost(row.costUsd)}
+          formattedValue={formatAggregatedCost(row.costUsd, row.hasUnknownCost)}
           barColor={phaseTypeColor(row.type)}
           barCssVar={phaseVarColor(row.phaseNumber, pipelineType)}
           badge={phaseTypeLabel(row.type)}
@@ -401,14 +530,18 @@ interface AgentBarChartProps {
 }
 
 function AgentBarChart({ phases, agentNames }: AgentBarChartProps) {
-  const agentMap = new Map<string, number>();
+  const agentMap = new Map<string, { costUsd: number; hasUnknownCost: boolean }>();
   for (const p of phases) {
     const key = p.agentId ?? p.phaseName;
-    agentMap.set(key, (agentMap.get(key) ?? 0) + p.costUsd);
+    const existing = agentMap.get(key) ?? { costUsd: 0, hasUnknownCost: false };
+    agentMap.set(key, {
+      costUsd: existing.costUsd + p.costUsd,
+      hasUnknownCost: existing.hasUnknownCost || isUnknownCostPhase(p),
+    });
   }
 
   const rows = Array.from(agentMap.entries())
-    .sort(([, a], [, b]) => b - a)
+    .sort(([, a], [, b]) => b.costUsd - a.costUsd)
     .slice(0, 10);
 
   if (rows.length === 0) {
@@ -417,17 +550,17 @@ function AgentBarChart({ phases, agentNames }: AgentBarChartProps) {
     );
   }
 
-  const maxCost = Math.max(...rows.map(([, v]) => v), 0.0001);
+  const maxCost = Math.max(...rows.map(([, v]) => v.costUsd), 0.0001);
 
   return (
     <div className="space-y-2">
-      {rows.map(([agentId, costUsd]) => (
+      {rows.map(([agentId, data]) => (
         <BarRow
           key={agentId}
           label={agentNames[agentId] ?? agentId}
-          value={costUsd}
+          value={data.costUsd}
           maxValue={maxCost}
-          formattedValue={formatCost(costUsd)}
+          formattedValue={formatAggregatedCost(data.costUsd, data.hasUnknownCost)}
           barColor="bg-amber-500"
         />
       ))}
@@ -457,14 +590,15 @@ function SecurityAuditBreakdown({ phases, agentNames }: SecurityAuditBreakdownPr
   }
 
   // Aggregate by agentId (there should be one per agent, but guard just in case)
-  const agentMap = new Map<string, { costUsd: number; findingsCount: number }>();
+  const agentMap = new Map<string, { costUsd: number; findingsCount: number; hasUnknownCost: boolean }>();
   for (const p of auditRows) {
     const key = p.agentId ?? 'desconhecido';
-    const existing = agentMap.get(key) ?? { costUsd: 0, findingsCount: 0 };
+    const existing = agentMap.get(key) ?? { costUsd: 0, findingsCount: 0, hasUnknownCost: false };
     const findings = typeof p.metadata?.findingsCount === 'number' ? p.metadata.findingsCount : 0;
     agentMap.set(key, {
       costUsd: existing.costUsd + p.costUsd,
       findingsCount: existing.findingsCount + findings,
+      hasUnknownCost: existing.hasUnknownCost || isUnknownCostPhase(p),
     });
   }
 
@@ -474,6 +608,7 @@ function SecurityAuditBreakdown({ phases, agentNames }: SecurityAuditBreakdownPr
   const maxCost = Math.max(...rows.map(([, v]) => v.costUsd), 0.0001);
   const totalCost = rows.reduce((acc, [, v]) => acc + v.costUsd, 0);
   const totalFindings = rows.reduce((acc, [, v]) => acc + v.findingsCount, 0);
+  const totalHasUnknownCost = rows.some(([, v]) => v.hasUnknownCost);
 
   return (
     <div className="space-y-2">
@@ -483,7 +618,7 @@ function SecurityAuditBreakdown({ phases, agentNames }: SecurityAuditBreakdownPr
           label={agentNames[agentId] ?? agentId}
           value={data.costUsd}
           maxValue={maxCost}
-          formattedValue={formatCost(data.costUsd)}
+          formattedValue={formatAggregatedCost(data.costUsd, data.hasUnknownCost)}
           barColor="bg-orange-500"
           barCssVar="var(--security-phase-2)"
           extra={data.findingsCount > 0 ? `(${data.findingsCount})` : ''}
@@ -495,7 +630,9 @@ function SecurityAuditBreakdown({ phases, agentNames }: SecurityAuditBreakdownPr
       <div className="flex items-center justify-between pt-3 border-t border-zinc-800 mt-2">
         <span className="text-[11px] text-zinc-500">
           Total:{'  '}
-          <span className="text-zinc-300 font-mono font-medium">{formatCost(totalCost)}</span>
+          <span className="text-zinc-300 font-mono font-medium">
+            {formatAggregatedCost(totalCost, totalHasUnknownCost)}
+          </span>
         </span>
         {totalFindings > 0 && (
           <span className="text-[11px] text-red-400 font-medium">
@@ -518,7 +655,8 @@ interface SprintBarData {
   evalModel: string | null;
 }
 
-function buildSprintBarData(sprintPhases: PipelinePhaseMetrics[]): SprintBarData[] {
+function buildSprintBarData(sprintPhases: PipelinePhaseMetrics[], pipelineType: PipelineType): SprintBarData[] {
+  const { coder: coderNum, evaluator: evalNum } = loopPhaseNumbers(pipelineType);
   const sprintMap = new Map<number, SprintBarData>();
 
   for (const p of sprintPhases) {
@@ -541,10 +679,10 @@ function buildSprintBarData(sprintPhases: PipelinePhaseMetrics[]): SprintBarData
     }
 
     const entry = sprintMap.get(si)!;
-    if (p.phaseNumber === 13 || p.phaseNumber === 10) {
+    if (p.phaseNumber === coderNum) {
       entry.coderCost += p.costUsd;
       entry.coderModel = p.model ?? entry.coderModel;
-    } else if (p.phaseNumber === 14 || p.phaseNumber === 11) {
+    } else if (p.phaseNumber === evalNum) {
       entry.evalCost += p.costUsd;
       entry.evalModel = p.model ?? entry.evalModel;
     }
@@ -556,10 +694,11 @@ function buildSprintBarData(sprintPhases: PipelinePhaseMetrics[]): SprintBarData
 
 interface SprintCostChartProps {
   sprintPhases: PipelinePhaseMetrics[];
+  pipelineType: PipelineType;
 }
 
-function SprintCostChart({ sprintPhases }: SprintCostChartProps) {
-  const rows = buildSprintBarData(sprintPhases);
+function SprintCostChart({ sprintPhases, pipelineType }: SprintCostChartProps) {
+  const rows = buildSprintBarData(sprintPhases, pipelineType);
 
   if (rows.length === 0) {
     return (
@@ -668,14 +807,31 @@ function PhaseRow({
           {phaseTypeLabel(type)}
         </span>
       </td>
-      <td className="px-4 py-2 text-zinc-400 text-xs font-mono max-w-[140px] truncate" title={phase.model ?? undefined}>
-        {phase.model ?? '-'}
+      <td className="px-4 py-2 text-zinc-400 text-xs font-mono max-w-[140px] truncate">
+        {phase.model ? (
+          <span
+            className="cursor-default"
+            title={[
+              `Modelo: ${phase.model}`,
+              phase.agentId ? `Agent: ${agentNames?.[phase.agentId] ?? phase.agentId}` : null,
+              phase.runtime ? `Runtime: ${phase.runtime}` : null,
+              `Provider: ${resolveProviderForDisplay(phase.metadata, phase.runtime)}`,
+              phase.metadata?.tokenStatus ? `Tokens: ${String(phase.metadata.tokenStatus)}` : null,
+              phase.metadata?.costStatus ? `Custo: ${String(phase.metadata.costStatus)}` : null,
+              phase.metadata?.costEstimationKind === 'subscription-equivalent-payg'
+                ? 'Custo: estimativa equivalente pay-as-you-go.\nToken Plan desconta da quota primeiro.'
+                : null,
+            ].filter(Boolean).join('\n')}
+          >
+            {shortenModel(phase.model)}
+          </span>
+        ) : '-'}
       </td>
       <td className="px-4 py-2 text-zinc-300 text-right font-mono">
-        {formatCost(phase.costUsd)}
+        {formatCostWithMeta(phase.costUsd, phase.metadata)}
       </td>
       <td className="px-4 py-2 text-zinc-400 text-right">
-        {formatTokens(phase.inputTokens + phase.outputTokens)}
+        {formatTokensWithMeta(phase.inputTokens, phase.outputTokens, phase.metadata)}
       </td>
       <td className="px-4 py-2 text-zinc-400 text-right">
         {formatDuration(phase.durationMs)}
@@ -853,10 +1009,12 @@ function PhaseTable({ phases, agentNames, pipelineType }: PhaseTableProps) {
 
 interface SprintTableProps {
   sprintPhases: PipelinePhaseMetrics[];
+  pipelineType: PipelineType;
 }
 
-function SprintDetailTable({ sprintPhases }: SprintTableProps) {
-  const rows = buildSprintBarData(sprintPhases);
+function SprintDetailTable({ sprintPhases, pipelineType }: SprintTableProps) {
+  const { coder: coderNum } = loopPhaseNumbers(pipelineType);
+  const rows = buildSprintBarData(sprintPhases, pipelineType);
 
   const sprintExtras = new Map<
     number,
@@ -904,7 +1062,7 @@ function SprintDetailTable({ sprintPhases }: SprintTableProps) {
             const extras = sprintExtras.get(row.sprintIndex);
             const coderRounds = sprintPhases.filter(
               (p) =>
-                (p.phaseNumber === 13 || p.phaseNumber === 10) &&
+                p.phaseNumber === coderNum &&
                 ((p.sprintIndex ?? -1) >= 0 ? p.sprintIndex === row.sprintIndex
                   : (typeof p.metadata?.sprintIndex === 'number' ? p.metadata.sprintIndex === row.sprintIndex : false)),
             ).length;
@@ -994,21 +1152,26 @@ function CloudLocalSection({ cloudCost, localCost, phases }: CloudLocalSectionPr
   const codexCost = phases
     .filter((p) => p.runtime === 'codex')
     .reduce((sum, p) => sum + p.costUsd, 0);
-  // cloudCost from db = everything NOT 'local' (includes external + codex). Recalculate true cloud cost.
-  const trueCloudCost = Math.max(0, cloudCost - externalCost - codexCost);
+  const zaiCost = phases
+    .filter((p) => p.runtime === 'zai')
+    .reduce((sum, p) => sum + p.costUsd, 0);
+  // cloudCost from db = everything NOT 'local'. Recalculate true cloud cost.
+  const trueCloudCost = Math.max(0, cloudCost - externalCost - codexCost - zaiCost);
 
   const hasLocal    = localCost > 0;
   const hasExternal = externalCost > 0;
   const hasCodex    = codexCost > 0;
-  const hasAnyNonCloud = hasLocal || hasExternal || hasCodex;
+  const hasZai      = phases.some((p) => p.runtime === 'zai');
+  const hasAnyNonCloud = hasLocal || hasExternal || hasCodex || hasZai;
   if (!hasAnyNonCloud) return null;
 
-  const grandTotal = trueCloudCost + localCost + externalCost + codexCost;
+  const grandTotal = trueCloudCost + localCost + externalCost + codexCost + zaiCost;
 
   const cloudPct    = pct(trueCloudCost, grandTotal);
   const localPct    = pct(localCost,     grandTotal);
   const externalPct = pct(externalCost,  grandTotal);
   const codexPct    = pct(codexCost,     grandTotal);
+  const zaiPct      = pct(zaiCost,       grandTotal);
 
   const tokens = (filter: (p: PipelinePhaseMetrics) => boolean) =>
     phases.filter(filter).reduce((sum, p) => sum + p.inputTokens + p.outputTokens, 0);
@@ -1017,6 +1180,8 @@ function CloudLocalSection({ cloudCost, localCost, phases }: CloudLocalSectionPr
   const localTokens    = tokens((p) => p.runtime === 'local');
   const externalTokens = tokens((p) => p.runtime === 'external');
   const codexTokens    = tokens((p) => p.runtime === 'codex');
+  const zaiTokens      = tokens((p) => p.runtime === 'zai');
+  const cardCount = 1 + [hasLocal, hasExternal, hasCodex, hasZai].filter(Boolean).length;
 
   return (
     <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-5 space-y-4">
@@ -1025,7 +1190,7 @@ function CloudLocalSection({ cloudCost, localCost, phases }: CloudLocalSectionPr
         Custo por Runtime
       </h3>
 
-      <div className={`grid gap-4 ${hasLocal && hasExternal && hasCodex ? 'grid-cols-2 lg:grid-cols-4' : hasAnyNonCloud ? 'grid-cols-2' : 'grid-cols-1'}`}>
+      <div className={`grid gap-4 ${cardCount >= 4 ? 'grid-cols-2 lg:grid-cols-4' : cardCount >= 2 ? 'grid-cols-2' : 'grid-cols-1'}`}>
         {/* Cloud */}
         <div className="space-y-2">
           <div className="flex items-center gap-2">
@@ -1100,6 +1265,26 @@ function CloudLocalSection({ cloudCost, localCost, phases }: CloudLocalSectionPr
             <div className="flex justify-between text-[11px]">
               <span className="text-zinc-400 font-mono">{formatCost(codexCost)}</span>
               <span className="text-zinc-600">{formatTokens(codexTokens)} tokens</span>
+            </div>
+          </div>
+        )}
+
+        {/* Z.ai */}
+        {hasZai && (
+          <div className="space-y-2">
+            <div className="flex items-center gap-2">
+              <Server size={13} className="text-cyan-400" />
+              <span className="text-xs text-zinc-300">Z.ai</span>
+            </div>
+            <div className="h-2 bg-zinc-800 rounded overflow-hidden">
+              <div
+                className="h-2 bg-cyan-500 rounded transition-all duration-500"
+                style={{ width: `${zaiPct}%` }}
+              />
+            </div>
+            <div className="flex justify-between text-[11px]">
+              <span className="text-zinc-400 font-mono">{formatCost(zaiCost)}</span>
+              <span className="text-zinc-600">{formatTokens(zaiTokens)} tokens</span>
             </div>
           </div>
         )}
@@ -1329,6 +1514,8 @@ export function PipelineMetricsReport({ projectId, onClose }: PipelineMetricsRep
     );
   }
 
+  const displayMetrics = buildDisplayMetrics(metrics, pipelineType);
+
   return (
     <>
       {/* Inject CSS variables */}
@@ -1372,7 +1559,7 @@ export function PipelineMetricsReport({ projectId, onClose }: PipelineMetricsRep
         </div>
 
         {/* Section 1: KPI Cards */}
-        <KpiSection metrics={metrics} />
+        <KpiSection metrics={displayMetrics} pipelineType={pipelineType} />
 
         {/* Section 2: Cost per phase */}
         <Section
@@ -1387,7 +1574,7 @@ export function PipelineMetricsReport({ projectId, onClose }: PipelineMetricsRep
                   : 'Quanto custou cada etapa do pipeline (Discovery, PRD, Spec, Planner, Coder, Evaluator, etc.)'
           }
         >
-          <PhaseBarChart phases={metrics.phases} pipelineType={pipelineType} />
+          <PhaseBarChart phases={displayMetrics.phases} pipelineType={pipelineType} />
         </Section>
 
         {/* Section 3b: Security Audit Breakdown (exclusive to security pipeline) */}
@@ -1398,8 +1585,8 @@ export function PipelineMetricsReport({ projectId, onClose }: PipelineMetricsRep
             icon={<Shield size={13} />}
           >
             <SecurityAuditBreakdown
-              phases={metrics.phases}
-              agentNames={metrics.agentNames ?? {}}
+              phases={displayMetrics.phases}
+              agentNames={displayMetrics.agentNames ?? {}}
             />
           </Section>
         )}
@@ -1409,38 +1596,38 @@ export function PipelineMetricsReport({ projectId, onClose }: PipelineMetricsRep
           title="Custo por Agente"
           subtitle="Quanto cada agente individual gastou (ex: sprints diferentes podem usar agentes diferentes)"
         >
-          <AgentBarChart phases={metrics.phases} agentNames={metrics.agentNames ?? {}} />
+          <AgentBarChart phases={displayMetrics.phases} agentNames={displayMetrics.agentNames ?? {}} />
         </Section>
 
         {/* Section 4: Sprint cost breakdown */}
-        {metrics.sprintPhases.length > 0 && (
+        {displayMetrics.sprintPhases.length > 0 && (
           <Section title="Custo por Sprint (Coder / Evaluator / Reviewer)">
-            <SprintCostChart sprintPhases={metrics.sprintPhases} />
+            <SprintCostChart sprintPhases={displayMetrics.sprintPhases} pipelineType={pipelineType} />
           </Section>
         )}
 
         {/* Section 5: Detailed phase table */}
         <Section title="Detalhes por Fase">
           <PhaseTable
-            phases={metrics.phases}
-            agentNames={metrics.agentNames ?? {}}
+            phases={displayMetrics.phases}
+            agentNames={displayMetrics.agentNames ?? {}}
             pipelineType={pipelineType}
           />
         </Section>
 
         {/* Section 6: Detailed sprint table */}
-        {metrics.sprintPhases.length > 0 && (
+        {displayMetrics.sprintPhases.length > 0 && (
           <Section title="Detalhes por Sprint">
-            <SprintDetailTable sprintPhases={metrics.sprintPhases} />
+            <SprintDetailTable sprintPhases={displayMetrics.sprintPhases} pipelineType={pipelineType} />
           </Section>
         )}
 
         {/* Section 7: Custo por Runtime (conditional — shown when any non-cloud runtime is present) */}
-        {(metrics.localCost > 0 || metrics.phases.some((p) => p.runtime === 'external' || p.runtime === 'codex')) && (
+        {(displayMetrics.localCost > 0 || displayMetrics.phases.some((p) => p.runtime === 'external' || p.runtime === 'codex' || p.runtime === 'zai')) && (
           <CloudLocalSection
-            cloudCost={metrics.cloudCost}
-            localCost={metrics.localCost}
-            phases={metrics.phases}
+            cloudCost={displayMetrics.cloudCost}
+            localCost={displayMetrics.localCost}
+            phases={displayMetrics.phases}
           />
         )}
 
