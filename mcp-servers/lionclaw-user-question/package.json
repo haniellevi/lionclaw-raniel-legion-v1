@@ -1,0 +1,21 @@
+{
+  "name": "@lionclaw/mcp-lionclaw-user-question",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "dist/lionclaw-user-question/src/index.js",
+  "bin": {
+    "lionclaw-user-question": "dist/lionclaw-user-question/src/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/lionclaw-user-question/src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "zod": "^3.23.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "@types/node": "^22.0.0"
+  }
+}

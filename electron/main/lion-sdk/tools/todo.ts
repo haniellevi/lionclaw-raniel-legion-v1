@@ -1,0 +1,64 @@
+// SPEC-001 §12.6 (SP-11.3h): Lion-SDK TodoWrite tool.
+//
+// Per-turn in-memory store. The runtime instantiates one TodoStore per
+// `executeLionSdkQuery` invocation and discards it when the turn ends. No
+// persistence across turns; chat compaction is not affected.
+
+export interface TodoItem {
+  id: string;
+  content: string;
+  status: 'pending' | 'in_progress' | 'completed';
+}
+
+export class LionTodoStore {
+  private state: TodoItem[] = [];
+
+  list(): TodoItem[] {
+    return [...this.state];
+  }
+
+  write(todos: TodoItem[]): TodoItem[] {
+    // Last-write-wins per id; preserves order of the incoming array.
+    const next: TodoItem[] = [];
+    const seen = new Set<string>();
+    for (const t of todos) {
+      if (!t || typeof t.id !== 'string' || typeof t.content !== 'string') continue;
+      if (!['pending', 'in_progress', 'completed'].includes(t.status)) continue;
+      if (seen.has(t.id)) continue;
+      seen.add(t.id);
+      next.push({ id: t.id, content: t.content, status: t.status });
+    }
+    this.state = next;
+    return [...this.state];
+  }
+
+  reset(): void {
+    this.state = [];
+  }
+}
+
+export interface TodoWriteInput {
+  todos: TodoItem[];
+}
+
+export interface TodoWriteResult {
+  ok: boolean;
+  todos?: TodoItem[];
+  error?: string;
+}
+
+export function lionTodoWrite(store: LionTodoStore, input: TodoWriteInput): TodoWriteResult {
+  if (!input || !Array.isArray(input.todos)) {
+    return { ok: false, error: 'TodoWrite: todos deve ser um array.' };
+  }
+  // SPEC rule: "at most one in_progress".
+  const inProgressCount = input.todos.filter((t) => t?.status === 'in_progress').length;
+  if (inProgressCount > 1) {
+    return {
+      ok: false,
+      error: `TodoWrite: apenas um item pode estar in_progress (recebi ${inProgressCount}).`,
+    };
+  }
+  const next = store.write(input.todos);
+  return { ok: true, todos: next };
+}

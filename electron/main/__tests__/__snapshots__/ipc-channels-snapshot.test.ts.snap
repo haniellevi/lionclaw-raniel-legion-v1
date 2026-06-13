@@ -1,0 +1,926 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`IPC channel payload snapshots > chat:stream > ask_question chunk (from ask-question.ts) 1`] = `
+{
+  "askRequest": {
+    "id": "ask_xyz789",
+    "questions": [
+      {
+        "header": "Selecione",
+        "options": [
+          {
+            "description": "Desenvolvimento",
+            "label": "dev",
+          },
+          {
+            "description": "Producao",
+            "label": "prod",
+          },
+        ],
+        "question": "Qual ambiente?",
+      },
+    ],
+  },
+  "type": "ask_question",
+}
+`;
+
+exports[`IPC channel payload snapshots > chat:stream > done chunk with queueRemaining 1`] = `
+{
+  "queueRemaining": 2,
+  "sessionId": "sess_abc123",
+  "type": "done",
+}
+`;
+
+exports[`IPC channel payload snapshots > chat:stream > error chunk 1`] = `
+{
+  "error": "API key nao configurada. Va em Settings.",
+  "type": "error",
+}
+`;
+
+exports[`IPC channel payload snapshots > chat:stream > session chunk (sessionId broadcast) 1`] = `
+{
+  "content": "sess_abc123",
+  "type": "session",
+}
+`;
+
+exports[`IPC channel payload snapshots > chat:stream > text chunk with sessionId 1`] = `
+{
+  "content": "Olá, como posso ajudar?",
+  "sessionId": "sess_abc123",
+  "type": "text",
+}
+`;
+
+exports[`IPC channel payload snapshots > chat:stream > tool_call chunk 1`] = `
+{
+  "input": {
+    "file_path": "/Users/example/file.ts",
+  },
+  "sessionId": "sess_abc123",
+  "tool": "Read",
+  "type": "tool_call",
+}
+`;
+
+exports[`IPC channel payload snapshots > enrich:metrics > enricher metrics 1`] = `
+{
+  "metrics": {
+    "apiRequests": 1,
+    "cacheCreationTokens": 0,
+    "cacheReadTokens": 2000,
+    "costUsd": 0.0123,
+    "durationMs": 4100,
+    "inputTokens": 5000,
+    "messages": 1,
+    "outputTokens": 1200,
+    "toolUses": 2,
+  },
+  "phase": "enricher",
+  "sessionId": "enrich_sess_42",
+}
+`;
+
+exports[`IPC channel payload snapshots > enrich:metrics > validator metrics 1`] = `
+{
+  "metrics": {
+    "apiRequests": 1,
+    "cacheCreationTokens": 200,
+    "cacheReadTokens": 9876,
+    "costUsd": 0.0432,
+    "durationMs": 8400,
+    "inputTokens": 12345,
+    "messages": 1,
+    "outputTokens": 678,
+    "toolUses": 3,
+  },
+  "phase": "validator",
+  "sessionId": "enrich_sess_42",
+}
+`;
+
+exports[`IPC channel payload snapshots > enrich:status > enricher idle (terminal) 1`] = `
+{
+  "phase": "enricher",
+  "sessionId": "enrich_sess_42",
+  "status": "idle",
+}
+`;
+
+exports[`IPC channel payload snapshots > enrich:status > validator running 1`] = `
+{
+  "phase": "validator",
+  "sessionId": "enrich_sess_42",
+  "status": "running",
+}
+`;
+
+exports[`IPC channel payload snapshots > enrich:status > validator waiting 1`] = `
+{
+  "phase": "validator",
+  "sessionId": "enrich_sess_42",
+  "status": "waiting",
+}
+`;
+
+exports[`IPC channel payload snapshots > enrich:stream > done chunk with output content 1`] = `
+{
+  "content": "Análise concluída. 3 gaps encontrados.",
+  "phase": "enricher",
+  "sessionId": "enrich_sess_42",
+  "type": "done",
+}
+`;
+
+exports[`IPC channel payload snapshots > enrich:stream > done chunk without content 1`] = `
+{
+  "phase": "enricher",
+  "sessionId": "enrich_sess_42",
+  "type": "done",
+}
+`;
+
+exports[`IPC channel payload snapshots > enrich:stream > text chunk 1`] = `
+{
+  "content": "Validando SPEC...",
+  "phase": "validator",
+  "sessionId": "enrich_sess_42",
+  "type": "text",
+}
+`;
+
+exports[`IPC channel payload snapshots > enrich:stream > tool_call chunk 1`] = `
+{
+  "phase": "validator",
+  "sessionId": "enrich_sess_42",
+  "tool": "Read",
+  "type": "tool_call",
+}
+`;
+
+exports[`IPC channel payload snapshots > harness:agent-stream > FLAT shape — planner local runtime (no event wrapper) 1`] = `
+{
+  "agent": "planner",
+  "content": "Planner local rodando...",
+  "projectId": "proj_123",
+  "type": "text",
+}
+`;
+
+exports[`IPC channel payload snapshots > harness:agent-stream > NESTED shape — coder text event with sprintId/round 1`] = `
+{
+  "agent": "coder",
+  "event": {
+    "content": "Implementando feature...",
+    "type": "text",
+  },
+  "projectId": "proj_123",
+  "round": 2,
+  "sprintId": "sprint_1",
+}
+`;
+
+exports[`IPC channel payload snapshots > harness:agent-stream > NESTED shape — coder text_delta (external API streaming) 1`] = `
+{
+  "agent": "coder",
+  "event": {
+    "content": "partial chunk",
+    "type": "text_delta",
+  },
+  "projectId": "proj_123",
+  "round": 2,
+  "sprintId": "sprint_1",
+}
+`;
+
+exports[`IPC channel payload snapshots > harness:agent-stream > NESTED shape — coder tool_call event 1`] = `
+{
+  "agent": "coder",
+  "event": {
+    "tool": "Edit",
+    "type": "tool_call",
+  },
+  "projectId": "proj_123",
+  "round": 2,
+  "sprintId": "sprint_1",
+}
+`;
+
+exports[`IPC channel payload snapshots > harness:agent-stream > NESTED shape — evaluator text event 1`] = `
+{
+  "agent": "evaluator",
+  "event": {
+    "content": "Avaliando criterios...",
+    "type": "text",
+  },
+  "projectId": "proj_123",
+  "round": 2,
+  "sprintId": "sprint_1",
+}
+`;
+
+exports[`IPC channel payload snapshots > harness:agent-stream > NESTED shape — planner text event 1`] = `
+{
+  "agent": "planner",
+  "event": {
+    "content": "Vou começar planejando...",
+    "type": "text",
+  },
+  "projectId": "proj_123",
+}
+`;
+
+exports[`IPC channel payload snapshots > harness:agent-stream > NESTED shape — planner thinking event 1`] = `
+{
+  "agent": "planner",
+  "event": {
+    "content": "Considerando arquitetura...",
+    "type": "thinking",
+  },
+  "projectId": "proj_123",
+}
+`;
+
+exports[`IPC channel payload snapshots > harness:agent-stream > NESTED shape — planner tool_use event 1`] = `
+{
+  "agent": "planner",
+  "event": {
+    "tool": "Glob",
+    "type": "tool_use",
+  },
+  "projectId": "proj_123",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > boot install status shape (failed) 1`] = `
+{
+  "error": "pnpm install exited with code 1",
+  "failedAt": "2026-05-11T10:05:00.000Z",
+  "kind": "failed",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > boot install status shape (installing) 1`] = `
+{
+  "kind": "installing",
+  "runner": "corepack",
+  "startedAt": "2026-05-11T10:00:00.000Z",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > boot install status shape (ready) 1`] = `
+{
+  "finishedAt": "2026-05-11T10:05:00.000Z",
+  "kind": "ready",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > boot install stream event shapes 1`] = `
+[
+  {
+    "kind": "start",
+    "runner": "corepack",
+  },
+  {
+    "chunk": "Progress: resolved 1234/2000
+",
+    "kind": "stdout",
+  },
+  {
+    "chunk": " WARN deprecated
+",
+    "kind": "stderr",
+  },
+  {
+    "code": 0,
+    "kind": "exit",
+    "signal": null,
+  },
+  {
+    "kind": "error",
+    "message": "spawn ENOENT",
+  },
+]
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > build-initial-prompt error response shape 1`] = `
+{
+  "error": "Discovery file not found: /path/discovery.md",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > build-initial-prompt ok response shape 1`] = `
+{
+  "ok": true,
+  "prompt": "## Prompt
+...",
+  "promptPath": "/projects/demo/.lionclaw/runs/run-abc/open-design/input/open-design-initial-prompt.md",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > destructive-unlock invalid confirmation error shape (Sprint 5) 1`] = `
+{
+  "error": "invalid-confirmation",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > destructive-unlock ok response shape (Sprint 5 — 16th channel) 1`] = `
+{
+  "archivePath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/revisions/rev-1715000000000-abc123",
+  "designRevisionId": "rev-1715000000000-abc123",
+  "ok": true,
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > ensure-session error response shape (Sprint 2) 1`] = `
+{
+  "error": "boot install not ready (kind=installing); aguarde o motor de design concluir a preparacao",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > ensure-session ok response shape (Sprint 2 — BootstrapResult) 1`] = `
+{
+  "bootstrappedAt": "2026-05-11T10:00:00.000Z",
+  "conversationId": "conv_xyz",
+  "initialPromptHash": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+  "initialPromptSentAt": "2026-05-11T10:00:00.000Z",
+  "openDesignProjectId": "lionclaw-runabc",
+  "webUrl": "http://127.0.0.1:5175/projects/lionclaw-runabc?host=lionclaw&locale=pt-BR",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > get-locked-snapshot not-locked error shape (Sprint 5) 1`] = `
+{
+  "error": "not-locked",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > get-locked-snapshot ok response shape (Sprint 5) 1`] = `
+{
+  "lockedAt": "2026-05-10T00:00:00.000Z",
+  "ok": true,
+  "paths": {
+    "artifactHtmlPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/artifact/index.html",
+    "contractPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-contract.json",
+    "manifestPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/manifest.json",
+    "snapshotDir": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest",
+  },
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > inject-initial-prompt clipboard mode response shape 1`] = `
+{
+  "mode": "clipboard",
+  "ok": true,
+  "prompt": "## Prompt
+...",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > lock error response shape (Sprint 5) 1`] = `
+{
+  "error": "snapshot failed: Could not obtain artifact",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > lock ok response shape (Sprint 4 — internal lock(), now with 6 paths) 1`] = `
+{
+  "artifactHtmlPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/artifact/index.html",
+  "briefPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-brief.md",
+  "contractPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-contract.json",
+  "lockReportPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-lock-report.md",
+  "lockedAt": "2026-05-10T00:00:00.000Z",
+  "manifestPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/manifest.json",
+  "ok": true,
+  "reportPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-lock-report.md",
+  "snapshotDir": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > lock rejected response shape (Sprint 4 — internal lock()) 1`] = `
+{
+  "lockReportPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-lock-report.md",
+  "ok": false,
+  "report": {
+    "ok": false,
+    "problems": [
+      {
+        "hint": "O design tentou criar/exigir "nova tela", que viola a regra pos-lock. Remova no Open Design ou cancele este run.",
+        "item": "Tela "Relatorios" (screen-reports)",
+        "rule": "10.2.3",
+      },
+    ],
+  },
+  "reportPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-lock-report.md",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > open-artifact not-locked error shape 1`] = `
+{
+  "error": "not-locked",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > open-artifact ok response shape 1`] = `
+{
+  "htmlPath": "/projects/demo/.lionclaw/runs/run-abc/open-design/snapshots/latest/artifact/index.html",
+  "ok": true,
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > open-design:lock public IPC handler returns fixed error (Sprint 4) 1`] = `
+{
+  "error": "Use pipeline:approve na fase 4; open-design:lock e interno do PipelineEngine",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > pipeline:phase-changed destructive-unlock restarted payload shape (Sprint 5) 1`] = `
+{
+  "awaitingUser": true,
+  "metadata": {
+    "archivePath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/revisions/rev-1715000000000-abc123",
+    "designRevisionId": "rev-1715000000000-abc123",
+    "designRevisionRestarted": true,
+  },
+  "phase": 4,
+  "phaseName": "Open Design Studio",
+  "projectId": "proj_dev_v2",
+  "status": "running",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > pipeline:phase-changed lock rejected payload shape (Sprint 5) 1`] = `
+{
+  "awaitingUser": true,
+  "metadata": {
+    "openDesignLockRejected": true,
+    "rejectedLockPhase": 5,
+    "reportPath": "/projects/demo/.lionclaw/pipelines/development-v2/run-abc/open-design/snapshots/latest/design-lock-report.md",
+  },
+  "phase": 4,
+  "phaseName": "Open Design Studio",
+  "projectId": "proj_dev_v2",
+  "status": "running",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > preflight result shape (deps-missing) 1`] = `
+{
+  "ok": false,
+  "reason": "node_modules ausente no vendor. boot-installer cuida disso em background.",
+  "status": "deps-missing",
+  "vendorRoot": "/app/vendor/open-design",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > preflight result shape (ready) 1`] = `
+{
+  "ok": true,
+  "status": "ready",
+  "vendorRoot": "/app/vendor/open-design",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > preflight result shape (vendor-missing) 1`] = `
+{
+  "ok": false,
+  "reason": "vendor/open-design ausente em /app/vendor/open-design. Rode \`git status\` e recupere o vendor.",
+  "status": "vendor-missing",
+  "vendorRoot": "/app/vendor/open-design",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > session config shape (Sprint 2) 1`] = `
+{
+  "agentId": "claude",
+  "configuredAt": "2026-05-11T00:00:00.000Z",
+  "designSystemId": "lc-default",
+  "locale": "pt-BR",
+  "mcpServerIds": [],
+  "memoryEnabled": false,
+  "model": "claude-opus-4-7",
+  "reasoning": "high",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > set-session-config error response shape (Sprint 2 — secret policy) 1`] = `
+{
+  "error": "OpenDesignSessionConfig: chave proibida em "apiKey". Nomes contendo "token"/"apiKey" ou terminando em "key" sao bloqueados (use o Vault do LionClaw ou .od/media-config.json para credenciais).",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > set-session-config ok response shape (Sprint 2) 1`] = `
+{
+  "ok": true,
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > snapshot error response shape 1`] = `
+{
+  "error": "Could not obtain artifact: OD daemon unavailable and no filesystem artifact found",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > snapshot ok response shape 1`] = `
+{
+  "hashes": {
+    "contractSha256": "def456cafebabe",
+    "htmlSha256": "abc123deadbeef",
+  },
+  "ok": true,
+  "paths": {
+    "artifactHtmlPath": "/projects/demo/.lionclaw/runs/run-abc/open-design/snapshots/latest/artifact/index.html",
+    "contractPath": "/projects/demo/.lionclaw/runs/run-abc/open-design/snapshots/latest/design-contract.json",
+    "manifestPath": "/projects/demo/.lionclaw/runs/run-abc/open-design/snapshots/latest/manifest.json",
+    "snapshotDir": "/projects/demo/.lionclaw/runs/run-abc/open-design/snapshots/latest",
+  },
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > start result shape (error) 1`] = `
+{
+  "error": "Open Design daemon did not become healthy in time",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > start result shape (ok) 1`] = `
+{
+  "daemonUrl": "http://127.0.0.1:7457",
+  "ok": true,
+  "webUrl": "http://127.0.0.1:5175",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > status result shape (running) 1`] = `
+{
+  "daemonPort": 7457,
+  "daemonUrl": "http://127.0.0.1:7457",
+  "running": true,
+  "webPort": 5175,
+  "webUrl": "http://127.0.0.1:5175",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design channels (registry) > status result shape (stopped) 1`] = `
+{
+  "daemonPort": null,
+  "daemonUrl": null,
+  "running": false,
+  "webPort": null,
+  "webUrl": null,
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design view bridge > hide-view error response 1`] = `
+{
+  "error": "Error: webview module not loaded",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design view bridge > hide-view ok response 1`] = `
+{
+  "ok": true,
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design view bridge > set-view-bounds error response 1`] = `
+{
+  "error": "Error: webview module not loaded",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design view bridge > set-view-bounds ok response 1`] = `
+{
+  "ok": true,
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design view bridge > set-view-bounds request shape (bounds only) 1`] = `
+{
+  "height": 800,
+  "width": 1200,
+  "x": 240,
+  "y": 48,
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design view bridge > show-view error response (module error) 1`] = `
+{
+  "error": "Error: webview module not loaded",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design view bridge > show-view error response (no-main-window) 1`] = `
+{
+  "error": "no-main-window",
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design view bridge > show-view ok response 1`] = `
+{
+  "ok": true,
+}
+`;
+
+exports[`IPC channel payload snapshots > open-design view bridge > show-view request shape (url + bounds) 1`] = `
+{
+  "bounds": {
+    "height": 800,
+    "width": 1200,
+    "x": 240,
+    "y": 48,
+  },
+  "url": "http://127.0.0.1:5175",
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:audit-agent-progress > completed progress (with findings) 1`] = `
+{
+  "additionalFilesAfterStart": 5,
+  "agentId": "audit-secrets",
+  "agentName": "Secrets Hunter",
+  "costUsd": 0.0245,
+  "durationMs": 47300,
+  "filesAnalyzed": 42,
+  "findingsCount": 3,
+  "model": "claude-sonnet-4-5",
+  "projectId": "proj_456",
+  "slug": "secrets",
+  "status": "completed",
+  "toolCallsCount": 18,
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:audit-agent-progress > failed progress 1`] = `
+{
+  "additionalFilesAfterStart": 0,
+  "agentId": "audit-secrets",
+  "agentName": "Secrets Hunter",
+  "costUsd": 0,
+  "durationMs": 1200,
+  "filesAnalyzed": 42,
+  "findingsCount": undefined,
+  "model": "claude-sonnet-4-5",
+  "projectId": "proj_456",
+  "slug": "secrets",
+  "status": "failed",
+  "toolCallsCount": 2,
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:audit-agent-progress > running progress 1`] = `
+{
+  "additionalFilesAfterStart": 3,
+  "agentId": "audit-secrets",
+  "agentName": "Secrets Hunter",
+  "costUsd": 0,
+  "durationMs": 12500,
+  "filesAnalyzed": 42,
+  "findingsCount": undefined,
+  "model": "claude-sonnet-4-5",
+  "projectId": "proj_456",
+  "slug": "secrets",
+  "status": "running",
+  "toolCallsCount": 11,
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:phase-changed > completed (auto phase) 1`] = `
+{
+  "awaitingUser": false,
+  "phase": 2,
+  "phaseName": "Stories Generator",
+  "projectId": "proj_456",
+  "status": "completed",
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:phase-changed > completed (pipeline final, phase=null) 1`] = `
+{
+  "awaitingUser": false,
+  "phase": null,
+  "projectId": "proj_456",
+  "status": "completed",
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:phase-changed > interrupted (recovery on boot) 1`] = `
+{
+  "awaitingUser": true,
+  "phase": null,
+  "projectId": "proj_456",
+  "status": "interrupted",
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:phase-changed > loop-ready (loop phase) 1`] = `
+{
+  "awaitingUser": false,
+  "currentModel": "claude-sonnet-4-5",
+  "phase": 13,
+  "phaseName": "Coder",
+  "projectId": "proj_456",
+  "status": "loop-ready",
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:phase-changed > running (loop phase, round > 1) 1`] = `
+{
+  "awaitingUser": false,
+  "currentModel": "claude-sonnet-4-5",
+  "phase": 13,
+  "phaseName": "Coder",
+  "projectId": "proj_456",
+  "status": "running",
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:phase-changed > started (with currentModel) 1`] = `
+{
+  "awaitingUser": true,
+  "currentModel": "claude-sonnet-4-5",
+  "phase": 1,
+  "phaseName": "Discovery",
+  "projectId": "proj_456",
+  "status": "started",
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:project-updated > currentPhase null (pipeline finished) 1`] = `
+{
+  "patch": {
+    "currentPhase": null,
+  },
+  "projectId": "proj_456",
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:project-updated > status + currentPhase patch 1`] = `
+{
+  "patch": {
+    "currentPhase": 3,
+    "status": "running",
+  },
+  "projectId": "proj_456",
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:project-updated > status only patch 1`] = `
+{
+  "patch": {
+    "status": "done",
+  },
+  "projectId": "proj_456",
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:security-agent-status > completed (with findings) 1`] = `
+{
+  "agentId": "audit-secrets",
+  "agentName": "Secrets Hunter",
+  "findingsCount": 3,
+  "outputFile": "Security-scan_001-01-secrets.md",
+  "projectId": "proj_456",
+  "status": "completed",
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:security-agent-status > failed (with error) 1`] = `
+{
+  "agentId": "audit-secrets",
+  "agentName": "Secrets Hunter",
+  "error": "Timeout exceeded",
+  "projectId": "proj_456",
+  "status": "failed",
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:security-agent-status > running 1`] = `
+{
+  "agentId": "audit-secrets",
+  "agentName": "Secrets Hunter",
+  "projectId": "proj_456",
+  "status": "running",
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:stream > done chunk 1`] = `
+{
+  "phase": 4,
+  "projectId": "proj_456",
+  "type": "done",
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:stream > text chunk (regular phase) 1`] = `
+{
+  "content": "Gerando stories...",
+  "phase": 2,
+  "projectId": "proj_456",
+  "type": "text",
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:stream > text chunk from security audit (with auditAgentId/auditAgentSlug) 1`] = `
+{
+  "auditAgentId": "audit-secrets",
+  "auditAgentSlug": "secrets",
+  "content": "Analisando vulnerabilidades...",
+  "phase": 11,
+  "projectId": "proj_456",
+  "type": "text",
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:stream > thinking chunk (bridged from harness:agent-stream phase 11) 1`] = `
+{
+  "phase": 11,
+  "projectId": "proj_456",
+  "type": "thinking",
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:stream > tool_call chunk 1`] = `
+{
+  "phase": 4,
+  "projectId": "proj_456",
+  "tool": "Write",
+  "type": "tool_call",
+}
+`;
+
+exports[`IPC channel payload snapshots > pipeline:stream > tool_call chunk from security audit 1`] = `
+{
+  "auditAgentId": "audit-secrets",
+  "auditAgentSlug": "secrets",
+  "phase": 11,
+  "projectId": "proj_456",
+  "tool": "Grep",
+  "type": "tool_call",
+}
+`;
+
+exports[`IPC channel payload snapshots > pricing:calculate > request shape — claude sonnet 1`] = `
+{
+  "cacheCreationTokens": 0,
+  "cacheReadTokens": 800,
+  "inputTokens": 12500,
+  "model": "claude-sonnet-4-6",
+  "outputTokens": 3200,
+  "provider": "anthropic",
+  "runtime": "claude-sdk",
+}
+`;
+
+exports[`IPC channel payload snapshots > pricing:calculate > request shape — local ollama 1`] = `
+{
+  "inputTokens": 5000,
+  "model": "llama3:8b",
+  "outputTokens": 800,
+  "provider": "ollama",
+  "runtime": "lion-sdk",
+}
+`;
+
+exports[`IPC channel payload snapshots > pricing:calculate > request shape — openai-compat custom (sem pricing) 1`] = `
+{
+  "inputTokens": 8000,
+  "model": "my-private-model",
+  "outputTokens": 1500,
+  "presetId": "custom",
+  "provider": "openai-compatible",
+  "runtime": "lion-sdk",
+}
+`;
+
+exports[`IPC channel payload snapshots > pricing:calculate > request shape — openai-compat preset kimi 1`] = `
+{
+  "inputTokens": 8000,
+  "model": "moonshot-v1-32k",
+  "outputTokens": 1500,
+  "presetId": "kimi",
+  "provider": "openai-compatible",
+  "runtime": "lion-sdk",
+}
+`;
+
+exports[`IPC channel payload snapshots > pricing:calculate > response shape — custo positivo 1`] = `
+{
+  "costUsd": 0.01234,
+}
+`;
+
+exports[`IPC channel payload snapshots > pricing:calculate > response shape — custom sem pricing (costUsd null) 1`] = `
+{
+  "costUsd": null,
+}
+`;
+
+exports[`IPC channel payload snapshots > pricing:calculate > response shape — local provider (costUsd 0) 1`] = `
+{
+  "costUsd": 0,
+}
+`;
