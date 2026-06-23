@@ -215,11 +215,17 @@ const server = new McpServer({
   version: '1.0.0',
 });
 
+// Prefixo de dominio nas descriptions (D-4, SPEC spec-chat-repo-codegraph.md
+// secao 19/F11): diferencia o VAULT DE CONHECIMENTO (notas/documentos) do
+// repo-graph ("[Estrutura de codigo do repositorio ativo da conversa]") no
+// tool-search. SEM rename de tool — apenas descriptions.
+const DOMAIN_PREFIX = '[Vault de conhecimento]';
+
 // ---- Tool: graph_search ----
 
 server.tool(
   'graph_search',
-  `Busca fuzzy nas notas do Knowledge Graph (vault) usando Fuse.js com indice em memoria.
+  `${DOMAIN_PREFIX} Busca fuzzy nas notas do Knowledge Graph (vault) usando Fuse.js com indice em memoria.
 Use esta tool quando precisar encontrar notas, entidades, decisoes, projetos, reunioes ou referencias
 importadas de documentos externos. O Knowledge Graph pode ter informacoes exclusivas de docs importados
 que nao existem na memoria de conversas (memory_search).
@@ -295,7 +301,7 @@ Exemplos de quando usar:
 
 server.tool(
   'graph_read',
-  `Le o conteudo completo de uma nota do Knowledge Graph pelo seu path relativo.
+  `${DOMAIN_PREFIX} Le o conteudo completo de uma nota do Knowledge Graph pelo seu path relativo.
 Use apos graph_search para obter o conteudo completo de uma nota especifica.
 O path deve ser no formato "tipo/nome-do-arquivo.md" (ex: "entities/pessoa-joao.md").`,
   {
@@ -336,7 +342,7 @@ O path deve ser no formato "tipo/nome-do-arquivo.md" (ex: "entities/pessoa-joao.
 
 server.tool(
   'graph_stats',
-  'Retorna estatisticas do Knowledge Graph: total de notas por tipo, total de conexoes wiki-link, e data da ultima atualizacao.',
+  `${DOMAIN_PREFIX} Retorna estatisticas do Knowledge Graph: total de notas por tipo, total de conexoes wiki-link, e data da ultima atualizacao.`,
   {},
   async () => {
     try {
@@ -389,7 +395,7 @@ server.tool(
 
 server.tool(
   'graph_connections',
-  `Retorna notas conectadas a uma nota especifica via wiki-links [[...]], tanto incoming (apontam para ela) quanto outgoing (ela aponta para outras).
+  `${DOMAIN_PREFIX} Retorna notas conectadas a uma nota especifica via wiki-links [[...]], tanto incoming (apontam para ela) quanto outgoing (ela aponta para outras).
 Suporta depth 1 (vizinhos diretos) ou depth 2 (vizinhos de vizinhos).
 Use o noteId como o titulo da nota ou o path relativo.`,
   {
@@ -516,7 +522,7 @@ Use o noteId como o titulo da nota ou o path relativo.`,
 
 server.tool(
   'graph_ingest',
-  `Enfileira conteudo para ingestao no Knowledge Graph.
+  `${DOMAIN_PREFIX} Enfileira conteudo para ingestao no Knowledge Graph.
 Use para adicionar texto, arquivos ou URLs ao vault para processamento pela IA.
 O conteudo e colocado em fila e processado pelo main process do LionClaw.
 Retorna um jobId para rastrear o status.`,

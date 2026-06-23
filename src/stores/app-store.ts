@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 
-export type Page = 'chat' | 'agents' | 'skills' | 'mcp' | 'scheduler' | 'tasks' | 'channels' | 'knowledge' | 'memory' | 'logs' | 'settings' | 'rules' | 'usage' | 'permissions' | 'vault' | 'harness' | 'pipeline';
+export type Page = 'chat' | 'agents' | 'skills' | 'mcp' | 'scheduler' | 'tasks' | 'channels' | 'knowledge' | 'memory' | 'logs' | 'settings' | 'rules' | 'usage' | 'permissions' | 'vault' | 'harness' | 'pipeline' | 'dynamic-workflow' | 'repositories';
 
 interface AppState {
   currentPage: Page;
@@ -10,7 +10,16 @@ interface AppState {
   toggleSidebar: () => void;
   pendingChatMessage: string | null;
   pendingChatAgent: string | null;
-  setPendingChat: (message: string, agentId?: string) => void;
+  // Handoff (renderer-only, transiente): repoId a esperar ficar terminal antes de
+  // enviar o prompt pendente, e a sessao concreta onde o handoff deve cair. Ambos
+  // default null; consumidos pelo consumer de pendingChatMessage no ChatPage.
+  pendingChatAwaitRepoReady: string | null;
+  pendingChatTargetSessionId: string | null;
+  setPendingChat: (
+    message: string,
+    agentId?: string,
+    handoff?: { awaitRepoReady?: string; targetSessionId?: string },
+  ) => void;
   clearPendingChat: () => void;
   // Scheduler task session viewer (stays on scheduler page)
   viewingTaskSession: string | null;
@@ -29,8 +38,20 @@ export const useAppStore = create<AppState>()(
       toggleSidebar: () => set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
       pendingChatMessage: null,
       pendingChatAgent: null,
-      setPendingChat: (message, agentId) => set({ pendingChatMessage: message, pendingChatAgent: agentId || null }),
-      clearPendingChat: () => set({ pendingChatMessage: null, pendingChatAgent: null }),
+      pendingChatAwaitRepoReady: null,
+      pendingChatTargetSessionId: null,
+      setPendingChat: (message, agentId, handoff) => set({
+        pendingChatMessage: message,
+        pendingChatAgent: agentId || null,
+        pendingChatAwaitRepoReady: handoff?.awaitRepoReady ?? null,
+        pendingChatTargetSessionId: handoff?.targetSessionId ?? null,
+      }),
+      clearPendingChat: () => set({
+        pendingChatMessage: null,
+        pendingChatAgent: null,
+        pendingChatAwaitRepoReady: null,
+        pendingChatTargetSessionId: null,
+      }),
       viewingTaskSession: null,
       viewingTaskRunId: null,
       viewingTaskName: null,

@@ -193,6 +193,11 @@ export const LION_TOOL_SCHEMAS: LionToolSchema[] = [
         task: { type: 'string' },
         context: { type: 'object' },
         expected_output: { type: 'string' },
+        // (A3, SPEC spec-chat-repo-codegraph.md 11.4) ADITIVOS do repo mode:
+        // repoRoot exige sessionId e e validado por igualdade com o canonical
+        // root do repo ativo da sessao (13.2).
+        repoRoot: { type: 'string' },
+        sessionId: { type: 'string' },
       },
     },
   },
@@ -209,9 +214,13 @@ export const LION_TOOL_SCHEMAS: LionToolSchema[] = [
   },
 ];
 
-/**
- * Indexed by canonical name AND aliases for fast lookup during parsing.
- */
+// pipeline-control (I6, cleanup "um MCP so"): os schemas nativos das tools
+// pipeline_* foram removidos do Lion. O Lion as invoca via mcp_call no
+// subprocess MCP `lionclaw-pipeline-control` (visibleTo 'all', seam unico para
+// todos os runtimes); o anuncio canonico vem de buildPipelineControlSection()
+// nos systemPromptParts.
+
+/** Indexed by canonical name AND aliases for fast lookup during parsing. */
 const TOOL_INDEX = new Map<string, LionToolSchema>();
 for (const t of LION_TOOL_SCHEMAS) {
   TOOL_INDEX.set(t.name, t);

@@ -10,7 +10,11 @@
  *
  * The client tracks request ids, matches responses, and reconnects with
  * exponential backoff on socket close. In-flight calls are retried once
- * after a successful reconnect.
+ * after a successful reconnect — EXCEPT calls dispatched with
+ * `{ idempotent: false }` (F1 - SPEC estrada-fixes), which fail immediately
+ * with an instructive error (the write may have completed server-side).
+ * `callMethod` accepts per-call `CallOptions { idempotent?, timeoutMs? }`;
+ * defaults preserve the previous behavior exactly.
  *
  * Hard rules:
  *   - Cross-platform paths via `os.homedir()` + `path.join()`.
@@ -22,6 +26,27 @@ import net from 'net';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import crypto from 'crypto';
+// (F8-b3 - SPEC estrada-fixes) Decodificacao UTF-8 segura de chunks Buffer:
+// `chunk.toString('utf8')` POR CHUNK quebra caractere multibyte na fronteira
+// de chunks TCP (vira U+FFFD). O StringDecoder (node core) bufferiza bytes
+// parciais entre chunks. O caminho normal recebe string (setEncoding no
+// connect), mas o fallback de Buffer precisa ser correto, nao corrupto.
+import { StringDecoder } from 'string_decoder';
+
+// (F8 Trilho A, costura 5) Sonda de integridade da linha JSON-RPC LIDA pelo
+// subprocess, gated por env (sem pino aqui; stderr e o canal de log dos MCP
+// subprocess). Compare com a costura 4 ('(F8) jsonrpc linha escrita' no main,
+// DEBUG do pino): hash divergente = corrupcao no transporte.
+const IPC_HASH_DEBUG = process.env['LIONCLAW_IPC_HASH_DEBUG'] === '1';
+
+function probeLine(line: string): { sha256: string; bytes: number } {
+  const buf = Buffer.from(line, 'utf8');
+  return {
+    sha256: crypto.createHash('sha256').update(buf).digest('hex'),
+    bytes: buf.length,
+  };
+}
 
 // ---- Types ----
 
@@ -77,12 +102,27 @@ export interface LocalIpcClientOptions {
   callTimeoutMs?: number;
 }
 
+/**
+ * (F1 - SPEC estrada-fixes) Options POR CHAMADA do `callMethod`. Default =
+ * comportamento atual (retry on, timeout do client) — byte-identico para os
+ * consumidores que chamam com 2 args.
+ */
+export interface CallOptions {
+  /** Permite retry automatico apos queda de socket. Default: true (comportamento atual). */
+  idempotent?: boolean;
+  /** Timeout desta chamada em ms. Default: callTimeoutMs do client. */
+  timeoutMs?: number;
+}
+
 // ---- Internal pending-call tracking ----
 
 interface PendingCall {
   id: number;
   method: string;
   params: unknown;
+  /** (F1) Options originais da chamada; o retry as preserva. */
+  idempotent: boolean;
+  timeoutMs: number;
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
@@ -181,17 +221,25 @@ export class LocalIpcClient {
     }
   }
 
-  async callMethod(method: string, params: unknown = {}): Promise<unknown> {
+  async callMethod(
+    method: string,
+    params: unknown = {},
+    options: CallOptions = {},
+  ): Promise<unknown> {
     if (this.closed) {
       throw new Error('LocalIpcClient is closed');
     }
-    return await this.dispatchCall(method, params, false);
+    return await this.dispatchCall(method, params, false, {
+      idempotent: options.idempotent ?? true,
+      timeoutMs: options.timeoutMs ?? this.callTimeoutMs,
+    });
   }
 
   private async dispatchCall(
     method: string,
     params: unknown,
     isRetry: boolean,
+    options: Required<CallOptions>,
   ): Promise<unknown> {
     const socket = await this.ensureConnected();
     const id = this.nextId++;
@@ -200,13 +248,15 @@ export class LocalIpcClient {
     return await new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`RPC call ${method} (id=${id}) timed out after ${this.callTimeoutMs}ms`));
-      }, this.callTimeoutMs);
+        reject(new Error(`RPC call ${method} (id=${id}) timed out after ${options.timeoutMs}ms`));
+      }, options.timeoutMs);
 
       const pc: PendingCall = {
         id,
         method,
         params,
+        idempotent: options.idempotent,
+        timeoutMs: options.timeoutMs,
         resolve,
         reject,
         timer,
@@ -285,8 +335,11 @@ export class LocalIpcClient {
   }
 
   private attachSocketHandlers(socket: net.Socket): void {
+    // (F8-b3) Decoder POR CONEXAO: bufferiza bytes multibyte parciais entre
+    // chunks Buffer (o toString('utf8') por chunk corrompia a fronteira).
+    const decoder = new StringDecoder('utf8');
     socket.on('data', (chunk: string | Buffer) => {
-      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      const text = typeof chunk === 'string' ? chunk : decoder.write(chunk);
       this.buffer += text;
       let nl = this.buffer.indexOf('\n');
       while (nl !== -1) {
@@ -309,6 +362,11 @@ export class LocalIpcClient {
   }
 
   private handleLine(line: string): void {
+    // (F8 Trilho A, costura 5) Sonda da linha LIDA pelo subprocess (env-gated).
+    if (IPC_HASH_DEBUG) {
+      // eslint-disable-next-line no-console
+      console.error(`[lionclaw-ipc-hash] line-read ${JSON.stringify(probeLine(line))}`);
+    }
     let response: JsonRpcResponse;
     try {
       response = JSON.parse(line) as JsonRpcResponse;
@@ -338,21 +396,36 @@ export class LocalIpcClient {
     }
     if (!wasSocket) return;
 
-    // Collect pending calls that have NOT been retried yet.
+    // Collect pending calls that have NOT been retried yet. (F1 - SPEC
+    // estrada-fixes) Calls marcadas `idempotent: false` NUNCA entram em
+    // `toRetry`: o trabalho PODE ter completado server-side (o socket caiu antes
+    // da resposta) e retentar duplicaria a escrita (ex: pipeline fantasma do
+    // pipeline_create). Falham na hora com erro instrutivo distinto.
     const toRetry: PendingCall[] = [];
-    const toFail: PendingCall[] = [];
+    const toFail: Array<{ pc: PendingCall; error: Error }> = [];
     for (const pc of this.pending.values()) {
-      if (pc.retried) {
-        toFail.push(pc);
+      if (!pc.idempotent) {
+        toFail.push({
+          pc,
+          error: new Error(
+            `RPC call ${pc.method} (id=${pc.id}): socket closed before response; ` +
+              'a operacao PODE ter completado no servidor - use pipeline_inspect antes de repetir',
+          ),
+        });
+      } else if (pc.retried) {
+        toFail.push({
+          pc,
+          error: new Error(`RPC call ${pc.method} (id=${pc.id}) failed after retry: socket closed`),
+        });
       } else {
         toRetry.push(pc);
       }
     }
     this.pending.clear();
 
-    for (const pc of toFail) {
+    for (const { pc, error } of toFail) {
       clearTimeout(pc.timer);
-      pc.reject(new Error(`RPC call ${pc.method} (id=${pc.id}) failed after retry: socket closed`));
+      pc.reject(error);
     }
 
     // Retry the in-flight calls ONCE on a fresh connection.
@@ -364,7 +437,11 @@ export class LocalIpcClient {
 
   private async retryPendingCall(pc: PendingCall): Promise<void> {
     try {
-      const result = await this.dispatchCall(pc.method, pc.params, true);
+      // (F1) O retry preserva as options originais da chamada.
+      const result = await this.dispatchCall(pc.method, pc.params, true, {
+        idempotent: pc.idempotent,
+        timeoutMs: pc.timeoutMs,
+      });
       pc.resolve(result);
     } catch (err) {
       pc.reject(err instanceof Error ? err : new Error(String(err)));
@@ -389,9 +466,15 @@ export function getSharedClient(opts: LocalIpcClientOptions = {}): LocalIpcClien
 
 /**
  * Convenience wrapper. Reads endpoint at first use; reuses connection.
+ * (F1) Repassa as `CallOptions` por chamada (cobre os subprocess que usam o
+ * singleton: lionclaw-agents / lionclaw-user-question / lionclaw-skills).
  */
-export async function callMethod(name: string, params: unknown = {}): Promise<unknown> {
-  return await getSharedClient().callMethod(name, params);
+export async function callMethod(
+  name: string,
+  params: unknown = {},
+  options: CallOptions = {},
+): Promise<unknown> {
+  return await getSharedClient().callMethod(name, params, options);
 }
 
 /**

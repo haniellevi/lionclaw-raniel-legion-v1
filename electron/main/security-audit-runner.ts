@@ -296,7 +296,7 @@ export class SecurityAuditRunner {
     const runAgent = async (agentDef: SecurityAuditAgentDef): Promise<void> => {
       // Resolve modelo + runtime do agente cedo para mostrar no painel ativo durante 'running'
       let initialModel: string | null = null;
-      let initialRuntime: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | null = null;
+      let initialRuntime: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | 'kimi' | null = null;
       try {
         const cfg = await resolveAgentQueryConfig(agentDef.agentId);
         initialModel = cfg.model ?? null;

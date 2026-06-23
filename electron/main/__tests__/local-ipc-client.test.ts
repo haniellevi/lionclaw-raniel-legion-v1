@@ -44,6 +44,8 @@ const agents: Array<Record<string, unknown>> = [];
 
 vi.mock('../db', () => ({
   getAllAgents: () => agents,
+  getAgent: (id: string) => agents.find((a) => a.id === id),
+  getActiveChatSession: () => null,
   insertAuditEntry: (entry: Record<string, unknown>) => {
     auditEntries.push({ ...entry, createdAt: new Date().toISOString() });
   },

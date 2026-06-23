@@ -24,6 +24,7 @@ import {
 import type { ArtifactData, StreamChunk } from '../../../src/types';
 import { insertAuditEntry } from '../db';
 import { createLogger } from '../logger';
+import { recordActivity, isWriteTool, deriveToolDetail } from '../activity-log';
 
 const logger = createLogger('lion-sdk-stream');
 
@@ -31,6 +32,11 @@ export interface LionStreamTranslatorOptions {
   sessionId: string;
   emit: (chunk: StreamChunk) => void;
   subagent?: string;
+  /**
+   * SPEC K2 v2 (secao 5.5): turno (derivado do DB no backend) a que pertence a
+   * atividade. Carimbado no `recordActivity`. Default 0 quando nao resolvido.
+   */
+  turnIndex?: number;
 }
 
 export interface LionStreamTranslator {
@@ -69,7 +75,7 @@ export function mcpToolLabel(serverId: string, tool: string): string {
 export function createLionStreamTranslator(
   opts: LionStreamTranslatorOptions,
 ): LionStreamTranslator {
-  const { sessionId, emit, subagent } = opts;
+  const { sessionId, emit, subagent, turnIndex = 0 } = opts;
 
   return {
     emitText(delta: string): void {
@@ -96,6 +102,29 @@ export function createLionStreamTranslator(
       } catch (e) {
         logger.debug({ err: e }, 'audit insert for tool_call failed');
       }
+      // SPEC K2 v2 (secao 5.5): atividade da tool propria do lion. O translator
+      // ja tem id+input -> deriva file/command do input no start. `mcp:*`
+      // (call_agent) ja coberto no v1 -> ignorar (nao duplicar).
+      if (!name.startsWith('mcp:')) {
+        const detail = deriveToolDetail(name, input);
+        recordActivity(
+          sessionId,
+          turnIndex,
+          {
+            id: toolUseId,
+            kind: 'tool',
+            phase: 'start',
+            label: name,
+            status: 'running',
+            toolName: name,
+            file: detail.file,
+            command: detail.command,
+            description: detail.description,
+            startedAt: new Date().toISOString(),
+          },
+          emit,
+        );
+      }
     },
 
     emitToolResult(toolUseId, name, result, isError): void {
@@ -116,6 +145,27 @@ export function createLionStreamTranslator(
         });
       } catch (e) {
         logger.debug({ err: e }, 'audit insert for tool_result failed');
+      }
+      // SPEC K2 v2 (secao 5.5): fim da tool propria do lion. status/changed no
+      // mesmo id (phase:'end'). CHANGED-PARITY: write sem erro -> changed:true;
+      // leitura (nao-write, sem erro) -> changed:false, para o badge "leu"
+      // aparecer aqui igual ao claude. Com erro -> undefined.
+      if (!name.startsWith('mcp:')) {
+        recordActivity(
+          sessionId,
+          turnIndex,
+          {
+            id: toolUseId,
+            kind: 'tool',
+            phase: 'end',
+            label: name,
+            toolName: name,
+            status: isError ? 'error' : 'done',
+            changed: isError ? undefined : isWriteTool(name),
+            endedAt: new Date().toISOString(),
+          },
+          emit,
+        );
       }
     },
 

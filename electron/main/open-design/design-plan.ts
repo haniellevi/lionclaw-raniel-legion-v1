@@ -486,7 +486,7 @@ function buildDeterministicDesignPlan(inputs: EnsureDesignPlanInputs, knownStory
         { label: 'Repositorio', value: 'lionlabs/lioncron', userStoryIds: uniqueStoryIds(githubIds, cronCreateIds, reviewPrIds).filter((us) => stories.includes(us)) },
         { label: 'Schedule', value: '0 */6 * * *', userStoryIds: uniqueStoryIds(cronCreateIds, scheduleIds).filter((us) => stories.includes(us)) },
         { label: 'Run falha', value: 'falha - 18.742 tokens - US$0,37', userStoryIds: uniqueStoryIds(dashboardRunIds, logsIds, emailFailureIds).filter((us) => stories.includes(us)) },
-        { label: 'Audit log', value: 'cron.updated por poney@lionlabs.dev - tenant lc_4827', userStoryIds: uniqueStoryIds(tenantIsolationIds, auditIds).filter((us) => stories.includes(us)) },
+        { label: 'Audit log', value: 'cron.updated por admin@exemplo.dev - tenant lc_4827', userStoryIds: uniqueStoryIds(tenantIsolationIds, auditIds).filter((us) => stories.includes(us)) },
       ].filter((item) => item.userStoryIds.length > 0),
       coverage: stories.map((userStoryId) => ({ userStoryId, screenIds: screenIdsForStory(userStoryId), notes: 'Cobertura deterministica por semantica da user story.' })),
       deltas: [],

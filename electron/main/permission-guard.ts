@@ -7,6 +7,7 @@ import { sendAskQuestion } from './ask-question';
 import type { ConfirmAction } from '../../src/types';
 import type { CanUseTool } from '@anthropic-ai/claude-agent-sdk';
 import { EXCLUDED_FROM_AUDIT_PATTERNS } from './repo-profiler';
+import { isPipelineWriteAction } from './pipeline-control-core';
 
 import type { ToolDecision } from './agent-runtime/types';
 
@@ -224,6 +225,27 @@ export function createPermissionGuard(getWindow: () => BrowserWindow | null, opt
           });
         }
       }
+      return { behavior: 'allow', updatedInput: toolInput };
+    }
+
+    // pipeline-control (SPEC pipe-control S4, secao 4.2 / A7): ANTES do bloco
+    // generico de MCP (que tende a auto-aprovar). As tools de WRITE do drive do
+    // orquestrador (create/reply/approve/abort/pause) sao risco alto e passam por
+    // confirmUnlessBypass; as de READ (list/inspect) sao auto.
+    if (toolName.startsWith('mcp__pipeline-control__')) {
+      const action = toolName.slice('mcp__pipeline-control__'.length);
+      // Fonte UNICA das WRITE actions (inclui FX1 `pipeline_drive`): o set
+      // compartilhado isPipelineWriteAction de pipeline-control-core. READ
+      // (list/inspect) cai no auto-approve abaixo.
+      if (isPipelineWriteAction(action)) {
+        return confirmUnlessBypass(getWindow, {
+          tool: toolName,
+          description: `Drive do orquestrador (pipeline-control): ${action}`,
+          input: toolInput,
+          risk: 'high',
+        });
+      }
+      // read (list/inspect): auto-approve
       return { behavior: 'allow', updatedInput: toolInput };
     }
 

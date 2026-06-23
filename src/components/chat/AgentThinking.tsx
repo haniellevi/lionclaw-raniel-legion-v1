@@ -9,7 +9,7 @@ const THINKING_PHRASES = [
   'Farejando o codigo...',
 ];
 
-export function AgentThinking() {
+export function AgentThinking({ elapsed }: { elapsed?: string }) {
   const neonOrange = '#FF7A00';
   const [phraseIndex, setPhraseIndex] = useState(() => Math.floor(Math.random() * THINKING_PHRASES.length));
 
@@ -79,6 +79,9 @@ export function AgentThinking() {
       <span className="text-[10px] font-mono tracking-widest text-zinc-500 uppercase animate-pulse">
         {THINKING_PHRASES[phraseIndex]}
       </span>
+      {elapsed && (
+        <span className="text-[10px] font-mono tabular-nums text-amber-400/70">{elapsed}</span>
+      )}
     </div>
   );
 }

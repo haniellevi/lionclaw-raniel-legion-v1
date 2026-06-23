@@ -30,12 +30,55 @@ const CONVERSATIONAL_AGENTS_NEEDING_INVITE = new Set([
 ]);
 
 /** MCP server spec entry matching what the Agent SDK expects for subagent definitions. */
-type McpServerEntry = Record<string, {
+export type McpServerEntry = Record<string, {
   type?: 'stdio';
   command: string;
   args?: string[];
   env?: Record<string, string>;
 }>;
+
+// ---------------------------------------------------------------------------
+// (A3, F12/11.1) repo-graph: merge de allowlist + spec do MCP para subagents
+// cloud (SPEC spec-chat-repo-codegraph.md). O reader tem SO 7 tools — nenhuma
+// de build/update (enforcement estrutural 5.2): subagent nunca ganha escrita.
+// ---------------------------------------------------------------------------
+
+/** Id do subprocess MCP repo-graph (registrado no boot, visibleTo 'all'). */
+export const REPO_GRAPH_MCP_SERVER_ID = 'repo-graph';
+
+/** As 7 tools READER-ONLY no formato `mcp__<serverId>__<tool>` do Agent SDK. */
+export const REPO_GRAPH_READER_TOOLS: readonly string[] = [
+  'repo_graph_status',
+  'repo_graph_search',
+  'repo_graph_minimal_context',
+  'repo_graph_impact',
+  'repo_graph_node',
+  'repo_graph_callers',
+  'repo_graph_callees',
+].map((toolName) => `mcp__${REPO_GRAPH_MCP_SERVER_ID}__${toolName}`);
+
+/**
+ * MERGE da allowlist do subagent com as 7 tools repo-graph (F12): toolSet.add
+ * SEM sobrescrever a allowlist existente do agente. Idempotente (Set dedupe).
+ */
+export function mergeRepoGraphAllowlist(allowedTools: string[]): string[] {
+  const toolSet = new Set(allowedTools);
+  for (const tool of REPO_GRAPH_READER_TOOLS) {
+    toolSet.add(tool);
+  }
+  return [...toolSet];
+}
+
+/**
+ * Spec do subprocess MCP repo-graph para a definition do subagent (mesmo shape
+ * de buildMCPSpecForAgent). null quando o server nao esta registrado (boot sem
+ * dist do subprocess) — nesse caso o merge de tools/spec e omitido no caller.
+ */
+export function buildRepoGraphMcpSpec(): McpServerEntry | null {
+  const specs = buildMCPSpecForAgent([REPO_GRAPH_MCP_SERVER_ID]);
+  const entry = specs?.find((spec) => REPO_GRAPH_MCP_SERVER_ID in spec);
+  return entry ?? null;
+}
 
 /**
  * The fully resolved configuration for a single agent, ready to pass into the

@@ -8,6 +8,10 @@ interface TokenCounterProps {
   cacheCreationTokens?: number;
   isStreaming: boolean;
   isCompacting?: boolean;
+  /** Label do modelo que compacta (so origem LionClaw). Dispara o badge. */
+  compactionModelLabel?: string;
+  /** Origem da compactacao: 'lionclaw' mostra badge, 'sdk' nao (SPEC-008 §8). */
+  compactionSource?: 'lionclaw' | 'sdk' | null;
   isDreaming?: boolean;
   contextTokens?: number;
   contextWindowTokens?: number;
@@ -94,6 +98,19 @@ function formatCostDisplay(costUsd: number): string {
   return `~$${costUsd.toFixed(3)}`;
 }
 
+/**
+ * Gate do badge de compactacao (SPEC-008 §8 / §13.5). Exibe o badge APENAS
+ * quando a compactacao e do proprio LionClaw E ja temos um label de modelo.
+ * Compactacao nativa do SDK (source:'sdk') nunca exibe badge — preserva o
+ * indicador "compactando" cru.
+ */
+export function shouldShowCompactionBadge(
+  compactionSource: 'lionclaw' | 'sdk' | null | undefined,
+  compactionModelLabel: string | undefined,
+): boolean {
+  return compactionSource === 'lionclaw' && Boolean(compactionModelLabel);
+}
+
 export function TokenCounter({
   inputTokens,
   outputTokens,
@@ -101,6 +118,8 @@ export function TokenCounter({
   cacheCreationTokens,
   isStreaming,
   isCompacting,
+  compactionModelLabel,
+  compactionSource,
   isDreaming,
   contextTokens,
   contextWindowTokens,
@@ -117,6 +136,9 @@ export function TokenCounter({
   const showTokenCounts = inputTokens > 0 || outputTokens > 0;
   const showContextBar = Boolean(contextWindowTokens && contextWindowTokens > 0 && contextTokens !== undefined);
   const showCompactionOnly = Boolean(isCompacting && !showTokenCounts && !showContextBar);
+  // Badge so na compactacao do proprio LionClaw com label (nao depende de
+  // showCompactionOnly: numa compactacao manual pode haver token counts).
+  const showCompactionBadge = shouldShowCompactionBadge(compactionSource, compactionModelLabel);
 
   if (!showTokenCounts && !showContextBar && !showCompactionOnly && !isDreaming) return null;
 
@@ -170,6 +192,11 @@ export function TokenCounter({
               </>
             )}
           </div>
+        )}
+        {showCompactionBadge && (
+          <span className="bg-amber-500/15 text-amber-400 rounded-full px-2 py-0.5 text-xs flex items-center gap-1.5 font-mono">
+            {`⟦ ${compactionModelLabel} ⟧`}
+          </span>
         )}
         {showCompactionOnly && (
           <div className="text-[11px] font-mono text-amber-300 animate-pulse">

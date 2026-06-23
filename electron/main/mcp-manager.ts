@@ -5,6 +5,7 @@ import { createLogger } from './logger';
 import type { MCPServerConfig, OrchestratorRuntime } from '../../src/types';
 import { Readable } from 'stream';
 import { getAppVersion } from './app-version';
+import { DETACH_FOR_TREE_KILL, killProcessTree } from './kill-process-tree';
 
 const logger = createLogger('mcp');
 
@@ -38,7 +39,7 @@ export async function startActiveMCPServers(): Promise<void> {
  */
 export function stopAllMCPServers(): void {
   for (const [id, proc] of runningServers) {
-    proc.kill();
+    killProcessTree(proc);
     logger.info({ id }, 'MCP server stopped');
   }
   runningServers.clear();
@@ -76,6 +77,7 @@ export async function startServer(id: string): Promise<void> {
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
     shell: needsShell,
+    detached: DETACH_FOR_TREE_KILL,
   });
 
   proc.stdout?.on('data', (data: Buffer) => {
@@ -106,7 +108,7 @@ export async function startServer(id: string): Promise<void> {
 export function stopServer(id: string): void {
   const proc = runningServers.get(id);
   if (proc) {
-    proc.kill();
+    killProcessTree(proc);
     runningServers.delete(id);
     logger.info({ id }, 'MCP server stopped');
   }
@@ -137,9 +139,13 @@ export async function testServer(id: string): Promise<{ success: boolean; error?
     }
 
     return new Promise((resolve) => {
-      const proc = spawn(config.command, config.args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
+      const proc = spawn(config.command, config.args, {
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        detached: DETACH_FOR_TREE_KILL,
+      });
       const timeout = setTimeout(() => {
-        proc.kill();
+        killProcessTree(proc);
         resolve({ success: true }); // If it didn't crash in 3s, consider it working
       }, 3000);
 
@@ -190,7 +196,9 @@ export async function getMCPConfigForAgent(
 
   // Decide allowed visible_to values from the surface (SP-3.2).
   const surface = opts?.surface;
-  const includeCodexLionOnly = surface === 'codex-sdk' || surface === 'lion-sdk';
+  // SPEC-011 §9: the Kimi chat surface gets chat parity with codex/lion and
+  // sees codex-lion-only MCPs (the Lion helper / MCP catalog).
+  const includeCodexLionOnly = surface === 'codex-sdk' || surface === 'lion-sdk' || surface === 'kimi-sdk';
   const allowedVisibility: Array<'all' | 'codex-lion-only'> = includeCodexLionOnly
     ? ['all', 'codex-lion-only']
     : ['all'];
@@ -332,6 +340,7 @@ export async function discoverAndSaveMCPTools(serverId: string): Promise<string[
     const proc = spawn(config.command, config.args, {
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
+      detached: DETACH_FOR_TREE_KILL,
     });
 
     const TIMEOUT_MS = 8000;
@@ -342,7 +351,7 @@ export async function discoverAndSaveMCPTools(serverId: string): Promise<string[
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try { proc.kill(); } catch { /* already dead */ }
+      killProcessTree(proc);
       saveMCPToolsToRegistry(serverId, toolNames);
       resolve(toolNames);
     };
@@ -351,7 +360,7 @@ export async function discoverAndSaveMCPTools(serverId: string): Promise<string[
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try { proc.kill(); } catch { /* already dead */ }
+      killProcessTree(proc);
       reject(err);
     };
 

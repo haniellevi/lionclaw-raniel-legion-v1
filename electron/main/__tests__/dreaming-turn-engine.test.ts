@@ -25,8 +25,9 @@
  *   5. Sucesso completo -> emit true/false, state commits, applyMemoryUpdates chamado
  *   6. Fail-safe -> MEMORY.md nao tocado, report criado, incrementTotalTurnFailsafes
  *   7. collectRecentTurns -> SQL correto (WHERE session_id, LIMIT 40, ordem ASC)
- *   8. Setting dreaming_turn_based_model preenchido -> providerOverride: 'claude'
- *   9. Setting vazio -> invoker default sem overrides
+ *   8. (D7-a) resolveDefaultInvoker SEMPRE chama runStructuredMemoryLlm(p) sem
+ *      overrides, mesmo com dreaming_turn_based_model preenchido (setting orfao).
+ *   9. Setting vazio -> invoker default sem overrides (comportamento canonico)
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -998,11 +999,13 @@ describe('Sprint4 Cenario 7: collectRecentTurns SQL', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Cenario 8: Setting dreaming_turn_based_model preenchido -> providerOverride: 'claude'
+// Cenario 8 (D7-a): dreaming_turn_based_model preenchido NAO forca mais
+// providerOverride: 'claude'. O setting esta orfao/deprecado — o turn-based
+// herda a selecao baseada em assinatura via runStructuredMemoryLlm(p) sem opts.
 // ---------------------------------------------------------------------------
 
-describe('Sprint4 Cenario 8: modelo dedicado preenchido', () => {
-  it('chama runStructuredMemoryLlm com providerOverride claude e modelOverride', async () => {
+describe('Sprint4 Cenario 8 (D7-a): modelo dedicado preenchido e ignorado', () => {
+  it('NAO passa modelOverride nem providerOverride mesmo com dreaming_turn_based_model setado', async () => {
     mockGetSetting.mockImplementation((key: string) => {
       if (key === 'dreaming_turn_based_enabled') return 'true';
       if (key === 'dreaming_turn_based_model') return 'claude-haiku-4-5-20251001';
@@ -1019,7 +1022,7 @@ describe('Sprint4 Cenario 8: modelo dedicado preenchido', () => {
     // MEMORY.md com 15 linhas
     writeMemoryMd(Array.from({ length: 15 }, (_, i) => `linha ${i + 1}`));
 
-    let capturedOpts: unknown;
+    let capturedOpts: unknown = 'NOT_CALLED';
     mockRunStructuredMemoryLlm.mockImplementation(async (_prompt: string, opts?: unknown) => {
       capturedOpts = opts;
       return JSON.stringify({ apply: { remove: [], update: [] }, quarantine: [], discarded: [] });
@@ -1030,10 +1033,9 @@ describe('Sprint4 Cenario 8: modelo dedicado preenchido', () => {
     await new Promise(r => setTimeout(r, 50));
 
     expect(mockRunStructuredMemoryLlm).toHaveBeenCalledTimes(1);
-    expect(capturedOpts).toMatchObject({
-      modelOverride: 'claude-haiku-4-5-20251001',
-      providerOverride: 'claude',
-    });
+    // Sem overrides: nao ha providerOverride: 'claude' (nao roteia para a API key crua),
+    // logo herda a selecao por assinatura (kind:'subscription') de resolveCompactionSelection.
+    expect(capturedOpts).toBeUndefined();
   });
 });
 

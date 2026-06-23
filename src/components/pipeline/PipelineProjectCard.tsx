@@ -1,8 +1,15 @@
 import { useState } from 'react';
 import { Trash2, Loader2, CheckCircle2, XCircle, Circle, Minus } from 'lucide-react';
-import type { PipelineProject, PipelineType, SecuritySummary } from '@/types/pipeline';
-import { PIPELINE_PHASES } from '@/types/pipeline';
+import type { PipelineProject, PipelineType, SecuritySummary, PhaseDefinition } from '@/types/pipeline';
+import {
+  PIPELINE_PHASES,
+  SECURITY_PIPELINE_PHASES,
+  FEATURE_PIPELINE_PHASES,
+  ARCHITECTURE_REVIEW_PIPELINE_PHASES,
+  DEVELOPMENT_V2_PIPELINE_PHASES,
+} from '@/types/pipeline';
 import { usePipelineStore } from '@/stores/pipeline-store';
+import { HandoffButton } from '@/components/common/HandoffButton';
 
 // ---- Pipeline type badge ----
 //
@@ -18,13 +25,31 @@ const PIPELINE_TYPE_BADGE: Record<PipelineType, { label: string; color: string }
   'architecture-review':  { label: 'ARCH',     color: 'bg-amber-500/15 text-amber-300 border border-amber-500/30' },
 };
 
-// ---- Phase name helper ----
+// ---- Per-pipeline-type phase arrays ----
+//
+// The card must reflect the ACTUAL pipeline of each project. Before this it
+// hardcoded PIPELINE_PHASES (dev) + TOTAL_PHASES=11, so dev-v2 (17 phases) and
+// feature (14) rendered the wrong dot count + wrong phase names, and went
+// "all green" once currentPhase passed 11. Mirror what PipelineProgressBar
+// already does: pick the array by pipelineType.
 
-function getPhaseName(phaseNumber: number): string {
-  return PIPELINE_PHASES.find((p) => p.number === phaseNumber)?.name ?? `Fase ${phaseNumber}`;
+const PHASES_BY_TYPE: Record<PipelineType, PhaseDefinition[]> = {
+  development: PIPELINE_PHASES,
+  'development-v2': DEVELOPMENT_V2_PIPELINE_PHASES,
+  security: SECURITY_PIPELINE_PHASES,
+  feature: FEATURE_PIPELINE_PHASES,
+  'architecture-review': ARCHITECTURE_REVIEW_PIPELINE_PHASES,
+};
+
+function phasesForType(pipelineType: string | undefined): PhaseDefinition[] {
+  return PHASES_BY_TYPE[(pipelineType ?? 'development') as PipelineType] ?? PIPELINE_PHASES;
 }
 
-const TOTAL_PHASES = 11;
+// ---- Phase name helper ----
+
+function getPhaseName(phaseNumber: number, phases: PhaseDefinition[]): string {
+  return phases.find((p) => p.number === phaseNumber)?.name ?? `Fase ${phaseNumber}`;
+}
 
 // ---- Status types and labels ----
 
@@ -62,23 +87,24 @@ function resolveStatus(status: string): PipelineStatus {
   }
 }
 
-// ---- Mini pipeline bar: 12 inline indicators ----
+// ---- Mini pipeline bar: one inline indicator per phase ----
 
 interface PhaseIndicatorProps {
   phase: number;
   currentPhase: number | null;
   projectStatus: PipelineStatus;
   startPhase: number;
+  phases: PhaseDefinition[];
 }
 
-function PhaseIndicator({ phase, currentPhase, projectStatus, startPhase }: PhaseIndicatorProps) {
+function PhaseIndicator({ phase, currentPhase, projectStatus, startPhase, phases }: PhaseIndicatorProps) {
   const isSkipped = phase < startPhase;
   const isCompleted = !isSkipped && currentPhase !== null && phase < currentPhase;
   const isActive = phase === currentPhase;
   const isFailed = isActive && projectStatus === 'failed';
   const isDone = projectStatus === 'done';
 
-  const title = getPhaseName(phase);
+  const title = getPhaseName(phase, phases);
 
   if (isSkipped) {
     return (
@@ -127,9 +153,10 @@ interface ProgressBarProps {
   currentPhase: number | null;
   projectStatus: PipelineStatus;
   startPhase: number;
+  totalPhases: number;
 }
 
-function ProgressBar({ currentPhase, projectStatus, startPhase }: ProgressBarProps) {
+function ProgressBar({ currentPhase, projectStatus, startPhase, totalPhases }: ProgressBarProps) {
   if (projectStatus === 'done') {
     return (
       <div className="h-1 rounded-full bg-zinc-800 overflow-hidden mt-2">
@@ -147,7 +174,7 @@ function ProgressBar({ currentPhase, projectStatus, startPhase }: ProgressBarPro
   }
 
   // Non-skipped phases: phases >= startPhase
-  const nonSkipped = TOTAL_PHASES - startPhase + 1;
+  const nonSkipped = totalPhases - startPhase + 1;
   const completed = Math.max(0, currentPhase - startPhase);
   const pct = nonSkipped > 0 ? Math.round((completed / nonSkipped) * 100) : 0;
 
@@ -232,6 +259,11 @@ export function PipelineProjectCard({ project, onSelect }: PipelineProjectCardPr
   const pipelineStatus = resolveStatus(project.status);
   const currentPhase = project.currentPhase ?? null;
 
+  // Type-aware phase list: dot count + names + progress all follow the project's
+  // actual pipeline (dev / dev-v2 / security / feature / architecture-review).
+  const phases = phasesForType(project.pipelineType);
+  const totalPhases = phases.length > 0 ? phases[phases.length - 1].number : phases.length;
+
   // Extract metadata fields with safe fallbacks
   const meta = (project.metadata ?? {}) as Record<string, unknown>;
   const startPhase = typeof meta.startPhase === 'number' ? meta.startPhase : 1;
@@ -244,9 +276,12 @@ export function PipelineProjectCard({ project, onSelect }: PipelineProjectCardPr
   // Build phase display string
   let phaseLabel: string | null = null;
   if (currentPhase !== null) {
-    const phaseName = getPhaseName(currentPhase);
-    // For execution phases (Coder = 10), show sprint progress if available
-    if (currentPhase === 10 && currentSprintIndex !== null && totalSprintsCount !== null) {
+    const phaseName = getPhaseName(currentPhase, phases);
+    // Execution (loop) phases — Coder/Evaluator — show sprint progress if available.
+    // The loop phase number differs per pipeline (10 security/arch, 13 dev/feature,
+    // 16 dev-v2), so key off the phase TYPE, not a hardcoded number.
+    const currentDef = phases.find((p) => p.number === currentPhase);
+    if (currentDef?.type === 'loop' && currentSprintIndex !== null && totalSprintsCount !== null) {
       phaseLabel = `Fase ${currentPhase} - ${phaseName} (Sprint ${currentSprintIndex + 1}/${totalSprintsCount})`;
     } else {
       phaseLabel = `Fase ${currentPhase} - ${phaseName}`;
@@ -315,20 +350,18 @@ export function PipelineProjectCard({ project, onSelect }: PipelineProjectCardPr
           </p>
         )}
 
-        {/* Mini pipeline bar: 12 inline indicators */}
+        {/* Mini pipeline bar: one inline indicator per phase of this pipeline type */}
         <div className="flex items-center gap-0.5 mt-2.5">
-          {Array.from({ length: TOTAL_PHASES }, (_, i) => {
-            const phase = i + 1;
-            return (
-              <PhaseIndicator
-                key={phase}
-                phase={phase}
-                currentPhase={currentPhase}
-                projectStatus={pipelineStatus}
-                startPhase={startPhase}
-              />
-            );
-          })}
+          {phases.map((p) => (
+            <PhaseIndicator
+              key={p.number}
+              phase={p.number}
+              currentPhase={currentPhase}
+              projectStatus={pipelineStatus}
+              startPhase={startPhase}
+              phases={phases}
+            />
+          ))}
         </div>
 
         {/* Summary metrics */}
@@ -355,11 +388,19 @@ export function PipelineProjectCard({ project, onSelect }: PipelineProjectCardPr
             </span>
           )}
           {/* Security pipeline: findings badge */}
-          {project.pipelineType === 'security' && meta.securitySummary !== undefined && meta.securitySummary !== null && (
-            <span className="text-[10px] text-red-400 font-medium">
-              {(meta.securitySummary as SecuritySummary).confirmedFindings ?? (meta.securitySummary as SecuritySummary).totalFindings ?? 0} findings
-            </span>
-          )}
+          {project.pipelineType === 'security' && meta.securitySummary !== undefined && meta.securitySummary !== null && (() => {
+            const ss = meta.securitySummary as SecuritySummary;
+            const total = ss.totalFindings ?? 0;
+            const confirmed = ss.confirmedFindings;
+            // Nao deixar confirmedFindings:0 mascarar um totalFindings positivo nas fases 3-5;
+            // mostra confirmed quando skeptic/validator confirmam >0, senao cai para total.
+            const headline = (typeof confirmed === 'number' && confirmed > 0) ? confirmed : total;
+            return (
+              <span className="text-[10px] text-red-400 font-medium">
+                {headline} findings
+              </span>
+            );
+          })()}
           {totalSprints === null && totalFeatures === null && totalCost === null && phaseLabel === null && (
             <span className="text-zinc-600 text-[11px]">Sem execucao iniciada</span>
           )}
@@ -370,7 +411,25 @@ export function PipelineProjectCard({ project, onSelect }: PipelineProjectCardPr
           currentPhase={currentPhase}
           projectStatus={pipelineStatus}
           startPhase={startPhase}
+          totalPhases={totalPhases}
         />
+
+        {/* CTA de handoff no rodape do card, so em pipeline concluido com pasta + tipo */}
+        {pipelineStatus === 'done' && project.projectPath && project.pipelineType && (
+          <div className="mt-3">
+            <HandoffButton
+              data-testid="handoff-to-orchestrator"
+              request={{
+                source: 'pipeline',
+                pipelineType: project.pipelineType,
+                projectId: project.id,
+                projectName: project.name,
+                projectPath: project.projectPath,
+                specPath: project.specPath,
+              }}
+            />
+          </div>
+        )}
       </div>
 
       {/* Delete confirm dialog */}

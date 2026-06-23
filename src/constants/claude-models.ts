@@ -4,7 +4,7 @@
 // stays consistent. Do NOT add a slug here without also adding it to MODEL_PRICING.
 //
 // Verified against pricing.ts:
-//   claude-opus-4-8, claude-opus-4-7, claude-sonnet-4-6,
+//   claude-fable-5, claude-opus-4-8, claude-opus-4-7, claude-sonnet-4-6,
 //   claude-haiku-4-5-20251001
 //
 // Used by:
@@ -17,6 +17,7 @@ export interface ClaudeModelOption {
 }
 
 export const CLAUDE_MODELS: ClaudeModelOption[] = [
+  { id: 'claude-fable-5',             displayName: 'Claude Fable 5' },
   { id: 'claude-opus-4-8',            displayName: 'Claude Opus 4.8' },
   { id: 'claude-opus-4-7',            displayName: 'Claude Opus 4.7' },
   { id: 'claude-sonnet-4-6',          displayName: 'Claude Sonnet 4.6' },

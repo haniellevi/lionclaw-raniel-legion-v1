@@ -27,6 +27,7 @@ import { getSetting } from './db';
 import { getSecret } from './secrets-vault';
 import { CLAUDE_MODELS, CLAUDE_DEFAULT_MODEL } from '../../src/constants/claude-models';
 import { CODEX_MODELS, CODEX_DEFAULT_MODEL } from '../../src/constants/codex-models';
+import { KIMI_MODELS, KIMI_DEFAULT_MODEL } from '../../src/constants/kimi-models';
 import { CLAUDE_COMPAT_PRESETS } from '../../src/constants/claude-compat-presets';
 import type {
   OrchestratorProvider,
@@ -56,7 +57,13 @@ export interface OrchestratorSelection {
 }
 
 export interface ResolveOrchestratorSelectionInput {
-  surface: 'main-chat';
+  // SPEC-008 §5.3 (F1): `'compaction'` reuses the exact same resolver as the
+  // main chat (same runtime/provider/credentials); the only degree of freedom
+  // is `requestedModel`. It is used by the memory pipeline's subscription
+  // backend (resolveCompactionSelection -> kind:'subscription') so that
+  // LionClaw's own compaction/dreaming run on the orchestrator's
+  // subscription/credential instead of a raw Anthropic API key.
+  surface: 'main-chat' | 'compaction';
   requestedModel?: string;
   agentModel?: string;
 }
@@ -90,6 +97,10 @@ function inferRuntimeFromModel(modelId: string): OrchestratorRuntime {
   // the same claude-compat-sdk runtime as Z.ai. The 'MiniMax-' prefix is the
   // discriminator the resolver uses to route the request to the MiniMax preset.
   if (modelId.startsWith('MiniMax-')) return 'claude-compat-sdk';
+  // SPEC-011 §6.5 + §6 (G-06): kimi-* ids intentionally stay on lion-sdk (the
+  // frozen HTTP Kimi preset). The CLI-native 'kimi-sdk' runtime is reached ONLY
+  // by explicit selection, NEVER by inference, so we deliberately add NO kimi-
+  // prefix branch here (rerouting would hijack the frozen preset).
   return 'lion-sdk';
 }
 
@@ -110,14 +121,20 @@ function isModelInRuntime(modelId: string, runtime: OrchestratorRuntime): boolea
       return CODEX_MODELS.some(m => m.slug === modelId);
     case 'claude-compat-sdk':
       return CLAUDE_COMPAT_PRESETS.some(p => p.models.some(m => m.id === modelId));
+    // SPEC-011 §6.5: curated Kimi CLI-native catalog membership (explicit-only).
+    case 'kimi-sdk':
+      return KIMI_MODELS.some(m => m.slug === modelId);
     case 'lion-sdk': {
-      // lion-sdk owns the residual: any slug that is NOT in the other three
-      // curated catalogs is acceptable. This permits user-installed Ollama /
+      // lion-sdk owns the residual: any slug that is NOT in the other curated
+      // catalogs is acceptable. This permits user-installed Ollama /
       // LM Studio / OpenAI-compatible model ids without hard-coding them.
       const inClaude = CLAUDE_MODELS.some(m => m.id === modelId);
       const inCodex = CODEX_MODELS.some(m => m.slug === modelId);
       const inCompat = CLAUDE_COMPAT_PRESETS.some(p => p.models.some(m => m.id === modelId));
-      return !(inClaude || inCodex || inCompat);
+      // SPEC-011 §6: exclude curated Kimi CLI-native ids so a kimi-sdk model is
+      // not reported true for BOTH kimi-sdk and lion-sdk.
+      const inKimi = KIMI_MODELS.some(m => m.slug === modelId);
+      return !(inClaude || inCodex || inCompat || inKimi);
     }
     default: {
       const _exhaustive: never = runtime;
@@ -172,6 +189,7 @@ function defaultProviderForRuntime(runtime: OrchestratorRuntime): OrchestratorPr
     case 'claude-sdk':        return 'anthropic';
     case 'claude-compat-sdk': return 'zai';
     case 'codex-sdk':         return 'codex';
+    case 'kimi-sdk':          return 'kimi';
     case 'lion-sdk':          return 'ollama';
     default: {
       const _exhaustive: never = runtime;
@@ -184,6 +202,7 @@ function defaultModelForRuntime(runtime: OrchestratorRuntime): string {
   switch (runtime) {
     case 'claude-sdk':        return CLAUDE_DEFAULT_MODEL;
     case 'codex-sdk':         return CODEX_DEFAULT_MODEL;
+    case 'kimi-sdk':          return KIMI_DEFAULT_MODEL;
     case 'claude-compat-sdk': return CLAUDE_COMPAT_PRESETS[0]?.models[0]?.id ?? '';
     case 'lion-sdk':          return '';
     default: {
@@ -196,9 +215,16 @@ function defaultModelForRuntime(runtime: OrchestratorRuntime): string {
 // ---- Resolver ----
 
 /**
- * Resolves the full orchestrator selection for a main-chat user message.
+ * Resolves the full orchestrator selection for a main-chat user message OR for
+ * LionClaw's own compaction/dreaming (SPEC-008 §5.3, surface:'compaction').
+ *
+ * Both surfaces share identical resolution: the compaction surface reuses the
+ * same runtime/provider/credential resolution as the chat and only differs in
+ * the optional `requestedModel`. Pipelines still never invoke this resolver
+ * (Rule #7 caller contract).
  *
  * Throws InvalidOrchestratorSelectionError when:
+ *   - the surface is neither 'main-chat' nor 'compaction';
  *   - requestedModel does not belong to the resolved runtime (Rule #2);
  *   - Z.ai API key is missing for claude-compat-sdk/zai (Rule #4);
  *   - baseUrl is missing for a lion-sdk provider (Rule #5);
@@ -208,8 +234,9 @@ export async function resolveOrchestratorSelection(
   input: ResolveOrchestratorSelectionInput,
 ): Promise<OrchestratorSelection> {
   // Rule #7 is a caller contract; the resolver itself does not branch on
-  // pipeline because pipelines never invoke it.
-  if (input.surface !== 'main-chat') {
+  // pipeline because pipelines never invoke it. Both 'main-chat' and
+  // 'compaction' (SPEC-008 §5.3) are accepted — they resolve identically.
+  if (input.surface !== 'main-chat' && input.surface !== 'compaction') {
     throw new InvalidOrchestratorSelectionError(
       `resolveOrchestratorSelection invoked with unsupported surface=${String(input.surface)}`,
     );
@@ -377,6 +404,89 @@ export async function resolveOrchestratorSelection(
     }
   }
 
+  return selection;
+}
+
+// ---- Compaction: resolve a subscription selection for a SPECIFIC provider ----
+//
+// SPEC compaction-providers S1: builds an OrchestratorSelection (kind
+// subscription) for a chosen subscription provider INDEPENDENT of the active
+// orchestrator, WITHOUT reading orchestrator_runtime/provider/model. Used by the
+// memory pipeline (resolveCompactionSelection, S2) so compaction can run on any
+// connected subscription provider, not only the active orchestrator.
+//
+// It deliberately does NOT call inferRuntimeFromModel (that would reroute kimi-*
+// to lion-sdk); the caller passes the runtime from the static provider->runtime
+// map. Cross-runtime model ids and non-subscription runtimes throw
+// InvalidOrchestratorSelectionError.
+//
+// Credential resolution for claude-compat-sdk reuses the exact form of the
+// inline block above (preset lookup + orchestrator_<provider>_api_key_ref +
+// vault read), parameterized by provider. claude-sdk / codex-sdk / kimi-sdk do
+// NOT populate apiKey/baseUrl (OAuth/CLI auth happens at execution time).
+export async function resolveSubscriptionSelectionFor(
+  runtime: OrchestratorRuntime,
+  provider: OrchestratorProvider,
+  model: string,
+): Promise<OrchestratorSelection> {
+  // Rule #1: only subscription runtimes are accepted. lion-sdk (and any unknown
+  // runtime) is rejected; lion picks have their own explicit resolution path.
+  if (
+    runtime !== 'claude-sdk' &&
+    runtime !== 'claude-compat-sdk' &&
+    runtime !== 'codex-sdk' &&
+    runtime !== 'kimi-sdk'
+  ) {
+    throw new InvalidOrchestratorSelectionError(
+      `Runtime "${runtime}" nao e um runtime de assinatura suportado para compactacao.`,
+    );
+  }
+
+  // Rule #2: the model must belong to the chosen runtime (no inference; the
+  // runtime is fixed by the caller's static map, so a cross-runtime model id
+  // such as glm-* under codex-sdk is a hard error).
+  if (!isModelInRuntime(model, runtime)) {
+    throw new InvalidOrchestratorSelectionError(
+      `Modelo "${model}" nao pertence ao runtime "${runtime}". ` +
+        `Escolha um modelo valido para esse provedor de assinatura.`,
+    );
+  }
+
+  const selection: OrchestratorSelection = {
+    runtime,
+    provider,
+    model,
+    source: 'request',
+  };
+
+  // Rule #4: claude-compat-sdk requires a Vault API key (parameterized by
+  // provider). Identical form to the inline block of resolveOrchestratorSelection.
+  if (runtime === 'claude-compat-sdk') {
+    const preset = CLAUDE_COMPAT_PRESETS.find(p => p.id === provider);
+    if (!preset) {
+      throw new InvalidOrchestratorSelectionError(
+        `Provider "${provider}" nao registrado em CLAUDE_COMPAT_PRESETS.`,
+      );
+    }
+    const settingKey = `orchestrator_${provider}_api_key_ref`;
+    const vaultRef = getSetting(settingKey);
+    if (!vaultRef) {
+      throw new InvalidOrchestratorSelectionError(
+        `API key do provedor "${preset.displayName}" nao configurada. Va em Settings > External Providers.`,
+      );
+    }
+    const apiKey = await getSecret(vaultRef);
+    if (!apiKey) {
+      throw new InvalidOrchestratorSelectionError(
+        `Vault sem valor para "${vaultRef}" - reconecte ${preset.displayName} em Settings.`,
+      );
+    }
+    selection.apiKey = apiKey;
+    selection.baseUrl = preset.baseUrl;
+  }
+
+  // Rule #5: claude-sdk / codex-sdk / kimi-sdk do NOT populate apiKey/baseUrl
+  // (OAuth / CLI credentials are resolved at execution time by the executor).
   return selection;
 }
 

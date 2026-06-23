@@ -44,6 +44,7 @@ function formatRuntime(runtime: string | null | undefined): string {
   if (runtime === 'codex') return 'codex (OpenAI/OAuth)';
   if (runtime === 'zai') return 'zai (GLM)';
   if (runtime === 'minimax-tp') return 'MiniMax TokenPlan';
+  if (runtime === 'kimi') return 'Kimi (assinatura)';
   return 'cloud';
 }
 
@@ -270,7 +271,8 @@ function buildRuntimeSection(metrics: ReturnType<typeof getPipelineMetrics>): st
   const hasCodex = phases.some((p) => p.runtime === 'codex');
   const hasZai = phases.some((p) => p.runtime === 'zai');
   const hasMinimaxTp = phases.some((p) => p.runtime === 'minimax-tp');
-  if (!hasLocal && !hasExternal && !hasCodex && !hasZai && !hasMinimaxTp) return '';
+  const hasKimi = phases.some((p) => p.runtime === 'kimi');
+  if (!hasLocal && !hasExternal && !hasCodex && !hasZai && !hasMinimaxTp && !hasKimi) return '';
 
   const externalCost = phases
     .filter((p) => p.runtime === 'external')
@@ -284,8 +286,11 @@ function buildRuntimeSection(metrics: ReturnType<typeof getPipelineMetrics>): st
   const minimaxTpCost = phases
     .filter((p) => p.runtime === 'minimax-tp')
     .reduce((sum, p) => sum + p.costUsd, 0);
+  const kimiCost = phases
+    .filter((p) => p.runtime === 'kimi')
+    .reduce((sum, p) => sum + p.costUsd, 0);
   // Cloud cost from db excludes only 'local'; recalculate to also exclude non-cloud runtimes.
-  const trueCloudCost = cloudCost - externalCost - codexCost - zaiCost - minimaxTpCost;
+  const trueCloudCost = cloudCost - externalCost - codexCost - zaiCost - minimaxTpCost - kimiCost;
 
   let section = '## Custo por Runtime\n\n';
   section += `| Runtime | Custo |\n`;
@@ -296,6 +301,7 @@ function buildRuntimeSection(metrics: ReturnType<typeof getPipelineMetrics>): st
   if (hasCodex)       section += `| Codex (OpenAI/OAuth) | ${formatCost(codexCost)} |\n`;
   if (hasZai)         section += `| Z.ai (GLM) | ${formatCost(zaiCost)} |\n`;
   if (hasMinimaxTp)   section += `| MiniMax TokenPlan | ~${formatCost(minimaxTpCost)} (est. PAYG) |\n`;
+  if (hasKimi)        section += `| Kimi (assinatura) | ~${formatCost(kimiCost)} (est. PAYG) |\n`;
   section += '\n';
 
   const localPhases = phases.filter((p) => p.runtime === 'local');
@@ -317,10 +323,15 @@ function buildRuntimeSection(metrics: ReturnType<typeof getPipelineMetrics>): st
     section += `**Fases executadas via MiniMax TokenPlan:** ${minimaxTpPhases.map((p) => p.phaseName).join(', ')}\n`;
   }
 
-  // SPEC-006 §11.2: nota de rodape para runtimes de assinatura com custo estimado PAYG.
-  const hasSubscriptionRuntimes = hasZai || hasMinimaxTp;
+  const kimiPhases = phases.filter((p) => p.runtime === 'kimi');
+  if (kimiPhases.length > 0) {
+    section += `**Fases executadas via Kimi:** ${kimiPhases.map((p) => p.phaseName).join(', ')}\n`;
+  }
+
+  // SPEC-006 §11.2 / SPEC-011 §7: nota de rodape para runtimes de assinatura com custo estimado PAYG.
+  const hasSubscriptionRuntimes = hasZai || hasMinimaxTp || hasKimi;
   if (hasSubscriptionRuntimes) {
-    section += '\n> **Nota:** Custos de runtimes em assinatura (Z.ai, MiniMax TokenPlan) sao estimativas equivalentes pay-as-you-go, nao gasto real cobrado. Token Plan desconta da quota antes de cobrar.\n';
+    section += '\n> **Nota:** Custos de runtimes em assinatura (Z.ai, MiniMax TokenPlan, Kimi) sao estimativas equivalentes pay-as-you-go, nao gasto real cobrado. A assinatura desconta da quota antes de cobrar.\n';
   }
 
   return section;

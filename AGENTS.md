@@ -1,12 +1,12 @@
 # LionClaw
 
-Assistente pessoal de IA rodando como app desktop Electron. Single-user, single-machine. O agente tem acesso completo ao terminal, filesystem e internet via Codex Agent SDK.
+Assistente pessoal de IA rodando como app desktop Electron. Single-user, single-machine. O agente tem acesso completo ao terminal, filesystem e internet via Claude Agent SDK, com runtimes alternativos (Codex CLI, modelos locais via Ollama, externos via HTTP).
 
-## Quick Context
+## 1. Quick Context
 
-App Electron (main + renderer). Main process: orquestrador Node.js com Agent SDK, SQLite, scheduler, MCP manager, Telegram bot, knowledge engine. Renderer process: React + Vite (dashboard, chat, harness, enrich, knowledge, settings). Comunicacao via Electron IPC. Sem servidor web, sem portas expostas.
+App Electron (main + renderer). Main process: orquestrador Node.js com Agent SDK, SQLite, scheduler, MCP manager, Telegram bot, knowledge engine, pipeline-engine multi-fase (security, feature, dev, architecture-review, development-v2) e harness loop coder/evaluator. Renderer process: React + Vite (chat, pipeline, harness, enrich, knowledge, settings). Comunicacao via Electron IPC. Sem servidor web, sem portas expostas.
 
-## Stack
+## 2. Stack
 
 | Componente | Tecnologia |
 |-----------|-----------|
@@ -14,7 +14,9 @@ App Electron (main + renderer). Main process: orquestrador Node.js com Agent SDK
 | Frontend | React 19 + Vite + TailwindCSS |
 | State management | Zustand |
 | Backend (main process) | Node.js + TypeScript |
-| AI engine | @anthropic-ai/Codex-agent-sdk |
+| AI engine principal | @anthropic-ai/claude-agent-sdk |
+| Claude-compat presets | Z.ai (GLM) e MiniMax TokenPlan (MiniMax-M2.7) consumidos via claude-compat-sdk (mesmo executor que Claude SDK oficial, com env override do endpoint) |
+| Runtimes alternativos | Codex CLI bridge, Ollama local, HTTP external |
 | Database | better-sqlite3 + sqlite-vec |
 | Embeddings | @anthropic-ai/sdk (Anthropic Embeddings API) |
 | Alt LLMs | @google/genai (Gemini), cohere-ai, ollama-client (local) |
@@ -28,286 +30,513 @@ App Electron (main + renderer). Main process: orquestrador Node.js com Agent SDK
 | Markdown | react-markdown + remark-gfm |
 | Icons | lucide-react |
 
-## Architecture
+## 3. Architecture
+
+Mapa em nivel de pasta. Para detalhe arquivo-a-arquivo, simbolo, ou relacao entre
+modulos, use o knowledge graph em vez de navegar source na mao:
+`graphify query "<pergunta>"`, `graphify explain "<X>"`, `graphify path "<A>" "<B>"`
+(grafo em `graphify-out/`, escopo `electron + src + mcp-servers`; vendor fica de fora).
 
 ```
-electron/main/                → Electron main process (Node.js)
-  index.ts                    → Entry point, window creation, boot sequence
-  orchestrator.ts             → Message queue, subagent delegation, SDK sessions
-  agent-engine.ts             → Agent SDK wrapper, query(), streaming
-  db.ts                       → SQLite schema, 27 migrations, all CRUD (~120KB)
-  ipc-handlers.ts             → All IPC handlers registered here (~60KB)
-  permission-guard.ts         → canUseTool callback, destructive action detection
-  prompt-builder.ts           → System prompt construction (rules + memory + agent rules)
-  harness-engine.ts           → Harness execution: planner -> coder -> evaluator loop
-  harness-planner.ts          → Sprint planning via AI
-  harness-evaluator.ts        → Code evaluation against acceptance criteria
-  harness-prompts.ts          → Prompt builders (coder, evaluator, validator, enricher)
-  workflow-engine.ts           → Multi-stage workflow orchestration (BuildPlan)
-  knowledge-engine.ts          → Knowledge base: ingest, chunk, embed, search
-  knowledge-ipc-bridge.ts     → Knowledge system IPC communication
-  memory-pipeline.ts          → Compaction, summarization, embedding generation
-  scheduler.ts                → Cron-based task runner
-  mcp-manager.ts              → MCP server lifecycle (spawn, stop, restart)
-  telegram-bridge.ts          → Telegram bot integration
-  secrets-vault.ts            → Encrypt/decrypt secrets via node-keytar
-  auth.ts                     → Password hash, TOTP verify, session tokens
-  pricing.ts                  → Token cost calculation (calculateCost per model)
-  logger.ts                   → Pino logger factory (createLogger)
-  paths.ts                    → File path utilities (getLionClawHome, etc)
-  image-engine.ts             → Image processing
-  voice-engine.ts             → Voice/speech integration (ElevenLabs)
-  artifact-detector.ts        → Artifact content detection from tool results
+electron/main/            -> Main process (Node.js). Orquestrador, DB, scheduler, MCP, runtimes.
+  index.ts                -> Entry point + boot sequence (ver abaixo)
+  orchestrator.ts         -> Chat: message queue + SDK sessions (usa query() direto - excecao D6)
+  message-queue.ts        -> Fila de mensagens do chat
+  db.ts                   -> SQLite schema + toda a CRUD (~5k linhas). NUNCA SQL fora daqui
+  db-migrations/          -> Migrations isoladas vNN-*.ts (atualmente ate V78)
+  permission-guard.ts     -> canUseTool, deteccao de acoes destrutivas
+  prompt-builder.ts       -> System prompt (rules + memory + agent rules)
+  harness-engine.ts       -> Harness loop standalone (+harness-planner/evaluator/prompts)
+  knowledge-engine.ts     -> Knowledge base: ingest/chunk/embed/search (+knowledge-ipc-bridge)
+  memory-pipeline.ts      -> Compactacao, sumarizacao, embedding
+  scheduler.ts            -> Cron task runner
+  mcp-manager.ts          -> Lifecycle MCP (+mcp-discovery, mcp-tool-bridge)
+  telegram-bridge.ts, secrets-vault.ts, vault-registry.ts, auth.ts, google-auth.ts
+  pricing.ts, logger.ts, paths.ts, pipeline-paths.ts, onboarding.ts
+  voice-engine.ts, image-engine.ts, graph-ingest.ts, mgraph-engine.ts, ollama-client.ts
+  artifact-detector.ts, stream-processor.ts, ask-question.ts, smoke-test-runner.ts
+  repo-profiler.ts, security-audit-runner.ts (+security-findings-parser, json-extractor)
+  architecture-review-paths.ts -> runId/context/manifest helpers do architecture-review
 
-  seed-agents/                → Pre-built agent configs (ship with app)
-    index.ts                  → Registry, exports: HARNESS/WORKFLOW/ENRICH arrays
-    harness-planner.ts        → Sprint planner agent (opus, max effort)
-    harness-coder.ts          → Code implementer (sonnet, high effort)
-    harness-evaluator.ts      → Code evaluator
-    spec-builder.ts           → SPEC generator (BuildPlan workflow)
-    spec-validator.ts         → SPEC validator (BuildPlan workflow)
-    spec-validator-enrich.ts  → SPEC validator (Enrich pipeline, squad='enrich')
-    spec-enricher.ts          → SPEC enricher (Enrich pipeline, squad='enrich')
+  agent-runtime/          -> Abstracao de runtime: executeAgent despacha cloud/codex/local/external (sec 4)
+  pipeline-engine/        -> Pipeline multi-fase. index.ts despacha por pipelineType;
+                             handlers/ = um arquivo por familia (architecture-review, dev-feature,
+                             development-v2, security, context). Irmaos: lifecycle, message-router,
+                             metrics, registry, reset, stream, phase-helpers, dev-v2-*
+  pipeline-shared/        -> Helpers compartilhados (pipeline+harness+enrich): persist, lock,
+                             status, project-mapper, ipc-emitter, ipc-helpers, sdk-bootstrap, stream/
+  seed-agents/            -> 70 configs pre-build (sec 7). index.ts = registry; _shared/ = blocos de prompt
+  lion-sdk/               -> Adapters de LLM nao-Anthropic (google-genai, ollama, lmstudio, minimax),
+                             compaction/, tools/
+  claude-compat-sdk/      -> Executor Claude-compat (Z.ai / MiniMax via env override do endpoint)
+  codex-sdk/              -> Codex CLI SDK bridge (+codex-bridge, codex-agent-tools, codex-agents-mcp)
+  open-design/            -> Integration layer do sidecar Open Design: installer, manager,
+                             adapter-http, validator, snapshot, lock, bootstrap. Sobe
+                             vendor/open-design como processo; fala por HTTP+arquivos (sem import de codigo)
+  local-ipc/              -> IPC dos agentes locais (+local-agent-tools, local-tool-executor)
+  __tests__/              -> Testes do main (inclui golden snapshots de IPC, R2)
 
-electron/preload/
-  index.ts                    → contextBridge: window.lionclaw.{chat,agents,harness,enrich,dialog,...}
+electron/preload/index.ts -> contextBridge: window.lionclaw.{chat,agents,pipeline,harness,enrich,...}
 
-src/                          → React app (renderer process)
-  App.tsx                     → Page switch (currentPage), auth gate, IPC subscriptions
-  pages/                      → 20 pages
-    ChatPage.tsx              → Main chat interface
-    SubAgentsPage.tsx         → Agent CRUD
-    SkillsPage.tsx            → Skill management
-    MCPServersPage.tsx        → MCP server config
-    SchedulerPage.tsx         → Cron tasks
-    LogsPage.tsx              → System logs
-    SettingsPage.tsx          → App settings
-    AuthPage.tsx              → Login/TOTP
-    RulesPage.tsx             → Global rules editor
-    MemoryPage.tsx            → Memory management
-    VaultPage.tsx             → Secrets vault
-    KnowledgePage.tsx         → Knowledge base (ingest, search, manage)
-    BuildPlanPage.tsx         → Workflow: discovery -> spec -> validation -> approval
-    HarnessPage.tsx           → Harness dashboard (projects, sprints, rounds)
-    EnrichDocPage.tsx         → Enrich pipeline (validator chat, enricher chat)
-    TasksPage.tsx             → Task management (kanban/calendar)
-    UsagePage.tsx             → Token usage analytics
-    ChannelsPage.tsx          → Telegram integration
-    PermissionsPage.tsx       → Permission management
-  components/
-    chat/                     → ChatMessage, ConfirmDialog, AskQuestionDialog, AudioPlayer,
-                                VoiceRecorder, TokenCounter, AgentThinking, ArtifactRenderer,
-                                SlashCommandPicker, ExcalidrawViewer, McpAppViewer
-    agents/                   → AgentFormModal, DeleteAgentDialog
-    enrich/                   → EnrichModal, EnrichControls, EnrichMetricsBar,
-                                EnrichPhaseIndicator, EnrichSessionCard, SpecViewer
-    harness/                  → ProjectList, ProjectCard, ProjectDetail, NewProjectModal,
-                                ExecutionView, MetricsView, MetricsChart, SprintList,
-                                SprintCard, AgentStreamPanel, RegenerateModal
-    buildplan/                → DiscoveryPanel, SpecGenerationView, ApprovalButtons
-    scheduler/                → TaskList, TaskFormModal, CalendarView, KanbanView,
-                                ActivityBoard, ActivityCard, ActivityFilters
-    skills/                   → SkillFormModal, SkillEditor, SkillWizard
-    settings/                 → VoiceSelector, GoogleOAuthSetup
-    channels/                 → TelegramSetup
-    common/                   → Sidebar, MarkdownEditor, OpenFolderButton
-  stores/                     → Zustand stores
-    app-store.ts              → Page routing, global state
-    auth-store.ts             → Auth state
-    chat-store.ts             → Chat sessions, messages
-    harness-store.ts          → Harness projects, sprints
-    enrich-store.ts           → Enrich sessions, messages, metrics
-    knowledge-store.ts        → Knowledge base state
-    workflow-store.ts         → Workflow state
-  types/
-    index.ts                  → All shared TypeScript types (~34KB)
+src/                      -> Renderer (React + Vite + Zustand)
+  pages/                  -> Uma page por area (Chat, Pipeline, Harness, EnrichDoc, Knowledge,
+                             Settings, SubAgents, Skills, MCPServers, Scheduler, Logs, Auth,
+                             Memory, Vault, Graph, Tasks, Usage, Channels, Permissions)
+  components/             -> Por dominio: chat/, pipeline/, harness/, enrich/, agents/, scheduler/,
+                             skills/, settings/, channels/, graph-view/, common/
+  stores/                 -> Zustand: app, auth, chat, pipeline, harness, enrich, knowledge
+  types/                  -> index.ts (tipos compartilhados), pipeline.ts (*_PIPELINE_PHASES, PhaseDefinition)
+  hooks/, lib/, utils/, constants/
 
-.lionclaw/                    → Agent persistent data (gitignored)
-  MEMORY.md                   → Working memory (loaded in every prompt)
-  RULES.md                    → Global rules (loaded as system prompt)
-  SOUL.md                     → Agent personality definition
-  USER.md                     → User preferences
-  BOOTSTRAP.md                → Initialization guide
-  agents/{name}/              → Per-agent: RULES.md, config.json
-  skills/{name}/SKILL.md      → Skill definitions with frontmatter
-  workflows/build-plan/       → BuildPlan workflow stages
-  conversations/              → Archived transcripts
-  data/
-    lionclaw.db               → SQLite database
-    sessions/                 → Agent SDK session files
+mcp-servers/              -> 18 MCP servers standalone (+_shared/): google-calendar/gmail/drive/sheets,
+                             elevenlabs, excalidraw, knowledge-base, memory-search, graph-search,
+                             local-agents, local-llm, lionclaw-agents, lionclaw-skills,
+                             lionclaw-user-question, skills, youtube, shopify, nano-banana
 
-mcp-servers/                  → 15+ MCP servers (each standalone Node.js package)
-  google-calendar/            → Google Calendar API
-  google-gmail/               → Gmail API
-  google-drive/               → Google Drive API
-  google-sheets/              → Google Sheets API
-  google-shared/              → Shared Google auth utils
-  elevenlabs/                 → Text-to-speech
-  excalidraw/                 → Excalidraw drawing
-  knowledge-base/             → Semantic search over knowledge
-  memory-search/              → Semantic memory search
-  local-agents/               → Local agent runner
-  local-llm/                  → Ollama integration
-  skills/                     → Skills MCP server
-  youtube/                    → YouTube API
-  shopify/                    → Shopify API
-  nano-banana/                → Cohere LLM
+vendor/open-design/       -> Sidecar Open Design (monorepo pnpm). Engine das fases 5-6 do
+                             development-v2. Consumido por processo + HTTP + arquivos (snapshots,
+                             design-contract.json), NAO importado como codigo. Fora do knowledge graph
+                             (so o integration layer em electron/main/open-design/ entra)
+
+.lionclaw/                -> Dados persistentes do agente (gitignored)
+  MEMORY.md, RULES.md, SOUL.md, USER.md, BOOTSTRAP.md -> working memory / system prompt / persona
+  agents/{name}/          -> Por agente: RULES.md, config.json
+  skills/{name}/SKILL.md  -> Skills com frontmatter
+  conversations/          -> Transcripts arquivados
+  data/lionclaw.db        -> SQLite (WAL, FK on); data/sessions/ -> sessoes Agent SDK
+  pipelines/{projectId}/  -> Artefatos por pipeline (PRD, SPEC, sprints, audits, etc)
 ```
 
-## Boot Sequence (electron/main/index.ts)
+### Boot Sequence (electron/main/index.ts)
 
-1. Exception handlers registered
-2. BrowserWindow created
-3. `initDatabase()` - SQLite init, run migrations (V1-V27)
-4. Seed data: tool defaults, ensureHarnessAgents, ensureWorkflowAgents, ensureEnrichAgents
-5. `registerIPCHandlers()` - all IPC channels
-6. `startScheduler()` - cron task runner
-7. `startTelegramBot()` - Telegram bridge
-8. `startActiveMCPServers()` - MCP server lifecycle
-9. `discoverSDKMcpServers()` - SDK MCP discovery
-10. `bootstrapWorkflowFiles()` - workflow stage files
-11. `startKnowledgeBridge()` - knowledge engine
-12. HarnessEngine instantiated
+1. Exception handlers
+2. BrowserWindow
+3. `initDatabase()` -> SQLite + migrations (`db-migrations/vNN-*.ts`, atualmente ate V78)
+4. Seed: tool defaults + ensure*Agents (harness, pipeline, security, feature, enrich)
+5. `registerIPCHandlers()`
+6. `startScheduler()`
+7. `startTelegramBot()`
+8. `startActiveMCPServers()`
+9. `discoverSDKMcpServers()`
+10. `startKnowledgeBridge()`
+11. `HarnessEngine` instanciado
+12. `PipelineEngine` (despacho por pipelineType) disponivel via IPC
+13. Open Design: `ensureVendorReady` kickoff em background (sidecar)
 
-## Core Systems
+### Core Systems
 
-### Orchestrator (orchestrator.ts)
+#### Orchestrator (orchestrator.ts)
 
-Message queue pattern: `submitMessage()` enqueues, `processQueue()` dequeues and calls `executeQuery()`. Tracks SDK session alive state. Builds subagent definitions from active agents in DB. Integrates with permission guard, MCP config, and artifact detection.
+Message queue: `submitMessage()` enfileira, `processQueue()` desenfileira e chama `executeQuery()`. Mantem estado da sessao SDK. Builda subagent definitions a partir dos agents ativos no DB. Integra permission guard, MCP config, artifact detection.
 
-### Harness System
+Excecao DOCUMENTADA (D6): orchestrator usa `query()` direto e calcula custo localmente; nao migra para `executeAgent`.
 
-Automated code implementation and evaluation pipeline:
-- **Planner** (opus): decomposes SPEC into sprints with features and acceptance criteria
-- **Coder** (sonnet): implements features, writes code
-- **Evaluator**: validates code against criteria, provides feedback
-- Loop: coder -> evaluator -> feedback -> coder (max rounds configurable)
+#### Pipeline Engine (`pipeline-engine/`)
 
-Tables: `harness_projects`, `harness_sprints`, `harness_rounds`
-Seed agents: harness-planner, harness-coder, harness-evaluator
-Metrics: input/output/cache tokens, cost (via calculateCost), duration, tool uses, api requests per round
+Despacho por `pipelineType` (`security` | `feature` | `dev` | `architecture-review` | `development-v2`):
+- security             -> `SECURITY_PIPELINE_PHASES` (11 fases, ver secao 5.5)
+- feature              -> `FEATURE_PIPELINE_PHASES` (14 fases)
+- dev                  -> `PIPELINE_PHASES` (variante dev, ver `src/types/pipeline.ts`)
+- architecture-review  -> `ARCHITECTURE_REVIEW_PIPELINE_PHASES` (11 fases, ver secao 5.5)
+- development-v2       -> `DEVELOPMENT_V2_PIPELINE_PHASES` (17 fases, ver secao 5.5)
 
-### Enrich Pipeline
+Cada fase chama `executeAgent` do `agent-runtime/`. Conversational phases pausam aguardando input do usuario (status `awaiting-user`); auto phases rodam ate concluir.
 
-Two-phase SPEC enrichment before code implementation:
-- **Phase 1 - Validator** (spec-validator-enrich): audits SPEC against code/PRD, reports errors/gaps
-- **Phase 2 - Enricher** (spec-enricher): adds edge cases, UI states, alternative paths, permissions
-- Conversational: user discusses with each agent, approves changes incrementally
-- Agents edit SPEC file directly (Write/Edit auto-approved on specPath via permission guard)
-- Isolation: each agent has no knowledge of the other
-- Transition: user clicks [Aprovar e Avancar], engine kills validator, spawns enricher with fresh context
+Handlers EXTRAIDOS por familia em `pipeline-engine/handlers/` (`architecture-review.ts`, `dev-feature.ts`, `development-v2.ts`, `security.ts`, `context.ts`). `index.ts` faz so o despacho por `pipelineType`; lifecycle / message-router / metrics / registry / reset / stream em arquivos irmaos.
 
-Tables: `enrich_sessions` (metrics per phase), `enrich_messages` (chat persistence)
-IPC: enrich:start, enrich:send, enrich:approve-phase, enrich:finalize, enrich:abort, enrich:open-spec, enrich:get-messages, enrich:list-sessions
-Streaming: enrich:stream (same StreamChunk format as chat), enrich:metrics, enrich:status
+#### Harness System (standalone)
 
-### Workflow System (BuildPlan)
+Loop coder/evaluator independente do pipeline-engine:
+- Planner (opus): decompoe SPEC em sprints com features e criterios
+- Coder (sonnet): implementa
+- Evaluator: valida vs criterios, devolve feedback
+- Loop: coder -> evaluator -> feedback -> coder (max rounds configuravel)
 
-Multi-stage workflow: discovery -> spec-build -> spec-validate -> approval
-Managed by workflow-engine.ts with stages defined in `.lionclaw/workflows/build-plan/`
-Tables: `workflow_runs`
+Tabelas: `harness_projects`, `harness_sprints`, `harness_rounds`. Os mesmos seed agents (harness-planner, harness-coder, harness-evaluator) sao reusados pelos pipelines security/feature/dev nas fases de execucao.
 
-### Knowledge Engine
+#### Enrich Pipeline
 
-Document ingestion (PDF, DOCX, CSV, MD), chunking, embedding via Anthropic API, semantic search via sqlite-vec. Managed by knowledge-engine.ts with IPC bridge.
+Duas fases conversacionais para enriquecer SPEC antes do code:
+- Validator (`spec-validator-enrich`): audita SPEC vs codigo/PRD, reporta gaps
+- Enricher (`spec-enricher`): adiciona edge cases, UI states, paths alternativos, permissoes
+- Conversacional, isolado por fase. Transicao mata validator e spawna enricher com contexto fresco
+- Agentes editam SPEC direto via Write/Edit (auto-aprovado em specPath via permission guard)
 
-### Seed Agents
+Tabelas: `enrich_sessions`, `enrich_messages`. IPC: `enrich:start`, `enrich:send`, `enrich:approve-phase`, `enrich:finalize`, `enrich:abort`, `enrich:open-spec`, `enrich:get-messages`, `enrich:list-sessions`. Stream: `enrich:stream` (StreamChunk), `enrich:metrics`, `enrich:status`.
 
-Pre-built agent configs in `electron/main/seed-agents/`. Created on first boot via `ensure*Agents()`. User can customize after creation. If deleted, recreated on next boot.
+#### Security Audit (security-audit-runner.ts)
 
-Each seed agent has: id, name, description, model, effort, thinking, thinkingBudget, maxTurns, maxToolRounds, allowedTools, mcpServers, isActive, skills, runtime, squad.
+Multi-agent run da fase 2 do security pipeline. 7 specialists em paralelo (auth, secrets, owasp, isolation, logic, standards, duplication). Resultados sao parseados por `security-findings-parser.ts` e consolidados em MD persistido em disco. **Os streams individuais NAO ficam persistidos**; revisita mostra apenas o consolidado.
 
-Squads: `harness` (planner, coder, evaluator), `workflow` (spec-builder, spec-validator), `enrich` (spec-validator-enrich, spec-enricher)
+#### Knowledge Engine
 
-### Metrics Collection Pattern (reused across Harness + Enrich)
+Ingestao (PDF, DOCX, CSV, MD), chunking, embedding via Anthropic API, busca semantica via sqlite-vec. IPC bridge dedicado.
 
-```typescript
-// From Agent SDK stream events:
-// message_start -> apiRequests++, input tokens (input_tokens + cache_read + cache_creation)
-// message_delta -> output tokens
-// content_block_start with tool_use -> toolUses++
-// Cost: calculateCost(model, inputTokens, outputTokens, cacheRead, cacheCreation) from pricing.ts
+#### Open Design (sidecar)
+
+`vendor/open-design/` e um app pnpm separado que roda como **processo** (engine das fases 5-6 do development-v2). O LionClaw nunca importa seu codigo: o integration layer em `electron/main/open-design/` instala (pnpm), sobe e gerencia o processo, fala por HTTP (`adapter-http.ts`) e por arquivos (snapshots, `design-contract.json`), monta prompts/briefs, valida o contrato e tira snapshot no lock. Fronteira limpa de sidecar.
+
+#### Seed Agents
+
+Pre-build configs em `electron/main/seed-agents/` (70 arquivos). Criados no boot via `ensure*Agents()` (`reconcileSeedAgent` em `seed-agents/ensure.ts` - INSERT-ONLY, ver R6 na secao 7). User customiza apos criacao. Se deletado, recriado no proximo boot.
+
+Cada seed agent: `id`, `name`, `description`, `model`, `effort`, `thinking`, `thinkingBudget`, `maxTurns`, `maxToolRounds`, `allowedTools`, `mcpServers`, `isActive`, `skills`, `runtime`, `squad`.
+
+Squads: `harness`, `pipeline`, `security`, `feature`, `enrich`.
+
+## 4. Runtime Abstraction
+
+Toda chamada de agente passa por `executeAgent(req: AgentExecutionRequest): Promise<AgentExecutionResult>` (`electron/main/agent-runtime/execute.ts`). O despacho usa `req.runtime` (`'cloud' | 'codex' | 'local' | 'external'`) e delega para o executor correspondente:
+
+| Runtime    | Executor                | Backend                     |
+|-----------|-------------------------|-----------------------------|
+| cloud     | cloud-executor.ts       | @anthropic-ai/claude-agent-sdk |
+| codex     | codex-executor.ts       | Codex CLI via codex-bridge.ts |
+| local     | local-executor.ts       | Ollama local + local-tool-executor |
+| external  | external-executor.ts    | HTTP custom via external-http.ts |
+
+`watchdog.ts` aplica timeout e cancelamento por execucao. `tool-schemas.ts` define schemas das tools por runtime (alguns runtimes precisam de schema explicito; cloud usa o do SDK).
+
+Vantagens da abstracao:
+- Callers (pipeline / harness / enrich / security) nao conhecem detalhes do runtime
+- Custo: sempre via `calculateCost` dentro do executor (D6 - orchestrator/repo-profiler/mcp-discovery sao excecoes documentadas)
+- Permissoes: profile passado em `req.permissionProfile`; cada runtime decide o que honra (ver secao 5)
+
+## 5. Permission Profiles
+
+3 perfis pre-definidos em `electron/main/agent-runtime/permission-profiles.ts`:
+
+| Perfil                    | Significado                                                  |
+|--------------------------|--------------------------------------------------------------|
+| `PERM_BYPASS_NO_GUARD`    | bypass total das permissoes, nenhum guard. Usado em pipelines/harness/security/codex-mcp. |
+| `PERM_DEFAULT_WITH_GUARD` | default Anthropic + canUseTool guard. Usado em enrich.       |
+| `PERM_DEFAULT_NO_BYPASS`  | default Anthropic, sem bypass, sem guard customizado. Reserva. |
+
+### Honor / ignore por runtime
+
+| Runtime  | BYPASS_NO_GUARD | DEFAULT_WITH_GUARD | DEFAULT_NO_BYPASS |
+|----------|-----------------|--------------------|--------------------|
+| cloud    | honra           | honra              | honra              |
+| codex    | honra           | parcial (guard nao chamado por escolha do CLI) | honra |
+| local    | honra           | honra              | honra              |
+| external | depende do contrato HTTP (documentado por executor) | depende | depende |
+
+### Mapeamento por caller
+
+| Caller                    | Profile                  |
+|--------------------------|--------------------------|
+| chat (orchestrator)       | excecao (legado, nao usa executeAgent) |
+| pipeline-engine           | `PERM_BYPASS_NO_GUARD`   |
+| harness-engine            | `PERM_BYPASS_NO_GUARD`   |
+| security-audit-runner     | `PERM_BYPASS_NO_GUARD`   |
+| codex-agents-mcp          | `PERM_BYPASS_NO_GUARD`   |
+| enrich                    | `PERM_DEFAULT_WITH_GUARD`|
+
+### 5.5 Pipeline Phases Reference
+
+#### Dev / Feature (`PIPELINE_PHASES` / `FEATURE_PIPELINE_PHASES`, em `src/types/pipeline.ts`)
+
+Feature pipeline (referencia mais completa):
+
+| # | Nome                | Tipo         | Agente             |
+|---|---------------------|--------------|---------------------|
+| 1 | Feature Discovery   | conversation | feat-discovery      |
+| 2 | PRD Generator       | auto         | feat-prd-generator  |
+| 3 | PRD Validator       | conversation | feat-prd-validator  |
+| 4 | PRD Completo        | auto         | feat-prd-completo   |
+| 5 | Database (Tech)     | conversation | feat-tech-database  |
+| 6 | Backend (Tech)      | conversation | feat-tech-backend   |
+| 7 | Frontend (Tech)     | conversation | feat-tech-frontend  |
+| 8 | Security (Tech)     | conversation | feat-tech-security  |
+| 9 | Spec Generation     | auto         | spec-builder        |
+|10 | Spec Enricher       | conversation | spec-enricher       |
+|11 | Planner             | auto         | harness-planner     |
+|12 | Sprint Validator    | conversation | sprint-validator    |
+|13 | Coder               | loop         | harness-coder       |
+|14 | Evaluator           | loop         | harness-evaluator   |
+
+Dev pipeline (`PIPELINE_PHASES`) usa estrutura analoga com `discovery-agent`, `prd-generator`, `prd-validator`, `tech-*` (variantes dev) e os mesmos `spec-builder`, `harness-planner`, `harness-coder`, `harness-evaluator`.
+
+#### Security (`SECURITY_PIPELINE_PHASES`)
+
+| # | Nome                | Tipo         | Agente                          |
+|---|---------------------|--------------|---------------------------------|
+| 1 | Repo Profiler       | auto         | repo-profiler                   |
+| 2 | Security Audit      | auto (multi) | security-audit-runner (7 agents)|
+| 3 | Deduplicador        | auto         | security-deduplicator           |
+| 4 | Skeptic Security    | conversation | security-skeptic-security       |
+| 5 | Skeptic Quality     | conversation | security-skeptic-quality        |
+| 6 | SPEC Generator      | auto         | spec-builder                    |
+| 7 | SPEC Enricher       | conversation | spec-enricher                   |
+| 8 | Planner             | auto         | harness-planner                 |
+| 9 | Sprint Validator    | conversation | sprint-validator                |
+|10 | Coder               | loop         | harness-coder                   |
+|11 | Evaluator           | loop         | harness-evaluator               |
+
+#### Architecture Review (`ARCHITECTURE_REVIEW_PIPELINE_PHASES`)
+
+| # | Nome                    | Tipo         | Agente                                    |
+|---|-------------------------|--------------|-------------------------------------------|
+| 1 | Mapeamento Arquitetural | auto         | architecture-mapper                       |
+| 2 | Triagem de Alvos        | conversation | architecture-target-triage                |
+| 3 | Diagnostico Arquitetural| auto         | architecture-diagnostician                |
+| 4 | Entrevista de Decisao   | conversation | architecture-decision-interviewer         |
+| 5 | Spec Generation         | auto         | spec-builder (REUSO via user message)     |
+| 6 | Spec Validation         | conversation | spec-validator (REUSO via user message)   |
+| 7 | Spec Enricher           | conversation | spec-enricher (REUSO via user message)    |
+| 8 | Planner                 | auto         | harness-planner                           |
+| 9 | Sprint Validator        | conversation | sprint-validator                          |
+|10 | Coder                   | loop         | harness-coder                             |
+|11 | Evaluator               | loop         | harness-evaluator                         |
+
+Pasta canonica de artefatos: `<projectPath>/.lionclaw/pipelines/architecture-review/<runId>/`
+com `manifest.json` + Map/Candidates/Diagnosis/Decisions em MD+JSON, SPEC em MD, sprints em JSON.
+
+`runId` formato: `YYYYMMDD_HHmmss-<hex6>`. Persistido em `harness_projects.config.architectureReview.{runId, selectedCandidateId}`.
+
+Fase 2 approve usa payload `{ selectedCandidateId }` no canal `pipeline:approve`. Fase 4 gate
+exige >=1 secao `## DN` no decisions.md (regex check). Fase 5 reusa SPEC_BUILDER_ID com briefing
+arquitetural injetado no user message (mesmo pattern do security pipeline).
+
+#### Development V2 (`DEVELOPMENT_V2_PIPELINE_PHASES`, em `src/types/pipeline.ts`)
+
+Pipeline `development-v2` - 17 fases com Open Design integrado. Identificadores: `pipelineDocsId` (sufixo de artefatos de texto), `runId` (`YYYYMMDD_HHmmss-<hex6>`, gerado na criacao), `designRevisionId` (gerado pelo escape hatch destrutivo, formato `rev-<ts>-<hex6>`). Artefatos em `<projectPath>/.lionclaw/pipelines/development-v2/<runId>/`.
+
+| # | Nome                 | Tipo                                       | Agente                                  |
+|---|----------------------|--------------------------------------------|-----------------------------------------|
+| 1 | Discovery            | conversation                               | discovery-agent                         |
+| 2 | User Stories         | auto                                       | prd-generator                           |
+| 3 | PRD Validator        | conversation                               | prd-validator                           |
+| 4 | Design Plan          | auto                                       | design-plan                             |
+| 5 | Open Design Studio   | conversation                               | open-design-studio                      |
+| 6 | Design Lock          | auto                                       | design-lock                             |
+| 7 | PRD Completo         | auto                                       | pipe2-prd-completo                      |
+| 8 | Database             | conversation                               | tech-database                           |
+| 9 | Backend              | conversation                               | tech-backend                            |
+|10 | Frontend Tecnico     | conversation                               | pipe2-tech-frontend                     |
+|11 | Security             | conversation                               | tech-security                           |
+|12 | Spec Generation      | auto (loop builder<->validator) + review   | pipe2-spec-builder / pipe2-spec-validator |
+|13 | Spec Enricher        | conversation                               | pipe2-spec-enricher                     |
+|14 | Planner              | auto                                       | harness-planner                         |
+|15 | Sprint Validator     | conversation                               | sprint-validator                        |
+|16 | Coder                | loop                                       | harness-coder                           |
+|17 | Evaluator            | loop                                       | harness-evaluator                       |
+
+Reset antes do lock (locked=false): fases 1-5 resetaveis. Reset apos lock (locked=true): fases 7-15 resetaveis; fase 5 bloqueada. Fases 16/17 nunca resetaveis.
+
+Open Design (fases 5-6): sidecar local (`OPEN_DESIGN_ROOT`), 16 IPC channels `open-design:*` (12 lifecycle + 3 view bridge + 1 destructive-unlock). Lock produz `manifest.json`, `design-contract.json`, `artifact/index.html` e `design-brief.md` em `<runDir>/open-design/snapshots/latest/`. Sprint metadata para sprints de UI: `DevelopmentV2SprintMetadata { touchesUI, affectedScreenIds, affectedComponentIds, designArtifactPath }`.
+
+#### Harness standalone
+
+Sequencia: planner -> coder -> evaluator (loops). Mesmos agentes acima.
+
+#### Enrich
+
+Sessoes conversacionais com `spec-validator-enrich` (fase 1) e `spec-enricher` (fase 2). Nao tem ordem rigida; cada sessao tem suas mensagens persistidas em `enrich_messages`.
+
+### 5.6 Pipeline Contract
+
+Sequencia tipica que TODA execucao de fase respeita:
+
+```
+1. acquireProjectLock(projectId, 'pipeline-engine')   // S4.1 - lock per-project
+2. setProjectStatus(projectId, 'running')             // S3.2 - mudanca PURA de status
+3. handler(project, ctx) -> executeAgent(...)         // S1.0.3 - via runtime abstraction
+4. persistMessage(target, role, content)              // S2.2 - persistencia tipada
+5. emitIPC('pipeline:phase-changed', payload)         // S2.3 - notifica UI
+6. setProjectStatus(projectId, 'done')                // S3.2 - status final
+7. releaseProjectLock(projectId)                       // S4.1 - libera projeto
 ```
 
-## Key Patterns
+Variacoes:
+- Pausa conversacional: passo 6 vira `setProjectStatus(projectId, 'paused')` apos pergunta ao user; lock NAO eh liberado (still owned), espera `pipeline:resume`.
+- Aborto: `setProjectStatus(projectId, 'aborted')` + release.
+- Erro: `setProjectStatus(projectId, 'failed')` + release + payload de erro.
+- Atomicidade composta (ex: status + outros campos): usar `updateHarnessProject(...)` em vez de `setProjectStatus(...)` para evitar perda de campos (ver D3).
 
-### Electron IPC
+## 6. Adding a New Pipeline
 
-All communication uses typed IPC channels via contextBridge. NEVER use `remote` module. NEVER expose Node.js APIs directly to renderer.
+Para adicionar um pipeline novo:
 
-Preload exposes `window.lionclaw` with namespaces: chat, agents, skills, mcp, scheduler, harness, enrich, dialog, shell, knowledge, workflow, settings, auth, logs, vault, rules, memory, usage.
+1. **Definir as fases**: nova constante `MY_PIPELINE_PHASES: PhaseDefinition[]` em `src/types/pipeline.ts` (numero, nome, type `auto`/`conversation`/`loop`, agentId, abbreviation, stage, stageName, resetable).
+2. **Criar seed agents** em `electron/main/seed-agents/` (um arquivo por agente, com squad correto). Adicionar ao registry em `seed-agents/index.ts`.
+3. **Migration SQL**: `electron/main/db-migrations/vNN-*.ts` para popular DBs existentes (R10).
+4. **Estender `PipelineType`** em `src/types/index.ts`.
+5. **Adicionar handler** em `pipeline-engine/handlers/`: novo arquivo por familia + branch no despacho de `pipeline-engine/index.ts`, chamando as fases na ordem com `executeAgent` + `persistMessage` + emit IPC.
+6. **UI**: opcional, novo card em `NewPipelineModal`, novo subset de stream/views em `src/components/pipeline/` se precisar.
+7. **Testes**: snapshot de IPC, persistencia, lock, permission profile.
 
-Each listener returns a cleanup function for unmount.
+Reaproveite seed agents existentes quando aplicavel (`spec-builder`, `harness-planner/coder/evaluator`, `sprint-validator`).
 
-### Permission Guard (permission-guard.ts)
+## 7. Seed Agents Pattern
 
-`createPermissionGuard(agentId)` returns `canUseTool` callback:
-- Safe tools (Read, Glob, Grep, Web*): auto-approve
-- Write/Edit to allowed paths: auto-approve
-- During active enrich session: Write/Edit on specPath auto-approved via `setActiveEnrichSpecPath()`
-- Destructive (rm, sudo, send email, git push): IPC confirm dialog to user
-- Unknown: deny by default
-- Shell handlers (shell:show-in-folder, shell:open-path) restrict to .lionclaw/ directory
-- Enrich uses dedicated `enrich:open-spec` IPC to bypass this restriction for spec files
+### Squad obrigatorio
 
-### SQLite (db.ts ~120KB)
+Todo seed agent tem `squad: 'harness' | 'pipeline' | 'security' | 'feature' | 'enrich'`. Squad eh usado para visibilidade na UI e filtros internos. Mudar squad eh BREAKING (ver R10).
 
-Single database at `.lionclaw/data/lionclaw.db`. WAL mode. Foreign keys ON. 27 migrations (V1-V27).
+### R6 ADR — nao unificar agents similares
 
-ALWAYS use prepared statements. NEVER concatenate SQL. All DB operations exported from db.ts.
+Mesmo que `prd-validator` (dev) e `feat-prd-validator` (feature) facam tarefa parecida, sao agentes SEPARADOS. NUNCA unificar via "compartilha base e parametriza" - isso quebra customizacao por usuario, dificulta migration e amarra evolucao independente. ADR documenta isso.
 
-Key tables: messages, sessions, agents, skills, mcp_servers, scheduled_tasks, tool_audit_log, knowledge_documents, knowledge_chunks, harness_projects, harness_sprints, harness_rounds, workflow_runs, enrich_sessions, enrich_messages, schema_version.
+### Regra INSERT-ONLY do `reconcileSeedAgent`
 
-### Streaming
+`seed-agents/ensure.ts:reconcileSeedAgent(seed)` so faz INSERT (`INSERT OR IGNORE`). NAO faz UPDATE. Customizacoes do usuario sobrevivem reboot. Para mudar prompt/squad/qualquer campo de seed agent existente, precisa de migration SQL (ver R10).
 
-Agent SDK streams events. Main process transforms and sends to renderer via IPC channels (chat:stream, harness:agent-stream, enrich:stream). All use the same StreamChunk format: `{ type: 'text' | 'tool_call' | 'done', ... }`.
+### R10 — Regra DUPLA: edit do .ts + migration SQL
 
-### Page Routing
+Para alterar QUALQUER campo de um seed agent:
 
-`src/App.tsx` uses `useAppStore().currentPage` with a switch statement. Page type defined in `app-store.ts`. Navigation via `setPage('pageName')`.
+1. **Edit do .ts** (`seed-agents/<agent>.ts`): garante que fresh installs (DB novo) recebem a versao nova.
+2. **Migration SQL** (`db-migrations/vNN-*.ts`): atualiza DBs existentes (UPDATE direcionado, idealmente preservando customizacoes - ver V50 prepared statement).
 
-## Development
+Pular qualquer um dos dois deixa metade dos usuarios na versao errada.
 
-```bash
-npm install              # Install all dependencies
-npm run dev              # Start Electron app in dev mode (hot reload)
-npm run build            # Build for production
-npm run dist             # Package as DMG (Mac) / NSIS (Windows)
-npm run typecheck        # TypeScript check without emitting (npx tsc --noEmit)
-npm run lint             # ESLint
-npm run test             # Vitest
+Exemplos no historico: V49 (squad fixes), V50 (prompt updates de spec-builder/spec-validator/security-skeptic-security).
+
+## 8. Persistence Patterns
+
+### `persistMessage(target, role, content, metadata?)` — `pipeline-shared/persist.ts`
+
+Discriminated union no `target`:
+- `{ kind: 'pipeline', projectId, phase }`
+- `{ kind: 'harness', projectId, sprintId?, roundId? }`
+- `{ kind: 'enrich', sessionId, phase }`
+- `{ kind: 'chat', sessionId }`
+
+Roteia para a tabela correta (`pipeline_messages`, `harness_round_messages`, `enrich_messages`, `messages`). Sempre usar este helper - **nao** chamar SQL direto.
+
+### `persistHarnessRound.{insert, update}` — `pipeline-shared/persist.ts`
+
+- `insert(round)`: cria round novo na sprint
+- `update(roundId, patch)`: atualiza metricas/status do round
+
+Usar SO para harness rounds. Para mensagens dentro do round, use `persistMessage({ kind: 'harness', ... })`.
+
+### Quando usar cada um
+
+- Mensagem de agent ou user em qualquer lugar: `persistMessage`
+- Lifecycle de harness round (criar, marcar done, atualizar metricas): `persistHarnessRound`
+
+## 9. IPC Conventions
+
+- Namespace com colon: `chat:send`, `pipeline:start-phase`, `enrich:approve-phase`, `agents:list`.
+- Calls novas em kebab-case dentro do namespace.
+- Errors em fluxo normal: retornar `{ error: string }` em vez de throw.
+- **Rename de canal**: alias compativel obrigatorio (R2). Manter o antigo como passthrough do novo durante upgrade. Remocao so em release major com nota.
+- Listeners no renderer SEMPRE retornam cleanup function para `useEffect` unmount.
+
+`window.lionclaw` (preload) namespaces: `chat`, `agents`, `skills`, `mcp`, `scheduler`, `pipeline`, `harness`, `enrich`, `dialog`, `shell`, `knowledge`, `settings`, `auth`, `logs`, `vault`, `rules`, `memory`, `usage`, `codex`.
+
+## 10. Streaming
+
+Agent SDK (e os outros runtimes) emitem eventos. Main process transforma e envia para renderer via IPC.
+
+Helpers POR CANAL em `pipeline-shared/stream/`:
+- `pipeline-stream.ts` -> `pipeline:stream`
+- `harness-stream.ts`  -> `harness:agent-stream`
+- `security-stream.ts` -> `security:stream`
+- `enrich-stream.ts`   -> `enrich:stream`
+
+Cada helper tem schema proprio (D2: nao genericizar). Format basico: `{ type: 'text' | 'tool_call' | 'done', ... }`.
+
+**Golden snapshots** em `electron/main/__tests__/__snapshots__/ipc-channels-snapshot.test.ts.snap` (R2) garantem que renames/changes nao quebrem o renderer silenciosamente. Atualizar snapshot exige justificativa em PR.
+
+## 11. Status Conventions
+
+### `HarnessProjectStatus` (DB-side, `pipeline-shared/status.ts`)
+
+10 valores que vao para o DB:
+```
+'idle' | 'planning' | 'reviewing' | 'ready' | 'running' |
+'paused' | 'done' | 'failed' | 'aborted' | 'interrupted'
 ```
 
-Dev mode: React dev server (Vite HMR) + main process auto-restart + DevTools open.
-Requires: `ANTHROPIC_API_KEY` in `.env` at project root. `.lionclaw/` created on first run.
+`aborted` e `interrupted` foram adicionados na V48 (CHECK constraint expansion).
 
-## Conventions
+### `UIStatus` (TypeScript, derivado em runtime)
 
-- Language: TypeScript strict mode, no `any`
-- Formatting: Prettier with defaults
-- Imports: absolute paths via `@/` alias for renderer, relative for main process
-- Error handling: never swallow errors silently, always log via pino (`createLogger('module-name')`)
-- IPC channels: namespaced with colon (`chat:send`, `agents:list`, `enrich:start`)
-- IPC errors: return `{ error: string }` objects, not throw
-- Database: all operations in `db.ts`, exported as functions, never raw SQL outside this file
-- Agent responses: always in Brazilian Portuguese (enforced via RULES.md)
-- File naming: kebab-case for files, PascalCase for React components
-- No default exports except React page components
-- All destructive actions require confirmation popup
-- All tool calls logged to audit trail
-- Secrets NEVER in code, NEVER in env files committed, ALWAYS in OS keychain via node-keytar
-- IPC event listeners always return cleanup function for React useEffect unmount
+Superset com 3 valores que NAO ficam no DB (calculados via `deriveUIStatus`):
+```
+HarnessProjectStatus | 'streaming' | 'awaiting-user' | 'pipeline-completed'
+```
 
-## Do NOT
+`deriveUIStatus(domain, { isStreaming, awaitingUser, pipelineComplete })` aplica precedencia: pipelineComplete > streaming > awaitingUser > domain.
 
-- Do NOT use `electron.remote` (deprecated and insecure)
-- Do NOT expose Node.js APIs to renderer (use contextBridge only)
-- Do NOT store API keys in plaintext files
-- Do NOT use `bypassPermissions` in the Agent SDK
-- Do NOT hardcode model names - always read from agent config/settings
-- Do NOT use `localStorage` in renderer for sensitive data
-- Do NOT run SQLite operations in the renderer process
-- Do NOT create separate web server / Express app - all backend logic runs in Electron main
-- Do NOT use Next.js, SSR, or any server framework - this is a desktop app
-- Do NOT use em-dashes (--) in any generated text or UI copy
-- Do NOT mention other agents in seed agent system prompts (isolation rule)
+### `setProjectStatus` vs `updateHarnessProject`
+
+- `setProjectStatus(projectId, status)` — mudanca PURA de status (so a coluna `status`). Tipado com `HarnessProjectStatus` para impedir uso de UI-only values.
+- `updateHarnessProject(projectId, patch)` — mudanca COMPOSTA (status + outros campos). Atomico no DB. Use quando precisa mudar status JUNTO com (ex) `currentPhase`, `currentSprintId`, etc.
+
+D3: substituir `updateHarnessProject(...)` cego por `setProjectStatus` perde campos compostos. Sempre revisar o patch original antes de migrar.
+
+## 12. Locking
+
+Lock per-project em RAM em `pipeline-shared/lock.ts`. NAO persistido (intencional - restart manual = unlock implicito).
+
+Funcoes:
+- `acquireProjectLock(projectId, owner)` — estrito. Throw se ja lockado por outro.
+- `ensureProjectLock(projectId, owner)` — idempotente. Se ja for o owner, no-op; senao throw.
+- `releaseProjectLock(projectId)` — libera.
+- `isProjectLocked(projectId)` — query.
+
+Regra de concorrencia (R7):
+- Cross-project: livre (nada compartilhado)
+- Same-project, mesma pipeline (ex: pipeline-engine processando 2 fases simultaneamente): BLOQUEADO
+- Same-project, callers diferentes (ex: pipeline + harness simultaneo no mesmo projectId): BLOQUEADO
+
+Owner string convencional: `'pipeline-engine'`, `'harness-engine'`, `'enrich'`, `'security-audit'`.
+
+## 13. Conventions
+
+- TypeScript strict mode, sem `any`
+- Prettier defaults
+- Imports: alias `@/` no renderer, relativos no main
+- Error handling: NUNCA engolir, sempre logar via pino (`createLogger('module-name')`)
+- IPC channels: namespaced com colon
+- IPC errors: `{ error: string }`, nao throw
+- Database: tudo em `db.ts` (e `db-migrations/`), exportado como funcoes. Nunca SQL fora.
+- Respostas do agente: PT-BR (RULES.md)
+- File naming: kebab-case para arquivos, PascalCase para componentes React
+- Sem default exports exceto pages React
+- Acoes destrutivas: confirmacao via popup
+- Tool calls: audit trail
+- Secrets: nunca em codigo, nunca em env commitado, sempre em OS keychain via node-keytar
+- IPC listeners no renderer: sempre retornam cleanup function
+- Pipeline / harness / enrich / security: SEMPRE via `executeAgent` (D6) e SEMPRE com `persistMessage` / `persistHarnessRound`
+
+## 14. Do NOT
+
+- NAO usar `electron.remote` (deprecado e inseguro)
+- NAO expor APIs Node.js direto ao renderer (so contextBridge)
+- NAO armazenar API keys em plaintext
+- NAO usar `bypassPermissions` HARDCODED no Agent SDK; use `PERM_BYPASS_NO_GUARD` via runtime profile
+- NAO hardcodear nome de modelo - sempre ler de agent config / settings
+- NAO usar `localStorage` no renderer para dados sensiveis
+- NAO rodar SQLite no renderer
+- NAO criar web server / Express - tudo no Electron main
+- NAO usar Next.js, SSR, ou framework server - app desktop
+- NAO usar em-dashes em texto gerado ou copy de UI
+- NAO mencionar outros agentes no system prompt de seed agents (regra de isolamento)
+- NAO chamar `calculateCost` fora de `agent-runtime/` em pipelines/harness/enrich (excecoes documentadas D6: orchestrator, repo-profiler, mcp-discovery)
+- NAO chamar `query()` direto em pipelines/harness/enrich (mesmas 3 excecoes)
+- NAO hardcodear `permissionMode` em callers de `executeAgent` (use `permissionProfile` via request)
+- NAO modificar seed agent (squad / prompt / model / etc) sem migration SQL (R10) - DBs existentes ficam errados
+- NAO modificar seed agent sem editar tambem o arquivo `.ts` correspondente (R10) - fresh installs ficam errados
+- NAO mudar canal IPC sem alias compativel durante a transicao (R2)
+- NAO substituir `updateHarnessProject(projectId, { status, ... })` cego por `setProjectStatus` - perde campos compostos (D3)
+- NAO unificar seed agents similares (`prd-validator` vs `feat-prd-validator`) sob "compartilha base parametriza" (R6 ADR)
+- NAO persistir streams individuais dos 7 agentes da fase 2 do security pipeline - revisita mostra so o consolidado
+- NAO escrever fora de `<runDir>/` durante fases pre-SPEC (1-4) do architecture-review (mapper/triage/diagnostician/interviewer escrevem APENAS em `.lionclaw/pipelines/architecture-review/<runId>/`)
+- NAO criar agentes novos para SPEC builder/validator/enricher do architecture-review - reusa os existentes via briefing no user message do handler (R6 ADR)
+- NAO renderizar artifact HTML do Open Design com `sandbox="allow-scripts allow-same-origin"` — usar APENAS `sandbox="allow-scripts"` sem `allow-same-origin`, com `srcdoc` ou Blob URL. HTML gerado por modelo e conteudo nao confiavel; `allow-same-origin` daria acesso ao DOM do renderer (SPEC L1610-1614, secao 16.5).
+- NAO copiar o diretorio `.od/projects/<id>/` completo no snapshot do design lock — apenas `artifact/index.html`, `design-contract.json`, `design-brief.md` e `manifest.json` sao capturados. O diretorio `.od/projects/` pertence ao sidecar Open Design e nao deve ser incluido em artefatos do pipeline.
+
+## graphify
+
+This project has a knowledge graph at graphify-out/ with god nodes, community structure, and cross-file relationships.
+
+Rules:
+- For codebase questions, first run `graphify query "<question>"` when graphify-out/graph.json exists. Use `graphify path "<A>" "<B>"` for relationships and `graphify explain "<concept>"` for focused concepts. These return a scoped subgraph, usually much smaller than GRAPH_REPORT.md or raw grep output.
+- If graphify-out/wiki/index.md exists, use it for broad navigation instead of raw source browsing.
+- Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when query/path/explain do not surface enough context.
+- After modifying code, run `graphify update .` to keep the graph current (AST-only, no API cost).

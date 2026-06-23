@@ -8,6 +8,21 @@ export interface QueuedMessage {
     sessionId?: string;
     agentId?: string;
     displayMessage?: string;
+    /** K1/R3 (pipe-control): origem do turno enfileirado. `'system-event'` = drive do
+     *  orquestrador; o prompt NAO vira bolha de user (honrado nos 4 executores). */
+    origin?: 'user' | 'system-event';
+    /** Atalho equivalente a `origin:'system-event'` no ponto de persistencia. */
+    skipUserMessagePersistence?: boolean;
+    /** (F7 - SPEC estrada-fixes) Identidade estruturada do turno de DRIVE.
+     *  Este tipo inline e um subset DUPLICADO do QueryOptions do orchestrator:
+     *  mudar um sem o outro nao compila o acesso no guard do dequeue. */
+    driveProjectId?: string;
+    /** (F7) Fase do pipeline no momento do enqueue (mesmo valor do header). */
+    drivePhase?: number;
+    /** (W2.3) Identidade unica do turno de drive em voo (contador incremental do
+     *  projeto). Usada pelo sinal universal de fim de turno para limpar o gate
+     *  one-in-flight somente quando bate com o turno corrente. */
+    driveTurnId?: string;
     attachments?: Array<{
       id: string;
       type: string;

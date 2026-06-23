@@ -125,10 +125,30 @@ describe('provider:list-statuses contract', () => {
     const list = await listProviderStatuses();
 
     expect(Array.isArray(list)).toBe(true);
-    // SPEC-004 §5.5: claude-compat-sdk now has 2 entries (Z.ai + MiniMax). Total:
-    // claude-sdk/anthropic + claude-compat-sdk/{zai,minimax} + codex-sdk/codex +
-    // lion-sdk/{ollama,lmstudio,openai-compatible,vertex-ai} = 8.
-    expect(list.length).toBe(8);
+    // Structural assertion (not a brittle hardcoded count): every probe in
+    // listProviderStatuses must surface as one (runtime, provider) entry. As of
+    // SPEC-011 the set is: claude-sdk/anthropic + claude-compat-sdk/{zai,minimax}
+    // + codex-sdk/{codex, codex-official} + lion-sdk/{ollama,lmstudio,
+    // openai-compatible,vertex-ai} + kimi-sdk/kimi = 10. Assert the EXPECTED pairs
+    // are present rather than a literal length, so an additive probe (e.g. a new
+    // compat preset or runtime) does not silently break this contract test.
+    const pairs = new Set(list.map(s => `${s.runtime}/${s.provider}`));
+    const expectedPairs = [
+      'claude-sdk/anthropic',
+      'claude-compat-sdk/zai',
+      'claude-compat-sdk/minimax',
+      'codex-sdk/codex',
+      'codex-sdk/codex-official',
+      'lion-sdk/ollama',
+      'lion-sdk/lmstudio',
+      'lion-sdk/openai-compatible',
+      'lion-sdk/vertex-ai',
+      'kimi-sdk/kimi',
+    ];
+    for (const pair of expectedPairs) {
+      expect(pairs.has(pair), `missing provider status entry: ${pair}`).toBe(true);
+    }
+    expect(list.length).toBeGreaterThanOrEqual(expectedPairs.length);
     for (const entry of list) {
       expect(entry).toHaveProperty('runtime');
       expect(entry).toHaveProperty('provider');

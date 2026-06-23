@@ -1,260 +1,256 @@
-import { useEffect, useRef, useCallback } from 'react';
-import * as d3 from 'd3';
+import { useEffect, useRef } from 'react';
+import Graph from 'graphology';
+import Sigma from 'sigma';
+import FA2Layout from 'graphology-layout-forceatlas2/worker';
+import forceAtlas2 from 'graphology-layout-forceatlas2';
 import type { GraphNode, GraphEdge } from '@/types';
-import { NODE_COLORS, EDGE_COLOR, EDGE_HIGHLIGHT_COLOR, BG_COLOR, LABEL_STYLE, nodeRadius } from './graph-styles';
-
-interface SimNode extends GraphNode, d3.SimulationNodeDatum {}
-interface SimEdge extends d3.SimulationLinkDatum<SimNode> {
-  source: SimNode | string;
-  target: SimNode | string;
-}
+import { NODE_COLORS, EDGE_COLOR, EDGE_HIGHLIGHT_COLOR, BG_COLOR, LABEL_STYLE } from './graph-styles';
 
 interface GraphCanvasProps {
   nodes: GraphNode[];
   edges: GraphEdge[];
   onNodeClick: (nodeId: string, nodeType: string) => void;
-  /** Node IDs that match current filter/search. null = all visible */
+  /** Node IDs que casam com o filtro/busca atual. null = todos visiveis */
   activeNodeIds: Set<string> | null;
   zoomIn?: number;
   zoomOut?: number;
 }
 
+// Cores de "dim" (mesma intencao do opacity 0.12 da versao SVG, mas via cor —
+// sigma renderiza em WebGL e nao tem opacity por elemento).
+const DIM_NODE_COLOR = '#242424';
+const DIM_EDGE_COLOR = '#161616';
+
+// Tamanho do no em px com escala SUBLINEAR (sqrt): hubs crescem, mas sem virar
+// bolha gigante. A versao SVG usava nodeRadius (6-24), grande demais p/ a sigma.
+function nodeSize(connections: number): number {
+  return Math.max(2.5, Math.min(12, 2 + Math.sqrt(Math.max(0, connections)) * 1.3));
+}
+
+/**
+ * Render do memory graph em WebGL (sigma.js v3 + graphology).
+ *
+ * Por que WebGL: a versao SVG anterior mutava milhares de elementos do DOM por
+ * tick da simulacao d3-force, travando com muitas notas. Sigma desenha tudo num
+ * canvas WebGL (zero DOM por no) e o layout ForceAtlas2 roda num Web Worker
+ * (fora da main thread), entao a UI nao trava nem durante o assentamento.
+ *
+ * Comportamento preservado da versao SVG: cores/tamanho por tipo, labels com LOD
+ * (sigma so desenha label quando cabe), click -> onNodeClick, hover destacando
+ * vizinhos, filtro activeNodeIds (dim sem relayout, via reducers), zoom externo,
+ * drag de no. A interface de props e identica (GraphPage nao muda).
+ */
 export function GraphCanvas({ nodes, edges, onNodeClick, activeNodeIds, zoomIn, zoomOut }: GraphCanvasProps) {
-  const svgRef = useRef<SVGSVGElement>(null);
-  const zoomRef = useRef<d3.ZoomBehavior<SVGSVGElement, unknown>>();
+  const containerRef = useRef<HTMLDivElement>(null);
+  const sigmaRef = useRef<Sigma | null>(null);
+  const graphRef = useRef<Graph | null>(null);
+
+  // Refs lidos pelos reducers/handlers para nao reconstruir o sigma a cada
+  // mudanca de callback/filtro vinda do parent (mesma estrategia da versao SVG).
+  const onNodeClickRef = useRef(onNodeClick);
+  const activeNodeIdsRef = useRef(activeNodeIds);
+  const hoveredNodeRef = useRef<string | null>(null);
+  const hoveredNeighborsRef = useRef<Set<string> | null>(null);
+
   const prevZoomIn = useRef(zoomIn);
   const prevZoomOut = useRef(zoomOut);
 
-  // Refs para callbacks/estado leitor — leem o valor mais recente sem invalidar buildGraph.
-  // Sem isso, qualquer mudanca em onNodeClick (arrow inline no parent) ou activeNodeIds
-  // (Set recriado no parent) faria buildGraph rebuild completo: svg.selectAll('*').remove()
-  // + simulation reset + re-render de 1000+ elementos por interacao.
-  const onNodeClickRef = useRef(onNodeClick);
-  const activeNodeIdsRef = useRef(activeNodeIds);
-
   useEffect(() => { onNodeClickRef.current = onNodeClick; }, [onNodeClick]);
-  useEffect(() => { activeNodeIdsRef.current = activeNodeIds; }, [activeNodeIds]);
 
-  // Handle external zoom triggers
+  // Constroi grafo + renderer + layout. So re-roda quando os dados mudam.
   useEffect(() => {
-    if (!svgRef.current || !zoomRef.current) return;
-    const svg = d3.select(svgRef.current);
-    if (zoomIn !== undefined && zoomIn !== prevZoomIn.current) {
-      svg.transition().duration(300).call(zoomRef.current.scaleBy, 1.3);
+    const container = containerRef.current;
+    if (!container || nodes.length === 0) return;
+
+    const graph = new Graph();
+    for (const n of nodes) {
+      if (graph.hasNode(n.id)) continue;
+      graph.addNode(n.id, {
+        // Posicoes iniciais aleatorias (nao-coincidentes) — o FA2 reorganiza.
+        x: Math.random() * 1000,
+        y: Math.random() * 1000,
+        size: nodeSize(n.connections),
+        label: n.title,
+        color: NODE_COLORS[n.type] || '#888888',
+        // 'type' e reservado pela sigma (seleciona o programa de render do no);
+        // a categoria do provider vai em 'ntype'.
+        ntype: n.type,
+      });
     }
+    for (const e of edges) {
+      if (!graph.hasNode(e.source) || !graph.hasNode(e.target)) continue;
+      if (graph.hasEdge(e.source, e.target)) continue;
+      graph.addEdge(e.source, e.target, { size: 0.6, color: EDGE_COLOR });
+    }
+    graphRef.current = graph;
+
+    const renderer = new Sigma(graph, container, {
+      renderLabels: true,
+      labelColor: { color: LABEL_STYLE.fill },
+      labelFont: LABEL_STYLE.fontFamily,
+      labelSize: 11,
+      labelWeight: '600',
+      // LOD: so rotula nos com tamanho de tela >= threshold + limita densidade de
+      // labels por celula (declutter estilo Obsidian; labels aparecem ao dar zoom).
+      labelRenderedSizeThreshold: 9,
+      labelDensity: 0.6,
+      labelGridCellSize: 160,
+      defaultEdgeColor: EDGE_COLOR,
+      zIndex: true,
+      // Hover label: a sigma padrao desenha o fundo do label BRANCO, e como o
+      // texto e branco (#FFF) some tudo numa barra branca. Aqui desenhamos o
+      // fundo ESCURO (tema) com a mesma geometria do drawDiscNodeHover padrao e
+      // delegamos o texto ao label drawer configurado (branco -> legivel).
+      defaultDrawNodeHover: (context, data, settings) => {
+        const size = settings.labelSize;
+        context.font = `${settings.labelWeight} ${size}px ${settings.labelFont}`;
+        context.fillStyle = '#18181b';
+        const PADDING = 3;
+        if (typeof data.label === 'string' && data.label) {
+          const textWidth = context.measureText(data.label).width;
+          const boxWidth = Math.round(textWidth + 7);
+          const boxHeight = Math.round(size + 2 * PADDING);
+          const radius = Math.max(data.size, size / 2) + PADDING;
+          const angle = Math.asin(boxHeight / 2 / radius);
+          const dx = Math.sqrt(Math.abs(radius ** 2 - (boxHeight / 2) ** 2));
+          context.beginPath();
+          context.moveTo(data.x + dx, data.y + boxHeight / 2);
+          context.lineTo(data.x + radius + boxWidth, data.y + boxHeight / 2);
+          context.lineTo(data.x + radius + boxWidth, data.y - boxHeight / 2);
+          context.lineTo(data.x + dx, data.y - boxHeight / 2);
+          context.arc(data.x, data.y, radius, angle, -angle);
+          context.closePath();
+          context.fill();
+        } else {
+          context.beginPath();
+          context.arc(data.x, data.y, data.size + PADDING, 0, Math.PI * 2);
+          context.closePath();
+          context.fill();
+        }
+        settings.defaultDrawNodeLabel(context, data, settings);
+      },
+      nodeReducer: (node, data) => {
+        const active = activeNodeIdsRef.current;
+        const hov = hoveredNodeRef.current;
+        const neigh = hoveredNeighborsRef.current;
+        let dim = false;
+        if (active && !active.has(node)) dim = true;
+        if (hov && node !== hov && !(neigh && neigh.has(node))) dim = true;
+        if (dim) return { ...data, color: DIM_NODE_COLOR, label: '', zIndex: 0 };
+        if (hov && (node === hov || (neigh && neigh.has(node)))) return { ...data, zIndex: 1 };
+        return data;
+      },
+      edgeReducer: (edge, data) => {
+        const g = graphRef.current;
+        if (!g) return data;
+        const active = activeNodeIdsRef.current;
+        const hov = hoveredNodeRef.current;
+        const [s, t] = g.extremities(edge);
+        if (hov) {
+          if (s === hov || t === hov) return { ...data, color: EDGE_HIGHLIGHT_COLOR, size: 2, zIndex: 1 };
+          return { ...data, color: DIM_EDGE_COLOR };
+        }
+        if (active && !(active.has(s) && active.has(t))) return { ...data, color: DIM_EDGE_COLOR };
+        return data;
+      },
+    });
+    sigmaRef.current = renderer;
+
+    // Click — le o callback atual via ref.
+    renderer.on('clickNode', ({ node }) => {
+      const ntype = graph.getNodeAttribute(node, 'ntype') as string;
+      onNodeClickRef.current(node, ntype || '');
+    });
+
+    // Hover -> destaca vizinhos (refresh so dos reducers, sem reindexar).
+    renderer.on('enterNode', ({ node }) => {
+      hoveredNodeRef.current = node;
+      hoveredNeighborsRef.current = new Set(graph.neighbors(node));
+      renderer.refresh({ skipIndexation: true });
+    });
+    renderer.on('leaveNode', () => {
+      hoveredNodeRef.current = null;
+      hoveredNeighborsRef.current = null;
+      renderer.refresh({ skipIndexation: true });
+    });
+
+    // Drag de no (recipe oficial sigma v3).
+    let draggedNode: string | null = null;
+    let isDragging = false;
+    const mouseCaptor = renderer.getMouseCaptor();
+
+    renderer.on('downNode', (e) => {
+      isDragging = true;
+      draggedNode = e.node;
+      graph.setNodeAttribute(draggedNode, 'highlighted', true);
+    });
+    const onMoveBody = (e: { x: number; y: number; preventSigmaDefault: () => void; original: Event }) => {
+      if (!isDragging || !draggedNode) return;
+      const pos = renderer.viewportToGraph(e);
+      graph.setNodeAttribute(draggedNode, 'x', pos.x);
+      graph.setNodeAttribute(draggedNode, 'y', pos.y);
+      e.preventSigmaDefault();
+      e.original.preventDefault();
+      e.original.stopPropagation();
+    };
+    const onUp = () => {
+      if (draggedNode) graph.removeNodeAttribute(draggedNode, 'highlighted');
+      isDragging = false;
+      draggedNode = null;
+    };
+    const onDown = () => {
+      if (!renderer.getCustomBBox()) renderer.setCustomBBox(renderer.getBBox());
+    };
+    mouseCaptor.on('mousemovebody', onMoveBody);
+    mouseCaptor.on('mouseup', onUp);
+    mouseCaptor.on('mousedown', onDown);
+
+    // Layout ForceAtlas2 num Web Worker (fora da main thread = sem trava).
+    // Layout mais arejado (estilo Obsidian): mais repulsao e menos gravidade que o
+    // default inferido, pra clusters densos nao colapsarem numa bolha.
+    const settings = { ...forceAtlas2.inferSettings(graph), scalingRatio: 18, gravity: 0.4, barnesHutOptimize: true };
+    const layout = new FA2Layout(graph, { settings });
+    layout.start();
+    // Assenta e para (evita CPU eterno); drag/zoom/hover seguem suaves depois.
+    // O tempo escala com o tamanho do grafo (grafo grande converge mais devagar);
+    // roda no worker, entao nao trava a UI durante o assentamento. Cap em 20s.
+    const settleMs = Math.min(20000, 3000 + graph.order * 8);
+    const stopTimer = window.setTimeout(() => {
+      try { layout.stop(); } catch { /* worker ja morto */ }
+    }, settleMs);
+
+    return () => {
+      window.clearTimeout(stopTimer);
+      try { layout.kill(); } catch { /* */ }
+      mouseCaptor.removeListener('mousemovebody', onMoveBody);
+      mouseCaptor.removeListener('mouseup', onUp);
+      mouseCaptor.removeListener('mousedown', onDown);
+      renderer.kill();
+      sigmaRef.current = null;
+      graphRef.current = null;
+      hoveredNodeRef.current = null;
+      hoveredNeighborsRef.current = null;
+    };
+  }, [nodes, edges]);
+
+  // Filtro: atualiza o ref + refresh (sem reconstruir nem relayout).
+  useEffect(() => {
+    activeNodeIdsRef.current = activeNodeIds;
+    sigmaRef.current?.refresh({ skipIndexation: true });
+  }, [activeNodeIds]);
+
+  // Zoom externo (botoes).
+  useEffect(() => {
+    if (zoomIn === undefined || zoomIn === prevZoomIn.current) return;
     prevZoomIn.current = zoomIn;
+    sigmaRef.current?.getCamera().animatedZoom({ factor: 1.3, duration: 250 });
   }, [zoomIn]);
 
   useEffect(() => {
-    if (!svgRef.current || !zoomRef.current) return;
-    const svg = d3.select(svgRef.current);
-    if (zoomOut !== undefined && zoomOut !== prevZoomOut.current) {
-      svg.transition().duration(300).call(zoomRef.current.scaleBy, 0.7);
-    }
+    if (zoomOut === undefined || zoomOut === prevZoomOut.current) return;
     prevZoomOut.current = zoomOut;
+    sigmaRef.current?.getCamera().animatedUnzoom({ factor: 1.3, duration: 250 });
   }, [zoomOut]);
 
-  // Update opacity based on active filter
-  useEffect(() => {
-    if (!svgRef.current) return;
-    const svg = d3.select(svgRef.current);
-
-    svg.selectAll<SVGCircleElement, SimNode>('.graph-node')
-      .attr('opacity', d => activeNodeIds === null || activeNodeIds.has(d.id) ? 1 : 0.12);
-    svg.selectAll<SVGTextElement, SimNode>('.graph-label')
-      .attr('opacity', d => activeNodeIds === null || activeNodeIds.has(d.id) ? 1 : 0.12);
-    svg.selectAll<SVGLineElement, SimEdge>('.graph-edge')
-      .attr('opacity', d => {
-        const sId = typeof d.source === 'object' ? d.source.id : d.source;
-        const tId = typeof d.target === 'object' ? d.target.id : d.target;
-        if (activeNodeIds === null) return 0.6;
-        return activeNodeIds.has(sId) && activeNodeIds.has(tId) ? 0.6 : 0.05;
-      });
-  }, [activeNodeIds]);
-
-  const buildGraph = useCallback(() => {
-    const svg = d3.select(svgRef.current!);
-    svg.selectAll('*').remove();
-
-    const width = svgRef.current!.clientWidth;
-    const height = svgRef.current!.clientHeight;
-
-    // Background
-    svg.append('rect').attr('width', width).attr('height', height).attr('fill', BG_COLOR);
-
-    // Container for zoom/pan
-    const g = svg.append('g');
-
-    // Zoom behavior
-    const zoom = d3.zoom<SVGSVGElement, unknown>()
-      .scaleExtent([0.1, 6])
-      .on('zoom', (event) => g.attr('transform', event.transform));
-    svg.call(zoom);
-    zoomRef.current = zoom;
-
-    // Prepare simulation data (deep copy to avoid mutation)
-    const simNodes: SimNode[] = nodes.map(n => ({ ...n }));
-    const simEdges: SimEdge[] = edges.map(e => ({ source: e.source, target: e.target }));
-
-    // Build adjacency for hover highlighting
-    const adjacency = new Map<string, Set<string>>();
-    edges.forEach(e => {
-      if (!adjacency.has(e.source)) adjacency.set(e.source, new Set());
-      if (!adjacency.has(e.target)) adjacency.set(e.target, new Set());
-      adjacency.get(e.source)!.add(e.target);
-      adjacency.get(e.target)!.add(e.source);
-    });
-
-    // Simulation
-    const simulation = d3.forceSimulation<SimNode>(simNodes)
-      .force('link', d3.forceLink<SimNode, SimEdge>(simEdges).id(d => d.id).distance(80))
-      .force('charge', d3.forceManyBody().strength(-200))
-      .force('center', d3.forceCenter(width / 2, height / 2))
-      .force('collide', d3.forceCollide<SimNode>().radius(d => nodeRadius(d.connections) + 4));
-
-    // Edges
-    const edgeSelection = g.append('g')
-      .selectAll('line')
-      .data(simEdges)
-      .join('line')
-      .attr('class', 'graph-edge')
-      .attr('stroke', EDGE_COLOR)
-      .attr('stroke-width', 1)
-      .attr('opacity', 0.6);
-
-    // Node groups
-    const nodeGroup = g.append('g')
-      .selectAll<SVGGElement, SimNode>('g')
-      .data(simNodes)
-      .join('g')
-      .style('cursor', 'pointer');
-
-    // Circles
-    nodeGroup.append('circle')
-      .attr('class', 'graph-node')
-      .attr('r', d => nodeRadius(d.connections))
-      .attr('fill', d => NODE_COLORS[d.type] || '#888888')
-      .attr('stroke', 'transparent')
-      .attr('stroke-width', 2);
-
-    // Labels
-    nodeGroup.append('text')
-      .attr('class', 'graph-label')
-      .text(d => d.title.length > 18 ? d.title.slice(0, 16) + '...' : d.title)
-      .attr('dy', d => nodeRadius(d.connections) + 14)
-      .attr('text-anchor', 'middle')
-      .attr('font-family', LABEL_STYLE.fontFamily)
-      .attr('font-size', LABEL_STYLE.fontSize)
-      .attr('fill', LABEL_STYLE.fill)
-      .attr('pointer-events', 'none');
-
-    // Hover highlight
-    nodeGroup
-      .on('mouseenter', (_, d) => {
-        const neighbors = adjacency.get(d.id) || new Set();
-        nodeGroup.select('circle')
-          .attr('opacity', (n: unknown) => {
-            const node = n as SimNode;
-            return node.id === d.id || neighbors.has(node.id) ? 1 : 0.15;
-          });
-        nodeGroup.select('text')
-          .attr('opacity', (n: unknown) => {
-            const node = n as SimNode;
-            return node.id === d.id || neighbors.has(node.id) ? 1 : 0.15;
-          });
-        edgeSelection
-          .attr('stroke', (e: unknown) => {
-            const edge = e as SimEdge;
-            const sId = typeof edge.source === 'object' ? (edge.source as SimNode).id : edge.source;
-            const tId = typeof edge.target === 'object' ? (edge.target as SimNode).id : edge.target;
-            return (sId === d.id || tId === d.id) ? EDGE_HIGHLIGHT_COLOR : EDGE_COLOR;
-          })
-          .attr('stroke-width', (e: unknown) => {
-            const edge = e as SimEdge;
-            const sId = typeof edge.source === 'object' ? (edge.source as SimNode).id : edge.source;
-            const tId = typeof edge.target === 'object' ? (edge.target as SimNode).id : edge.target;
-            return (sId === d.id || tId === d.id) ? 2 : 1;
-          })
-          .attr('opacity', (e: unknown) => {
-            const edge = e as SimEdge;
-            const sId = typeof edge.source === 'object' ? (edge.source as SimNode).id : edge.source;
-            const tId = typeof edge.target === 'object' ? (edge.target as SimNode).id : edge.target;
-            return (sId === d.id || tId === d.id) ? 1 : 0.1;
-          });
-      })
-      .on('mouseleave', () => {
-        // Le valor atual via ref para evitar closure stale apos rebuild evitado.
-        const currentActive = activeNodeIdsRef.current;
-        nodeGroup.select('circle').attr('opacity', (n: unknown) => {
-          const node = n as SimNode;
-          return currentActive === null || currentActive.has(node.id) ? 1 : 0.12;
-        });
-        nodeGroup.select('text').attr('opacity', (n: unknown) => {
-          const node = n as SimNode;
-          return currentActive === null || currentActive.has(node.id) ? 1 : 0.12;
-        });
-        edgeSelection
-          .attr('stroke', EDGE_COLOR)
-          .attr('stroke-width', 1)
-          .attr('opacity', (e: unknown) => {
-            const edge = e as SimEdge;
-            if (currentActive === null) return 0.6;
-            const sId = typeof edge.source === 'object' ? (edge.source as SimNode).id : edge.source;
-            const tId = typeof edge.target === 'object' ? (edge.target as SimNode).id : edge.target;
-            return currentActive.has(sId) && currentActive.has(tId) ? 0.6 : 0.05;
-          });
-      });
-
-    // Click — le callback atual via ref para nao invalidar buildGraph.
-    nodeGroup.on('click', (_, d) => onNodeClickRef.current(d.id, d.type));
-
-    // Drag
-    const drag = d3.drag<SVGGElement, SimNode>()
-      .on('start', (event, d) => {
-        if (!event.active) simulation.alphaTarget(0.3).restart();
-        d.fx = d.x;
-        d.fy = d.y;
-      })
-      .on('drag', (event, d) => {
-        d.fx = event.x;
-        d.fy = event.y;
-      })
-      .on('end', (event, d) => {
-        if (!event.active) simulation.alphaTarget(0);
-        d.fx = null;
-        d.fy = null;
-      });
-    nodeGroup.call(drag);
-
-    // Tick
-    simulation.on('tick', () => {
-      edgeSelection
-        .attr('x1', d => (d.source as SimNode).x!)
-        .attr('y1', d => (d.source as SimNode).y!)
-        .attr('x2', d => (d.target as SimNode).x!)
-        .attr('y2', d => (d.target as SimNode).y!);
-
-      nodeGroup.attr('transform', d => `translate(${d.x},${d.y})`);
-    });
-
-    return () => { simulation.stop(); };
-    // IMPORTANTE: NAO incluir onNodeClick nem activeNodeIds aqui.
-    // Ambos sao lidos via ref (onNodeClickRef / activeNodeIdsRef) para
-    // evitar rebuild completo do grafo a cada filtro/busca/render do parent.
-    // O filtro visual (opacity por activeNodeIds) acontece no useEffect dedicado acima.
-  }, [nodes, edges]);
-
-  useEffect(() => {
-    if (!svgRef.current || nodes.length === 0) return;
-    const cleanup = buildGraph();
-    return cleanup;
-  }, [buildGraph]);
-
-  return (
-    <svg
-      ref={svgRef}
-      className="w-full h-full"
-      style={{ background: BG_COLOR }}
-    />
-  );
+  return <div ref={containerRef} className="w-full h-full" style={{ background: BG_COLOR }} />;
 }

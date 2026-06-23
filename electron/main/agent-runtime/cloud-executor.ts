@@ -48,6 +48,11 @@ export function buildClaudeQueryOptions(
     ? Object.fromEntries(config.mcpServers.flatMap((s) => Object.entries(s)))
     : undefined;
 
+  // I7 (spec-drive-ux-pack, EXCECAO AUTORIZADA): a familia claude-fable-* tem
+  // adaptive thinking sempre ligado e REJEITA o param `thinking` manual (tanto
+  // 'enabled' quanto 'disabled' causam erro de request). Omite a chave inteira.
+  const suppressThinking = config.model.toLowerCase().startsWith('claude-fable-');
+
   return {
     pathToClaudeCodeExecutable: cliPath,
     cwd: req.cwd,
@@ -62,16 +67,18 @@ export function buildClaudeQueryOptions(
     ...(req.continueSession ? { continue: true as const } : {}),
     ...(config.maxTurns !== undefined ? { maxTurns: config.maxTurns } : {}),
     ...(config.effort !== undefined ? { effort: config.effort } : {}),
-    ...(config.thinking === 'enabled'
-      ? {
-          thinking: {
-            type: 'enabled' as const,
-            ...(config.thinkingBudget !== undefined ? { budgetTokens: config.thinkingBudget } : {}),
-          },
-        }
-      : config.thinking === 'disabled'
-        ? { thinking: { type: 'disabled' as const } }
-        : {}),
+    ...(suppressThinking
+      ? {}
+      : config.thinking === 'enabled'
+        ? {
+            thinking: {
+              type: 'enabled' as const,
+              ...(config.thinkingBudget !== undefined ? { budgetTokens: config.thinkingBudget } : {}),
+            },
+          }
+        : config.thinking === 'disabled'
+          ? { thinking: { type: 'disabled' as const } }
+          : {}),
     ...(mcpServersObj ? { mcpServers: mcpServersObj } : {}),
     stderr: (text: string) => {
       logger.info({ agentId: req.agentId, stderr: text.substring(0, 500) }, 'Agent stderr');

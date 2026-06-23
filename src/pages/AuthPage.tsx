@@ -221,7 +221,10 @@ export function AuthPage({ mode }: AuthPageProps) {
           (e.target as HTMLImageElement).style.display = 'none';
         }}
       />
-      <h1 className="text-2xl font-bold text-zinc-100">LionClaw</h1>
+      <div className="flex items-baseline gap-2">
+        <h1 className="text-2xl font-bold text-zinc-100">LionClaw</h1>
+        <span className="text-sm font-medium text-zinc-100">v3.5</span>
+      </div>
       <p className="text-sm text-zinc-500 mt-1">{subtitle}</p>
     </div>
   );

@@ -1,4 +1,5 @@
 import { createLogger } from '../logger';
+import { setSetting } from '../db';
 import { getOpenDesignConfig, setOpenDesignConfig } from './config';
 import type { OpenDesignSessionConfig } from '../../../src/types/open-design';
 
@@ -21,6 +22,15 @@ import type { OpenDesignSessionConfig } from '../../../src/types/open-design';
  */
 
 const logger = createLogger('open-design-session-config');
+
+/**
+ * (I5/V6 - SPEC drive-ux-pack) Settings key do ultimo sessionConfig salvo com
+ * sucesso. Gravada DENTRO de setSessionConfig (helper CENTRAL): o form humano
+ * (via IPC open-design:set-session-config) e o autostart do drive
+ * (open-design/drive-autostart.ts) persistem pelo MESMO caminho - nenhum hook
+ * duplicado no IPC.
+ */
+export const LAST_SESSION_CONFIG_SETTINGS_KEY = 'openDesign.lastSessionConfig';
 
 const FORBIDDEN_KEY_FRAGMENTS = ['token', 'apikey'] as const;
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,199}$/;
@@ -144,6 +154,18 @@ export function setSessionConfig(projectId: string, cfg: OpenDesignSessionConfig
     { projectId, agentId: cfg.agentId, model: cfg.model, locale: cfg.locale },
     'session config saved (conversationId + initialPromptHash invalidated)',
   );
+
+  // (I5/V6) Grava o ultimo-config-usado APOS o save bem sucedido (helper
+  // central: form humano e autostart do drive passam por aqui). Best-effort:
+  // uma falha nesta gravacao nao pode quebrar o save do sessionConfig.
+  try {
+    setSetting(LAST_SESSION_CONFIG_SETTINGS_KEY, JSON.stringify(cfg));
+  } catch (err) {
+    logger.warn(
+      { projectId, error: (err as Error).message },
+      'falha ao gravar openDesign.lastSessionConfig (ignorada; sessionConfig salvo)',
+    );
+  }
 }
 
 export function clearSessionConfig(projectId: string): void {

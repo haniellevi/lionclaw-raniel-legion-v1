@@ -84,11 +84,7 @@ vi.mock('../mgraph-engine', () => ({
   getExistingVaultFilesList: vi.fn(() => ''),
 }));
 
-vi.mock('../ollama-client', () => ({
-  ollamaChat: vi.fn(async () => {
-    throw new Error('legacy Ollama compaction should not be called');
-  }),
-}));
+// SPEC-008 D9: legacy Ollama compaction (ollama-client) was removed; no mock needed.
 
 vi.mock('../secrets-vault', () => ({
   getApiKey: vi.fn(async () => {

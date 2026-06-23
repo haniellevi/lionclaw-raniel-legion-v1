@@ -29,6 +29,9 @@ vi.mock("../../logger", () => ({
 
 vi.mock("../../db", () => ({
   insertAuditEntry: vi.fn(),
+  // SPEC K2 v2 (S4): recordActivity persiste via upsertActivityLog. Mock no-op
+  // (a persistencia roda em try/catch; o stream nao depende dela).
+  upsertActivityLog: vi.fn(),
 }));
 
 vi.mock("../../artifact-detector", () => ({
@@ -56,6 +59,7 @@ const ALLOWED_STREAM_CHUNK_TYPES: ReadonlyArray<StreamChunk["type"]> = [
   "replace_content",
   "artifact",
   "compacting",
+  "activity",
 ];
 
 describe("codex stream-translator (SP-9.10)", () => {
@@ -111,21 +115,34 @@ describe("codex stream-translator (SP-9.10)", () => {
       ),
     ).toBe(false);
 
-    // onReasoning is DROPPED: no chunk emitted for it. We had:
-    // 2 text + 1 tool_call + 1 tool_result + 1 usage + 1 done = 6.
-    expect(emitted).toHaveLength(6);
+    // onReasoning is DROPPED: no chunk emitted for it. SPEC K2 v2 (S4) adds the
+    // additive `activity` start/end chunks around the codex tool. We had:
+    // 2 text + 1 tool_call + 1 activity(start) + 1 tool_result + 1 activity(end)
+    // + 1 usage + 1 done = 8.
+    expect(emitted).toHaveLength(8);
 
     // Order + payloads.
     expect(emitted[0]).toEqual({ type: "text", content: "hello " });
     expect(emitted[1]).toEqual({ type: "text", content: "world" });
     expect(emitted[2]).toEqual({ type: "tool_call", tool: "Bash", input: {} });
-    expect(emitted[3].type).toBe("tool_result");
-    expect(emitted[3].tool).toBe("Bash");
-    expect(typeof emitted[3].result).toBe("string");
-    expect(emitted[4].type).toBe("usage");
-    expect(emitted[4].usage?.inputTokens).toBe(10);
-    expect(emitted[4].usage?.outputTokens).toBe(5);
-    expect(emitted[5]).toEqual({ type: "done", content: "sess-1" });
+    // SPEC K2 v2 (S4): activity start for the codex tool.
+    expect(emitted[3].type).toBe("activity");
+    expect(emitted[3].activity?.kind).toBe("tool");
+    expect(emitted[3].activity?.phase).toBe("start");
+    expect(emitted[3].activity?.label).toBe("Bash");
+    expect(emitted[4].type).toBe("tool_result");
+    expect(emitted[4].tool).toBe("Bash");
+    expect(typeof emitted[4].result).toBe("string");
+    // SPEC K2 v2 (S4): activity end carries command/exitCode from the result.
+    expect(emitted[5].type).toBe("activity");
+    expect(emitted[5].activity?.phase).toBe("end");
+    expect(emitted[5].activity?.status).toBe("done");
+    expect(emitted[5].activity?.command).toBe("node -v");
+    expect(emitted[5].activity?.exitCode).toBe(0);
+    expect(emitted[6].type).toBe("usage");
+    expect(emitted[6].usage?.inputTokens).toBe(10);
+    expect(emitted[6].usage?.outputTokens).toBe(5);
+    expect(emitted[7]).toEqual({ type: "done", content: "sess-1" });
   });
 
   it("fail() emits a single error chunk with the message", async () => {
@@ -199,10 +216,16 @@ describe("codex stream-translator (SP-9.10)", () => {
         output: "ok",
       },
     ]);
-    expect(emitted).toEqual([
-      { type: "tool_call", tool: "Bash", input: {} },
-      { type: "tool_result", tool: "Bash", result: "ok" },
-    ]);
+    // SPEC K2 v2 (S4): a atividade da tool propria (start/end) intercala os
+    // chunks tool_call/tool_result. Audit entries permanecem inalteradas (acima).
+    expect(emitted).toHaveLength(4);
+    expect(emitted[0]).toEqual({ type: "tool_call", tool: "Bash", input: {} });
+    expect(emitted[1].type).toBe("activity");
+    expect(emitted[1].activity?.phase).toBe("start");
+    expect(emitted[1].activity?.label).toBe("Bash");
+    expect(emitted[2]).toEqual({ type: "tool_result", tool: "Bash", result: "ok" });
+    expect(emitted[3].type).toBe("activity");
+    expect(emitted[3].activity?.phase).toBe("end");
   });
 
   it("emits final response artifacts and exposes them for persistence", async () => {

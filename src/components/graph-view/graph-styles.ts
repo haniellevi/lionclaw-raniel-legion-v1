@@ -1,8 +1,8 @@
 export const NODE_COLORS: Record<string, string> = {
-  entity: '#FFFFFF',
+  entity: '#CC5500',
   meeting: '#A0A0A0',
   decision: '#FF6B00',
-  project: '#CC5500',
+  project: '#FFFFFF',
   reference: '#555555',
 };
 

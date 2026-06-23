@@ -109,13 +109,13 @@ export function SettingsPage() {
               <OrchestratorSelector onSettingsChange={handleOrchestratorSettingsChange} />
             </section>
 
-            <CompactionTriggerSettings
+            {/* Compaction Model */}
+            <CompactionModelSelector
               settings={settings}
               onUpdate={handleSettingsPatch}
             />
 
-            {/* Compaction Model */}
-            <CompactionModelSelector
+            <CompactionTriggerSettings
               settings={settings}
               onUpdate={handleSettingsPatch}
             />
@@ -246,8 +246,8 @@ export function SettingsPage() {
                     </div>
                     <CartesiaVoiceSelector
                       selectedVoiceId={settings.cartesiaVoiceId}
-                      onSelect={(cartesiaVoiceId) => {
-                        void handleSettingsPatch({ cartesiaVoiceId });
+                      onSelect={(cartesiaVoiceId, cartesiaVoiceLanguage) => {
+                        void handleSettingsPatch({ cartesiaVoiceId, cartesiaVoiceLanguage });
                       }}
                     />
                     <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-3">
@@ -347,28 +347,6 @@ export function SettingsPage() {
                       });
                     }}
                     className="w-24 bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-500/50 text-right"
-                  />
-                </div>
-
-                {/* Model */}
-                <div className="px-4 py-3 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <p className="text-sm text-zinc-200">Modelo (opcional)</p>
-                      <p className="text-xs text-zinc-500 mt-0.5">
-                        Vazio = usa o mesmo modelo da compactacao. Preencha com um ID de modelo
-                        (ex: claude-haiku-4-5-20251001) para usar Claude API direto com um modelo mais barato.
-                      </p>
-                    </div>
-                  </div>
-                  <input
-                    type="text"
-                    placeholder="claude-haiku-4-5-20251001"
-                    value={settings.dreamingTurnBasedModel ?? ''}
-                    onChange={(e) => {
-                      void handleSettingsPatch({ dreamingTurnBasedModel: e.target.value });
-                    }}
-                    className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-500/50 placeholder:text-zinc-600"
                   />
                 </div>
               </div>
@@ -648,7 +626,7 @@ function OllamaSettings({
         <div>
           <p className="text-sm text-zinc-200">Ativar Ollama</p>
           <p className="text-xs text-zinc-500 mt-0.5">
-            Usa modelos locais para embeddings e compaction de memoria
+            Usa modelos locais para embeddings de memoria
           </p>
         </div>
         <button
@@ -688,18 +666,6 @@ function OllamaSettings({
               className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-200 placeholder:text-zinc-600 outline-none focus:border-amber-600"
             />
             <p className="text-[10px] text-zinc-600 mt-1">Modelo usado para gerar vetores de busca semantica (768 dimensoes)</p>
-          </div>
-
-          <div>
-            <label className="block text-xs text-zinc-400 mb-1.5">Modelo de compaction (opcional)</label>
-            <input
-              type="text"
-              value={settings.ollamaCompactionModel}
-              onChange={(e) => onChange({ ...settings, ollamaCompactionModel: e.target.value })}
-              placeholder="qwen2.5:14b (vazio = usar Claude)"
-              className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-200 placeholder:text-zinc-600 outline-none focus:border-amber-600"
-            />
-            <p className="text-[10px] text-zinc-600 mt-1">Modelo para sumarizar conversas. Deixe vazio para usar Claude (melhor qualidade, mais caro)</p>
           </div>
 
           <div className="flex items-center gap-3">

@@ -1,0 +1,73 @@
+/**
+ * agent-sync-kimi.test.ts
+ *
+ * SPEC-011 S2 unit test for the lynchpin mapper case: the orchestrator->agent
+ * bridge. Orchestrator runtime 'kimi-sdk' must map to agent runtime 'kimi'
+ * without throwing InvalidOrchestratorMappingError.
+ *
+ * Collaborators are mocked so the test never loads better-sqlite3 / node-pty
+ * (ABI trap) and never touches the keychain. Only mapOrchestratorToAgentPatch
+ * is exercised; it is a pure function over the selection.
+ */
+
+import { describe, it, expect, vi } from 'vitest';
+
+vi.mock('../logger', () => ({
+  createLogger: () => ({
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    debug: vi.fn(),
+    trace: vi.fn(),
+  }),
+  rootLogger: {
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    debug: vi.fn(),
+    trace: vi.fn(),
+  },
+}));
+
+vi.mock('../db', () => ({
+  getAllAgents: vi.fn(() => []),
+  getAgent: vi.fn(),
+  getSetting: vi.fn(() => undefined),
+  listHarnessProjects: vi.fn(() => []),
+  updateAgent: vi.fn(),
+}));
+
+vi.mock('../secrets-vault', () => ({
+  getSecret: vi.fn(),
+}));
+
+vi.mock('../seed-agents', () => ({
+  getSeedAgentById: vi.fn(),
+}));
+
+vi.mock('../pipeline-shared/lock', () => ({
+  isProjectLocked: vi.fn(() => false),
+}));
+
+import { mapOrchestratorToAgentPatch } from '../agent-sync';
+import type { OrchestratorSelection } from '../orchestrator-selection';
+
+describe('SPEC-011 S2: agent-sync lynchpin (kimi-sdk -> kimi)', () => {
+  // T-A1 (lynchpin mapper)
+  it('T-A1: maps orchestrator kimi-sdk|kimi to agent runtime kimi without throwing', () => {
+    const sel: OrchestratorSelection = {
+      runtime: 'kimi-sdk',
+      provider: 'kimi',
+      model: 'kimi-code/kimi-for-coding',
+      source: 'settings',
+    };
+    const patch = mapOrchestratorToAgentPatch(sel);
+    expect(patch).toEqual({
+      runtime: 'kimi',
+      model: 'kimi-code/kimi-for-coding',
+      localConfig: null,
+      externalConfig: null,
+      codexConfig: null,
+    });
+  });
+});

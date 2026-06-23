@@ -16,7 +16,6 @@ import {
   updateHarnessSprint,
   getAgent,
   getAllAgents,
-  getDb,
   getEnrichSession,
   updateEnrichSession,
   accumulateEnrichMetrics,
@@ -239,7 +238,7 @@ export interface SprintMetrics {
   toolUses: number;
   apiRequests: number;
   model: string | null;
-  runtime: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | null;
+  runtime: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | 'kimi' | null;
   /** SPEC-005: whether cost is reliable for this agent run. Absent = 'known'. */
   costStatus?: 'known' | 'unknown';
   /** SPEC-006: provider real (claude-compat) propagado para fases agregadas. */
@@ -287,7 +286,7 @@ function mapRuntimeToCostMeta(
   runtime: AgentExecutionResult['runtime'],
 ): {
   costSource: 'sdk_anthropic' | 'calculated' | 'reported' | 'fallback_zero';
-  runtimeUsed: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp';
+  runtimeUsed: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | 'kimi';
 } {
   switch (runtime) {
     case 'cloud':
@@ -307,6 +306,12 @@ function mapRuntimeToCostMeta(
       // harness ler. Comportamento defensivo (§11.4) ja marca 'unknown' quando
       // usage falha.
       return { costSource: 'calculated', runtimeUsed: 'minimax-tp' };
+    case 'kimi':
+      // SPEC-011 §4.3 (P1) / §7: Kimi nativo calcula custo localmente via
+      // calculateCost() no kimi-executor (igual ao MiniMax TokenPlan). 'calculated'
+      // porque o executor preenche o valor antes do harness ler; comportamento
+      // defensivo marca 'unknown' quando usage falha.
+      return { costSource: 'calculated', runtimeUsed: 'kimi' };
   }
 }
 
@@ -799,12 +804,9 @@ export class HarnessEngine {
         return;
       }
 
-      // 5. Delete old sprint records for this project
-      const db = getDb();
-      db.prepare('DELETE FROM harness_rounds WHERE sprint_id IN (SELECT id FROM harness_sprints WHERE project_id = ?)').run(projectId);
-      db.prepare('DELETE FROM harness_sprints WHERE project_id = ?').run(projectId);
-
-      // 6. Parse and save new version
+      // 5. Parse and save new version
+      // Sem pre-delete aqui: saveSprintsJson faz o replace atomico no DB
+      // (delete rounds -> sprints -> insert). Parse falho => DB intacto.
       // TODO: parsePRDValidator / parseSprintValidator not yet extracted as named functions
       let regenParseTier: string | null = null;
       const sprintsJson = regenFormat === 'markdown'
@@ -838,7 +840,7 @@ export class HarnessEngine {
         regenFormat,
       );
 
-      // 7. Update project
+      // 6. Update project
       updateHarnessProject(projectId, {
         sprintsJsonPath: sprintsPath,
         status: 'reviewing',
@@ -846,7 +848,7 @@ export class HarnessEngine {
         totalFeatures: sprintsJson.metadata.total_features,
       });
 
-      // 8. Emit planning-done
+      // 7. Emit planning-done
       this.emitIPC('harness:planning-done', {
         projectId,
         sprintsPath,
@@ -907,7 +909,7 @@ export class HarnessEngine {
     toolCallsAccum: Array<{ tool: string; input: unknown }>;
     promptUsed: string;
     costSource: 'sdk_anthropic' | 'calculated' | 'reported' | 'fallback_zero';
-    runtimeUsed: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp';
+    runtimeUsed: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | 'kimi';
     providerUsed: string;
     modelUsed: string;
     /** SPEC-005: propagated from executor metrics. Absent = 'known'. */
@@ -1043,7 +1045,7 @@ export class HarnessEngine {
     output: string;
     toolCallsAccum: Array<{ tool: string; input: unknown }>;
     costSource: 'sdk_anthropic' | 'calculated' | 'reported' | 'fallback_zero';
-    runtimeUsed: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp';
+    runtimeUsed: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | 'kimi';
     providerUsed: string;
     modelUsed: string;
     parseTier: string;

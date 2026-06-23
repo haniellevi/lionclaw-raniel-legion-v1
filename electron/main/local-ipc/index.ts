@@ -17,6 +17,9 @@ import net from 'net';
 import fs from 'fs';
 import path from 'path';
 import { createLogger } from '../logger';
+// (F8 - SPEC estrada-fixes, Trilho A) sonda de integridade da linha JSON-RPC
+// escrita pelo main (costura 4 da investigacao da pendingQuestion corrompida).
+import { textProbe } from '../pipeline-shared/text-probe';
 import { dispatch, type JsonRpcContext, type JsonRpcRequest } from './jsonrpc-methods';
 import {
   listenUnix,
@@ -152,7 +155,14 @@ async function handleLine(socket: net.Socket, line: string): Promise<void> {
 
 function writeResponse(socket: net.Socket, response: unknown): void {
   try {
-    socket.write(JSON.stringify(response) + '\n');
+    const line = JSON.stringify(response);
+    // (F8 Trilho A, costura 4) Sonda da linha JSON-RPC escrita pelo main
+    // (sha256 + byte-length, DEBUG-only). Comparavel com a costura 5 (linha
+    // lida pelo subprocess, local-ipc-client handleLine sob
+    // LIONCLAW_IPC_HASH_DEBUG=1): hashes divergentes = corrupcao no transporte.
+    const id = (response as { id?: number | string | null } | null)?.id ?? null;
+    logger.debug({ id, probe: textProbe(line) }, '(F8) jsonrpc linha escrita');
+    socket.write(line + '\n');
   } catch (err) {
     logger.warn({ err }, 'failed to write response');
   }

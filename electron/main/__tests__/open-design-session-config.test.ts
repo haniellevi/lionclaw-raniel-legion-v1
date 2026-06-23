@@ -13,6 +13,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 vi.mock('../db', () => ({
   getHarnessProject: vi.fn(),
   updateHarnessProject: vi.fn(),
+  setSetting: vi.fn(),
 }));
 
 vi.mock('../logger', () => ({
@@ -33,11 +34,12 @@ vi.mock('electron', () => ({
   ipcMain: { on: vi.fn(), handle: vi.fn() },
 }));
 
-import { getHarnessProject, updateHarnessProject } from '../db';
+import { getHarnessProject, updateHarnessProject, setSetting } from '../db';
 import {
   getSessionConfig,
   setSessionConfig,
   clearSessionConfig,
+  LAST_SESSION_CONFIG_SETTINGS_KEY,
 } from '../open-design/session-config';
 import type { OpenDesignSessionConfig } from '../../../src/types/open-design';
 
@@ -225,6 +227,31 @@ describe('session-config', () => {
     expect(persistedOd.initialPromptHash).toBeUndefined();
     expect(persistedOd.initialPromptSentAt).toBeUndefined();
     expect(persistedOd.sessionConfigHash).toBeUndefined();
+  });
+
+  // (I5/V6 - SPEC drive-ux-pack S1) Helper CENTRAL do ultimo-config-usado:
+  // a gravacao acontece DENTRO de setSessionConfig, entao form humano (IPC) e
+  // autostart do drive persistem pelo MESMO caminho.
+  it('setSessionConfig grava o ultimo-config-usado na settings key (V6)', () => {
+    const project = baseProject();
+    mockGetHarnessProject.mockReturnValue(project as never);
+    mockUpdateHarnessProject.mockReturnValue(project as never);
+
+    const cfg = validSessionConfig();
+    setSessionConfig(PROJECT_ID, cfg);
+
+    expect(setSetting).toHaveBeenCalledWith(
+      LAST_SESSION_CONFIG_SETTINGS_KEY,
+      JSON.stringify(cfg),
+    );
+  });
+
+  it('payload REJEITADO nao grava o ultimo-config-usado (so apos sucesso)', () => {
+    mockGetHarnessProject.mockReturnValue(baseProject() as never);
+    const bad = { ...validSessionConfig(), model: 'Claude Sonnet 4.6' };
+
+    expect(() => setSessionConfig(PROJECT_ID, bad)).toThrow(/modelo invalido/i);
+    expect(setSetting).not.toHaveBeenCalled();
   });
 
   it('clearSessionConfig zera todos os derivados', () => {

@@ -6,10 +6,12 @@ import { getLionClawHome } from './paths';
 import type { GateOutputApplyItem, MemorySection, DreamingGateResult } from './dreaming-gate';
 import { runDreamingGate, saveDreamingReport } from './dreaming-gate';
 import { generateEmbedding as generateEmbeddingProvider } from './embedding-provider';
-import { ollamaChat } from './ollama-client';
 import { executeVaultOperation, regenerateVaultIndex, updateVaultHot, appendVaultLog, getExistingVaultFilesList } from './mgraph-engine';
 import { BrowserWindow } from 'electron';
-import type { OrchestratorProvider, VaultOperation } from '../../src/types';
+import type { OrchestratorProvider, OrchestratorRuntime, VaultOperation } from '../../src/types';
+import { resolveOrchestratorSelection, resolveSubscriptionSelectionFor, InvalidOrchestratorSelectionError } from './orchestrator-selection';
+import type { OrchestratorSelection } from './orchestrator-selection';
+import { runSubscriptionPromptWithFallback } from './memory-pipeline/oneshot-subscription';
 import type { LionAdapter, LionChatMessage } from './lion-sdk/adapters/types';
 import { createLmStudioAdapter } from './lion-sdk/adapters/lmstudio';
 import { createOllamaAdapter } from './lion-sdk/adapters/ollama';
@@ -134,7 +136,12 @@ function readUserMd(): string {
  * Summarizes messages, extracts facts, updates working memory,
  * creates semantic chunks with embeddings.
  */
-export async function runCompaction(periodStart: Date, periodEnd: Date, sessionId?: string): Promise<void> {
+export async function runCompaction(
+  periodStart: Date,
+  periodEnd: Date,
+  sessionId?: string,
+  opts?: { onModelLabel?: (label: string, fallbackUsed: boolean) => void },
+): Promise<void> {
   const db = getDb();
 
   // 1. Read raw messages - prefer sessionId if provided, fallback to date range
@@ -173,10 +180,10 @@ export async function runCompaction(periodStart: Date, periodEnd: Date, sessionI
     return `[${role}] ${content}`;
   }).join('\n\n');
 
-  // 3. Summarize via Anthropic API
+  // 3. Summarize via the orchestrator's subscription/credential (Sonnet API key = last-resort fallback).
   let summary: CompactionResult;
   try {
-    summary = await summarizeMessages(messageText);
+    summary = await summarizeMessages(messageText, opts?.onModelLabel);
   } catch (error) {
     logger.error({ error }, 'Summarization failed');
     throw error;
@@ -401,7 +408,18 @@ Formato de cada operacao:
 }`;
 }
 
-async function summarizeMessages(messageText: string): Promise<CompactionResult> {
+/**
+ * SPEC-008 §5.6: optional callback used ONLY by the chat-desktop chokepoint
+ * (compactActiveChatSession) to (re-)emit the compaction badge with the model
+ * that DE FACTO answered — including the Sonnet fallback (fallbackUsed=true).
+ * The other call sites (Telegram, deprecated) do NOT pass it, so they emit no badge.
+ */
+type OnModelLabel = (label: string, fallbackUsed: boolean) => void;
+
+async function summarizeMessages(
+  messageText: string,
+  onModelLabel?: OnModelLabel,
+): Promise<CompactionResult> {
   const selection = await resolveCompactionSelection();
 
   if (selection.kind === 'lion-sdk') {
@@ -416,16 +434,8 @@ async function summarizeMessages(messageText: string): Promise<CompactionResult>
     return await summarizeWithLionSdk(lionSel, messageText);
   }
 
-  const ollamaEnabled = getSetting('ollama_enabled') === 'true';
-  const ollamaBaseUrl = getSetting('ollama_base_url') || 'http://localhost:11434';
-  const compactionModel = getSetting('ollama_compaction_model') || '';
-
-  if (ollamaEnabled && compactionModel) {
-    try {
-      return await summarizeWithOllama(ollamaBaseUrl, compactionModel, messageText);
-    } catch (err) {
-      logger.warn({ err }, 'Ollama compaction failed, falling back to Claude');
-    }
+  if (selection.kind === 'subscription') {
+    return await summarizeWithSubscription(selection.selection, messageText, onModelLabel);
   }
 
   return await summarizeWithClaude(messageText);
@@ -451,8 +461,9 @@ interface LionCompactionSelection {
  */
 export type CompactionSelection =
   | { kind: 'lion-sdk'; provider: LionCompactionProvider; model: string; baseUrl?: string; apiKey?: string; source: 'chat' | 'explicit' }
-  | { kind: 'legacy-ollama'; baseUrl: string; model: string }
-  | { kind: 'claude'; model: string };
+  | { kind: 'subscription'; selection: OrchestratorSelection } // SPEC-008 §5.1: subscription/credential of the active orchestrator
+  | { kind: 'claude'; model: string }; // fallback last-resort (Anthropic API key)
+// SPEC-008 D9: { kind: 'legacy-ollama' } removed — Ollama/LM Studio compaction now resolves via kind:'lion-sdk'.
 
 function isLionCompactionProvider(provider: string | undefined): provider is LionCompactionProvider {
   return provider === 'ollama'
@@ -461,63 +472,148 @@ function isLionCompactionProvider(provider: string | undefined): provider is Lio
     || provider === 'vertex-ai';
 }
 
+// SPEC compaction-providers S2: static provider->runtime map for SUBSCRIPTION
+// providers. This is the source of truth that mirrors checkProvider routing in
+// provider-availability.ts (claude-sdk/anthropic; claude-compat-sdk/{zai,minimax};
+// codex-sdk/codex; kimi-sdk/kimi) and stays in lockstep with the UI table
+// (SUBSCRIPTION_PROVIDERS in CompactionModelSelector). 'codex-official' is a
+// health-probe label only and is intentionally NOT mapped here (excluded from the
+// picker and the backend). NEVER use inferRuntimeFromModel for this routing
+// (it would reroute kimi-* ids to lion-sdk).
+const SUBSCRIPTION_PROVIDER_RUNTIME: Partial<Record<OrchestratorProvider, OrchestratorRuntime>> = {
+  anthropic: 'claude-sdk',
+  zai: 'claude-compat-sdk',
+  minimax: 'claude-compat-sdk',
+  codex: 'codex-sdk',
+  kimi: 'kimi-sdk',
+};
+
+function isSubscriptionCompactionProvider(provider: string | undefined): provider is OrchestratorProvider {
+  return provider !== undefined && provider in SUBSCRIPTION_PROVIDER_RUNTIME;
+}
+
+// SPEC compaction-providers S2: narrows a raw saved orchestrator_compaction_runtime
+// string to a known subscription runtime. lion-sdk and unknown values are rejected
+// so the static provider->runtime map takes over for legacy/empty rows.
+function isSubscriptionRuntime(runtime: string): runtime is OrchestratorRuntime {
+  return runtime === 'claude-sdk'
+    || runtime === 'claude-compat-sdk'
+    || runtime === 'codex-sdk'
+    || runtime === 'kimi-sdk';
+}
+
 /**
- * Generalised resolver — never returns null.
+ * Generalised resolver — never returns null. SPEC-008 §5.2 (rewritten; no
+ * legacy-ollama — D9).
  *
- * Priority (mirrors the original resolveLionSdkCompactionSelection logic):
- *  1. orchestrator_compaction_provider + orchestrator_compaction_model set:
- *     - Lion-SDK provider  -> { kind: 'lion-sdk', ... }
- *     - Any other provider -> { kind: 'claude', model: compactionModel } (custom model via Anthropic)
- *  2. Both empty + runtime === 'lion-sdk'  -> { kind: 'lion-sdk', ... } inherited from chat
- *  3. Both empty + runtime === 'codex-sdk'          -> { kind: 'claude', model: 'claude-sonnet-4-6' } (Option B)
- *  4. Both empty + runtime === 'claude-compat-sdk'  -> { kind: 'claude', model: 'claude-sonnet-4-6' } (Option B)
- *  5. Anything else (claude-sdk / unknown / empty)  -> { kind: 'claude', model: 'claude-sonnet-4-6' }
+ * The compaction/dreaming backend is resolved as follows:
  *
- * Legacy Ollama path: if ollama_enabled=true and ollama_compaction_model is set AND none of 1-2
- * apply, summarizeMessages still tries the legacy path separately. resolveCompactionSelection does
- * NOT return kind:'legacy-ollama' for the summarizeMessages flow (that legacy branch is kept in
- * summarizeMessages for backward compat). runStructuredMemoryLlm DOES honour kind:'legacy-ollama'
- * when returned from an override scenario.
+ *  1. Read chat orchestrator_runtime/provider/model + orchestrator_compaction_provider/model.
+ *
+ *  2. Explicit compaction provider+model saved (a deliberate pick in the selector, §7):
+ *     a. provider is a Lion provider (ollama/lmstudio/openai-compatible/vertex-ai):
+ *          -> { kind:'lion-sdk', ... source:'explicit' } — local/independent of the orchestrator.
+ *             OFFLINE at compaction time? -> CLEAR ERROR, NO silent Sonnet fallback (it was an
+ *             explicit local pick — D-lion-offline). Does NOT degrade to Auto/subscription (step 3).
+ *     b. provider is ANY subscription provider (anthropic|zai|minimax|codex|kimi), INDEPENDENT of
+ *        the active orchestrator (SPEC compaction-providers S2; the old stale-pick rule is removed):
+ *          -> determine the runtime via (i) orchestrator_compaction_runtime when saved; (ii) else the
+ *             static provider->runtime map (anthropic->claude-sdk, zai/minimax->claude-compat-sdk,
+ *             codex->codex-sdk, kimi->kimi-sdk). NEVER inferRuntimeFromModel (would reroute kimi-*).
+ *          -> try { kind:'subscription', selection: resolveSubscriptionSelectionFor(runtime, provider, model) }
+ *             catch (InvalidOrchestratorSelectionError) -> { kind:'claude', model:'claude-sonnet-4-6' }
+ *             (silent Sonnet fallback, NOT a hard error; the hard error is reserved for explicit lion picks).
+ *
+ *  3. Auto (no saved pick, or ignored at 2c) — inherit the chat:
+ *     a. runtime === 'lion-sdk'                         -> { kind:'lion-sdk', ... source:'chat' }
+ *     b. runtime in {claude-sdk, claude-compat-sdk, codex-sdk}:
+ *          -> try { kind:'subscription', selection: resolve({surface:'compaction'}) }  // chat model
+ *             catch -> { kind:'claude', model:'claude-sonnet-4-6' }
+ *     c. anything else                                  -> { kind:'claude', model:'claude-sonnet-4-6' }
  */
 export async function resolveCompactionSelection(): Promise<CompactionSelection> {
-  const compactionProvider = getSetting('orchestrator_compaction_provider') || '';
-  const compactionModel = getSetting('orchestrator_compaction_model') || '';
-  const runtime = getSetting('orchestrator_runtime') || '';
+  const compactionProvider = (getSetting('orchestrator_compaction_provider') || '').trim();
+  const compactionModel = (getSetting('orchestrator_compaction_model') || '').trim();
+  const compactionRuntime = (getSetting('orchestrator_compaction_runtime') || '').trim();
+  const runtime = (getSetting('orchestrator_runtime') || '').trim();
+  const chatProvider = (getSetting('orchestrator_provider') || '').trim();
 
-  // Case 1 — explicit compaction provider + model set
-  if (compactionProvider.trim() && compactionModel.trim()) {
+  // Step 2 — explicit compaction provider + model saved
+  if (compactionProvider && compactionModel) {
+    // 2a — Lion provider: local/independent of the orchestrator. Honoured always.
     if (isLionCompactionProvider(compactionProvider)) {
-      const lionSel = await resolveLionSdkBaseUrl(compactionProvider, compactionModel.trim(), 'explicit');
+      // resolveLionSdkBaseUrl throws a CLEAR error when the provider is offline /
+      // misconfigured — NO silent Sonnet fallback for an explicit local pick (D-lion-offline).
+      const lionSel = await resolveLionSdkBaseUrl(compactionProvider, compactionModel, 'explicit');
       return { kind: 'lion-sdk', ...lionSel };
     }
-    // Non-lion provider explicitly set (e.g. anthropic) — use Claude with that model
-    return { kind: 'claude', model: compactionModel.trim() };
+    // 2b - ANY subscription provider, INDEPENDENT of the active orchestrator
+    // (SPEC compaction-providers S2). The old stale-pick rule (2c) is removed:
+    // a saved subscription pick is sticky and resolved against its own provider
+    // credentials, never reset to Auto.
+    if (isSubscriptionCompactionProvider(compactionProvider)) {
+      // Runtime resolution order: (i) the saved orchestrator_compaction_runtime
+      // when it is a known subscription runtime; (ii) else the static
+      // provider->runtime map (covers legacy rows that saved provider but not
+      // runtime). NEVER inferRuntimeFromModel (it would reroute kimi-* to lion-sdk).
+      const subRuntime: OrchestratorRuntime =
+        isSubscriptionRuntime(compactionRuntime)
+          ? compactionRuntime
+          : SUBSCRIPTION_PROVIDER_RUNTIME[compactionProvider]!;
+      try {
+        const selection = await resolveSubscriptionSelectionFor(
+          subRuntime,
+          compactionProvider,
+          compactionModel,
+        );
+        return { kind: 'subscription', selection };
+      } catch (err) {
+        if (err instanceof InvalidOrchestratorSelectionError) {
+          // Silent Sonnet fallback (parity with the old 2b catch and step 3b).
+          // The hard error is reserved for explicit LION picks (D-lion-offline).
+          logger.warn({ err: err.message }, 'compaction subscription resolve failed, falling back to Sonnet');
+          return { kind: 'claude', model: 'claude-sonnet-4-6' };
+        }
+        throw err;
+      }
+    }
+    // No 2c: the stale subscription rule is gone. A non-subscription, non-lion
+    // provider here (should not happen via the UI) simply falls through to Auto.
   }
 
-  // Case 2 — inherit from Lion-SDK chat runtime
+  // Step 3 — Auto: inherit the chat.
+  // 3a — Lion-SDK chat runtime: inherit provider/model from the chat.
   if (runtime === 'lion-sdk') {
-    const chatProvider = getSetting('orchestrator_provider') || '';
-    const chatModel = getSetting('orchestrator_model') || '';
-    if (!isLionCompactionProvider(chatProvider) || !chatModel.trim()) {
+    const chatModel = (getSetting('orchestrator_model') || '').trim();
+    if (!isLionCompactionProvider(chatProvider) || !chatModel) {
       throw new Error(
         'Lion-SDK compaction Auto(chat) nao conseguiu resolver o provider/modelo atual do chat.',
       );
     }
-    const lionSel = await resolveLionSdkBaseUrl(chatProvider, chatModel.trim(), 'chat');
+    const lionSel = await resolveLionSdkBaseUrl(chatProvider, chatModel, 'chat');
     return { kind: 'lion-sdk', ...lionSel };
   }
 
-  // Case 2.5 — legacy Ollama settings (ollama_enabled + ollama_compaction_model)
-  // Honra o caminho usado por summarizeMessages pra evitar inconsistencia entre
-  // compactacao e Dreaming Gate (gate cair em Sonnet enquanto compaction roda em Ollama).
-  const ollamaEnabled = getSetting('ollama_enabled') === 'true';
-  const ollamaCompactionModel = (getSetting('ollama_compaction_model') || '').trim();
-  if (ollamaEnabled && ollamaCompactionModel) {
-    const ollamaBaseUrl = getSetting('ollama_base_url') || 'http://localhost:11434';
-    return { kind: 'legacy-ollama', baseUrl: ollamaBaseUrl, model: ollamaCompactionModel };
+  // 3b - subscription runtimes (claude-sdk / claude-compat-sdk / codex-sdk / kimi-sdk): inherit the chat model.
+  if (
+    runtime === 'claude-sdk' ||
+    runtime === 'claude-compat-sdk' ||
+    runtime === 'codex-sdk' ||
+    runtime === 'kimi-sdk'
+  ) {
+    try {
+      const selection = await resolveOrchestratorSelection({ surface: 'compaction' });
+      return { kind: 'subscription', selection };
+    } catch (err) {
+      if (err instanceof InvalidOrchestratorSelectionError) {
+        logger.warn({ err: err.message }, 'compaction Auto subscription resolve failed, falling back to Sonnet');
+        return { kind: 'claude', model: 'claude-sonnet-4-6' };
+      }
+      throw err;
+    }
   }
 
-  // Cases 3-5 — Codex, Claude-compat, claude-sdk and any other runtime fall back to Sonnet
+  // 3c — anything else (unknown / empty runtime) -> Sonnet fallback.
   return { kind: 'claude', model: 'claude-sonnet-4-6' };
 }
 
@@ -692,51 +788,30 @@ export async function runLionSdkPrompt(
   return text;
 }
 
-/**
- * Calls the legacy Ollama API (ollama_enabled / ollama_compaction_model settings path) with a
- * raw prompt and returns the raw text response. Does NOT build COMPACTION_PROMPT, does NOT parse JSON.
- */
-export async function runLegacyOllamaPrompt(
-  prompt: string,
-  selection: { baseUrl: string; model: string },
-  opts?: { maxTokens?: number },
-): Promise<string> {
-  void opts; // maxTokens not yet supported by ollamaChat; kept for API uniformity
-
-  logger.info({ model: selection.model, promptLength: prompt.length }, 'runLegacyOllamaPrompt: calling legacy Ollama');
-
-  const raw = await ollamaChat(selection.baseUrl, selection.model, prompt);
-
-  let text = raw.trim();
-  if (text.startsWith('```')) {
-    text = text.replace(/^```(?:json)?\s*\n?/, '').replace(/\n?```\s*$/, '');
-  }
-
-  logger.info({ responseLength: text.length }, 'runLegacyOllamaPrompt: response received');
-  return text;
-}
-
 // ---------------------------------------------------------------------------
 // Camada ALTA — resolves backend, dispatches, does NOT parse JSON
 // ---------------------------------------------------------------------------
 
 export interface RunStructuredMemoryLlmOptions {
   modelOverride?: string;
-  providerOverride?: 'claude' | 'lion' | 'ollama-legacy';
+  // SPEC-008 D-providerOverride-clean: reduced to 'claude' only. 'lion' was dead
+  // (declared but never handled) and 'ollama-legacy' is removed by D9. This is an
+  // escape-hatch / test-only override; no production path uses it after D7-a.
+  providerOverride?: 'claude';
   maxTokens?: number;
 }
 
 /**
- * High-level helper: resolves the compaction backend via resolveCompactionSelection and
+ * High-level helper: resolves the memory LLM backend via resolveCompactionSelection and
  * dispatches to the appropriate low-level invoker. Returns raw text (no JSON parsing).
  *
- * Selection order (same as summarizeMessages):
- *   1. Lion-SDK (resolveCompactionSelection returns kind:'lion-sdk')
- *   2. Legacy Ollama (kind:'legacy-ollama')
- *   3. Claude fallback (kind:'claude')
+ * Selection order (same as summarizeMessages, SPEC-008 §5.2):
+ *   1. Lion-SDK    (kind:'lion-sdk')   -> runLionSdkPrompt
+ *   2. Subscription(kind:'subscription') -> runSubscriptionPromptWithFallback (Sonnet API key = last-resort)
+ *   3. Claude      (kind:'claude')     -> runClaudePrompt (Anthropic API key fallback)
  *
  * opts.modelOverride replaces the model in the resolved selection.
- * opts.providerOverride forces a specific backend ('claude' | 'lion' | 'ollama-legacy').
+ * opts.providerOverride='claude' forces the Sonnet/Claude backend (escape-hatch / test-only).
  */
 export async function runStructuredMemoryLlm(
   prompt: string,
@@ -744,21 +819,17 @@ export async function runStructuredMemoryLlm(
 ): Promise<string> {
   let selection = await resolveCompactionSelection();
 
-  // Apply provider override if requested
+  // Apply provider override if requested (only 'claude' remains — D-providerOverride-clean)
   if (options?.providerOverride === 'claude') {
     selection = { kind: 'claude', model: options.modelOverride ?? 'claude-sonnet-4-6' };
-  } else if (options?.providerOverride === 'ollama-legacy') {
-    const baseUrl = getSetting('ollama_base_url') || 'http://localhost:11434';
-    const model = options.modelOverride ?? getSetting('ollama_compaction_model') ?? '';
-    selection = { kind: 'legacy-ollama', baseUrl, model };
   } else if (options?.modelOverride) {
     // Model override without provider override — apply to whatever was resolved
     if (selection.kind === 'claude') {
       selection = { kind: 'claude', model: options.modelOverride };
-    } else if (selection.kind === 'legacy-ollama') {
-      selection = { ...selection, model: options.modelOverride };
     } else if (selection.kind === 'lion-sdk') {
       selection = { ...selection, model: options.modelOverride };
+    } else if (selection.kind === 'subscription') {
+      selection = { kind: 'subscription', selection: { ...selection.selection, model: options.modelOverride } };
     }
   }
 
@@ -773,8 +844,11 @@ export async function runStructuredMemoryLlm(
       };
       return runLionSdkPrompt(prompt, lionSel, { maxTokens: options?.maxTokens });
     }
-    case 'legacy-ollama':
-      return runLegacyOllamaPrompt(prompt, selection, { maxTokens: options?.maxTokens });
+    case 'subscription': {
+      // Dreaming discards the fallback metadata on purpose (no chat badge — §5.5).
+      const r = await runSubscriptionPromptWithFallback(selection.selection, prompt, { maxTokens: options?.maxTokens });
+      return r.text;
+    }
     case 'claude':
       return runClaudePrompt(prompt, { maxTokens: options?.maxTokens, model: selection.model });
     default: {
@@ -827,31 +901,49 @@ async function summarizeWithLionSdk(
   }
 }
 
-async function summarizeWithOllama(
-  baseUrl: string,
-  model: string,
+/**
+ * SPEC-008 §5.6: summarize via the orchestrator's subscription/credential (mirrors
+ * summarizeWithLionSdk). Fires `onModelLabel` with the model that DE FACTO answered
+ * (including the Sonnet fallback) so the chat badge can re-emit on fallback.
+ */
+async function summarizeWithSubscription(
+  selection: OrchestratorSelection,
   messageText: string,
+  onModelLabel?: OnModelLabel,
 ): Promise<CompactionResult> {
   let basePrompt = COMPACTION_PROMPT
     .replace('{{TODAY}}', formatToday())
-    .replace('{{MESSAGES}}', messageText.substring(0, 30000));
+    .replace('{{MESSAGES}}', messageText.substring(0, 50000));
   if (getSetting('mgraph_mode') === 'true') {
     basePrompt += buildVaultInstructionsBlock();
   }
   const prompt = 'CRITICAL: respond ONLY with valid JSON, no markdown, no explanation.\n\n' + basePrompt;
 
-  logger.info({ model, messageLength: messageText.length }, 'Calling Ollama for summarization');
+  logger.info(
+    { runtime: selection.runtime, provider: selection.provider, model: selection.model, messageLength: messageText.length },
+    'Calling orchestrator subscription for memory summarization',
+  );
 
-  const text = await runLegacyOllamaPrompt(prompt, { baseUrl, model });
+  const r = await runSubscriptionPromptWithFallback(selection, prompt);
+  // Re-emit the badge with the model that really answered (fallback-aware).
+  onModelLabel?.(r.actualModelLabel, r.fallbackUsed);
 
   try {
-    return JSON.parse(text) as CompactionResult;
+    return JSON.parse(r.text) as CompactionResult;
   } catch (parseError) {
-    const debugPath = path.join(getLionClawPath(), 'data', 'last-compaction-response-ollama.txt');
-    fs.writeFileSync(debugPath, text, 'utf-8');
+    const debugPath = path.join(getLionClawPath(), 'data', 'last-compaction-response-subscription.txt');
+    fs.mkdirSync(path.dirname(debugPath), { recursive: true });
+    fs.writeFileSync(debugPath, r.text, 'utf-8');
     logger.error(
-      { parseError: (parseError as Error).message, debugPath, first200: text.substring(0, 200) },
-      'JSON parse failed on Ollama compaction response',
+      {
+        parseError: (parseError as Error).message,
+        debugPath,
+        runtime: selection.runtime,
+        provider: selection.provider,
+        model: selection.model,
+        first200: r.text.substring(0, 200),
+      },
+      'JSON parse failed on subscription compaction response',
     );
     throw parseError;
   }

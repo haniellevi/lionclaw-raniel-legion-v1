@@ -441,7 +441,13 @@ describe('bootstrap.ensureSession', () => {
     // Prompt enviado contem instrucao explicita de PT-BR.
     expect(fake.startInitialRun).toHaveBeenCalledTimes(1);
     const promptArg = fake.startInitialRun.mock.calls[0]![0].prompt as string;
-    expect(fs.readFileSync(PROMPT_PATH, 'utf8')).toBe(promptArg);
+    // (W3.4) O prompt ENTREGUE = rotulo de origem na 1a linha + conteudo do
+    // arquivo da fase 4 (que fica INTOCADO: composicao do rotulo so em memoria).
+    const fileText = fs.readFileSync(PROMPT_PATH, 'utf8');
+    expect(promptArg).toBe(
+      `[Briefing automatico do LionClaw - pipeline Demo project]\n${fileText}`,
+    );
+    expect(fileText).not.toContain('[Briefing automatico do LionClaw');
     expect(mockSavePipelineMessage).not.toHaveBeenCalled();
     expect(promptArg).toMatch(/portugues brasileiro/i);
     expect(promptArg).toMatch(/high-fidelity/i);
@@ -507,7 +513,10 @@ describe('bootstrap.ensureSession', () => {
     if ('error' in res) throw new Error('expected ok');
 
     const promptArg = fake.startInitialRun.mock.calls[0]![0].prompt as string;
-    expect(promptArg).toBe(customPrompt);
+    // (W3.4) Rotulo de origem na 1a linha; o corpo e o prompt pre-gerado verbatim.
+    expect(promptArg).toBe(
+      `[Briefing automatico do LionClaw - pipeline Demo project]\n${customPrompt}`,
+    );
     expect(promptArg).not.toContain('- US-01: billing automatico');
   });
 
@@ -560,7 +569,10 @@ describe('bootstrap.ensureSession', () => {
     if ('error' in res) throw new Error('expected ok');
 
     const promptArg = fake.startInitialRun.mock.calls[0]![0].prompt as string;
-    expect(promptArg).toBe(customPrompt);
+    // (W3.4) Rotulo de origem na 1a linha (project.name = 'LionCron'); corpo verbatim.
+    expect(promptArg).toBe(
+      `[Briefing automatico do LionClaw - pipeline LionCron]\n${customPrompt}`,
+    );
     expect(promptArg).toContain('Blueprint obrigatorio de produto: LionCron');
     expect(promptArg).toContain('Vocabulário obrigatorio de UI');
     expect(promptArg).toContain('GitHub PAT');
@@ -629,5 +641,97 @@ describe('bootstrap.ensureSession', () => {
     expect(res.webUrl).toMatch(
       /http:\/\/127\.0\.0\.1:5175\/projects\/lionclaw-[a-z0-9-]+\?host=lionclaw&locale=pt-BR/,
     );
+  });
+
+  // ---- A1: driverBriefing REVERTIDO. O prompt entregue e SO o fileText (com
+  //      o rotulo da fase) sem heading de orientacoes do orquestrador ----
+
+  it('A-AC1: prompt entregue NAO carrega heading de orientacoes do orquestrador (amarra revertida)', async () => {
+    const fake = makeFakeAdapter();
+    mockCreateAdapter.mockReturnValue(fake as never);
+    const fileBefore = fs.readFileSync(PROMPT_PATH, 'utf8');
+    buildMutableProject({ sessionConfig: sessionConfig() });
+
+    const res = await ensureSession('p_abc');
+    if ('error' in res) throw new Error('expected ok');
+
+    const delivered = fake.startInitialRun.mock.calls[0]![0].prompt as string;
+    // O prompt entregue e o fileText da fase 4 com o rotulo automatico, SEM
+    // qualquer composicao de briefing do orquestrador (composeWithDriverBriefing
+    // foi removido por A1).
+    expect(delivered).not.toContain('## Orientacoes do orquestrador');
+    expect(delivered).not.toContain('Orientacoes do orquestrador');
+    // O arquivo da fase 4 segue intocado.
+    expect(fs.readFileSync(PROMPT_PATH, 'utf8')).toBe(fileBefore);
+  });
+
+  it('A-AC1: re-ensureSession recompoe o MESMO texto (hash identico, ZERO reenvio)', async () => {
+    const fake = makeFakeAdapter();
+    mockCreateAdapter.mockReturnValue(fake as never);
+    buildMutableProject({ sessionConfig: sessionConfig() });
+
+    const res1 = await ensureSession('p_abc');
+    if ('error' in res1) throw new Error('expected ok');
+    expect(fake.startInitialRun).toHaveBeenCalledTimes(1);
+
+    const res2 = await ensureSession('p_abc');
+    if ('error' in res2) throw new Error('expected ok');
+    // Idempotencia: hash identico e nenhum reenvio (o prompt e estavel).
+    expect(res2.initialPromptHash).toBe(res1.initialPromptHash);
+    expect(fake.startInitialRun).toHaveBeenCalledTimes(1);
+  });
+
+  // ---- W3.4: rotulo de origem na primeira linha do briefing automatico ----
+
+  it('W3-AC5: a primeira linha do prompt entregue tem o rotulo [Briefing automatico do LionClaw - pipeline <nome>]', async () => {
+    const fake = makeFakeAdapter();
+    mockCreateAdapter.mockReturnValue(fake as never);
+    const fileBefore = fs.readFileSync(PROMPT_PATH, 'utf8');
+    buildMutableProject({ sessionConfig: sessionConfig() });
+
+    const res = await ensureSession('p_abc');
+    if ('error' in res) throw new Error('expected ok');
+
+    const delivered = fake.startInitialRun.mock.calls[0]![0].prompt as string;
+    const firstLine = delivered.split('\n')[0]!;
+    expect(firstLine).toBe('[Briefing automatico do LionClaw - pipeline Demo project]');
+    // Sem em-dash (convencao da casa): hifen simples no rotulo. O guard usa o
+    // escape Unicode (U+2014) em vez do caractere literal para o proprio teste
+    // nao introduzir um em-dash na fonte.
+    expect(firstLine).not.toContain('\u2014');
+    // O arquivo da fase 4 NAO ganha o rotulo (composicao so em memoria).
+    expect(fs.readFileSync(PROMPT_PATH, 'utf8')).toBe(fileBefore);
+    expect(fileBefore).not.toContain('[Briefing automatico do LionClaw');
+  });
+
+  it('W3-AC5: rotulo na 1a linha mesmo sem amarra de briefing (revert A1)', async () => {
+    const fake = makeFakeAdapter();
+    mockCreateAdapter.mockReturnValue(fake as never);
+    buildMutableProject({ sessionConfig: sessionConfig() });
+
+    const res = await ensureSession('p_abc');
+    if ('error' in res) throw new Error('expected ok');
+
+    const delivered = fake.startInitialRun.mock.calls[0]![0].prompt as string;
+    expect(delivered.split('\n')[0]).toBe(
+      '[Briefing automatico do LionClaw - pipeline Demo project]',
+    );
+    // A amarra do briefing do orquestrador foi removida: nenhum heading dele.
+    expect(delivered).not.toContain('## Orientacoes do orquestrador');
+  });
+
+  it('W3-AC5: rotulo e determinista -> re-ensureSession recompoe o MESMO texto (hash identico, zero reenvio)', async () => {
+    const fake = makeFakeAdapter();
+    mockCreateAdapter.mockReturnValue(fake as never);
+    buildMutableProject({ sessionConfig: sessionConfig() });
+
+    const res1 = await ensureSession('p_abc');
+    if ('error' in res1) throw new Error('expected ok');
+    expect(fake.startInitialRun).toHaveBeenCalledTimes(1);
+
+    const res2 = await ensureSession('p_abc');
+    if ('error' in res2) throw new Error('expected ok');
+    expect(res2.initialPromptHash).toBe(res1.initialPromptHash);
+    expect(fake.startInitialRun).toHaveBeenCalledTimes(1);
   });
 });

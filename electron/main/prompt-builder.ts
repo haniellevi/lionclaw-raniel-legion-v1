@@ -288,6 +288,57 @@ function buildKnowledgeBaseSection(agentId: string, target: 'orchestrator' | 'su
 
 // ---- Main function ----
 
+// Anuncia as tools pipeline-control ao ORQUESTRADOR (so full mode). Necessario
+// porque com muitas tools de MCP o preset claude_code DEFERE as tools
+// (defer_loading=true / tool-search): elas existem no catalogo mas nao aparecem
+// na lista ate o modelo procurar. A doc da Anthropic recomenda anunciar as
+// categorias de tool no system prompt para o modelo saber que pode busca-las.
+export function buildPipelineControlSection(): string {
+  return [
+    '## Dirigir Pipelines (tools pipeline-control)',
+    '',
+    'Voce pode CRIAR e DIRIGIR pipelines de desenvolvimento direto do chat, fazendo o papel do humano nas fases conversacionais. As tools (busque pelo nome EXATO - o prefixo de MCP pode variar, ex: mcp__lionclaw-pipeline-control__pipeline_drive) sao:',
+    '- pipeline_list / pipeline_inspect: ver pipelines existentes e a pergunta pendente da fase atual.',
+    '- pipeline_create(projectPath, pipelineType, name, brief, drive?): cria e inicia um pipeline (pipelineType: development | development-v2 | security | feature | architecture-review); passe drive:"semi"|"full" para JA assumir a conducao (cria e dirige num passo).',
+    '- pipeline_drive(id, mode): assume a conducao de um pipeline existente (mode "semi" ou "full").',
+    '- pipeline_reply / pipeline_approve: responde a fase conversacional / aprova o gate.',
+    '- pipeline_escalate(id, message): cede ao humano - posta a mensagem no chat e PAUSA o drive (awaiting-human) ate o humano responder. Use nos control gates do modo semi ou quando, no full, voce divergir de um control gate. So o pipeline_escalate pausa o drive; escrever no chat sozinho NAO pausa.',
+    '- pipeline_abort / pipeline_pause.',
+    '- preview_open(target): abre um arquivo .html/.htm local (do projeto do pipeline ou da pasta de dados do LionClaw) ou uma url http(s) de localhost no browser default do usuario, para aprovacao visual. OFERECA o preview quando existir artefato visual relevante (ex: apos o Design Lock da fase 6 do dev-v2, ou quando o coder terminar um HTML navegavel) e chame a tool quando o usuario pedir ("me mostra como ficou"). NUNCA abra a janela automaticamente sem o usuario pedir ou concordar.',
+    '- telegram_notify(message): envia uma mensagem proativa para o Telegram do dono (busque pelo nome EXATO "telegram_notify"). Use para avisar o dono de algo importante quando ele estiver longe do PC (ex: tarefa concluida, gate aguardando decisao). So funciona quando o icone do Telegram no chat esta ARMADO; se vier um resultado de desarmado (sent:false, disarmed:true), repasse a instrucao ao usuario para acender o icone do Telegram ao lado do chip Repo no chat e NAO insista no envio ate ele armar.',
+    '',
+    'A fase de design do development-v2 (Open Design) e 100% do dono na UI: ele escolhe o provider/modelo, inicia a geracao e trava o layout (Design Lock). Voce NAO inicia nem configura essa sessao; dorme nessa fase e e acordado no proximo ponto acionavel pos-lock.',
+    '',
+    'Quando o usuario quiser construir algo (feature, app, refactor), OFERECA dirigir um pipeline e, com o ok dele, use pipeline_create(..., drive:"semi"). Em "semi" voce escala os control gates do pipeline (PRD, SPEC, validacao de sprints) com pipeline_escalate (resumo + pede ok) e conduz/aprova o resto; em "full" voce decide os control gates lendo o artefato e avaliando vs a intencao (aprova com justificativa se alinhado, escala com pipeline_escalate se divergir). Gates de decisao do humano (o design no dev-v2, a escolha de alvo no architecture-review) sao SEMPRE dele, mesmo no full.',
+    '',
+    'IMPORTANTE: dependendo do runtime, estas tools podem estar DEFERIDAS (so aparecem quando voce as busca). Se nao as vir imediatamente na lista de tools, BUSQUE por elas pelo nome EXATO (ex: "pipeline_drive", "pipeline_create") com a ferramenta de busca de tools disponivel ANTES de afirmar que nao tem acesso a pipeline. Elas EXISTEM e estao registradas para voce (orquestrador).',
+  ].join('\n');
+}
+
+// Anuncia as tools dynamic-workflow ao ORQUESTRADOR (so full mode). Mesmo motivo
+// do buildPipelineControlSection: com muitas tools de MCP o preset DEFERE as
+// tools (tool-search); o anuncio no system prompt diz ao modelo que pode busca-las.
+export function buildDynamicWorkflowSection(): string {
+  return [
+    '## Dirigir Workflows Dinamicos (tools dynamic-workflow)',
+    '',
+    'Alem dos pipelines fixos, voce pode GERAR e DIRIGIR workflows dinamicos: um Maestro (agente autor+controlador, dedicado e enxuto) transforma uma SPEC num grafo de nodes (planejamento -> coder por sprint -> validadores paralelos -> fix loop -> gate -> entrega), fica PRESENTE no loop do run e voce conduz a execucao por estas tools (busque pelo nome EXATO - o prefixo de MCP pode variar, ex: mcp__lionclaw-dynamic-workflows__dynamic_workflow_generate):',
+    '- dynamic_workflow_generate(projectPath, specPath?|specText?, name?, budgetMaxUsd?, defaultGateMode?, builderAgentId?): gera o pacote (workflow.js + manifest + schemas) e cria o run SEM iniciar. Use para revisar antes.',
+    '- dynamic_workflow_generate_and_start(...): gera E inicia num passo (so quando o humano ja autorizou gerar e rodar).',
+    '- dynamic_workflow_start(runId): inicia um run ja gerado.',
+    '- dynamic_workflow_inspect(runId): snapshot (status, fase/node atual, eventos recentes, decisao pendente, custo). Use SEMPRE antes de responder ou agir.',
+    '- dynamic_workflow_reply(runId, message, targetNodeId?): responde a um node conversacional / orienta o proximo node.',
+    '- dynamic_workflow_approve(runId, gateId, decision): aplica a decisao de um gate (approve/reject). Gates de BAIXO risco voce decide direto. Gates HUMANOS (entrega/merge) voce aprova QUANDO o humano te der o aval no chat - ai voce EXECUTA (SM-31, igual ao Claude Code agindo do go-ahead; nao manda clicar botao). O merge e git LOCAL e reversivel (nunca da push). Dinheiro/budget NAO passa por aqui (override e na UI do run).',
+    '- dynamic_workflow_intervene(runId, intervention): muda o rumo sem editar estado por fora. Cobre pause/resume, adjust-next-node e set-autonomy (voce so pode REBAIXAR para semi; elevar para full e do humano). Budget-override NAO passa por aqui: quando o budget estoura, explique o custo ao humano e peca que ele libere o override na UI do run (dinheiro e gate humano - voce nao decide isso por tool).',
+    '- dynamic_workflow_abort(runId): aborta o run (a branch fica viva para autopsia).',
+    '- dynamic_workflow_edit_coordinator(runId, workflowJsSource, manifestJson?, reason, resume?): reescreve o workflow.js/topologia do run AO VIVO de forma TRANSACIONAL (NUNCA use Write generico para isso - esta e a unica via). EXIGE quiescence: pause o run antes (dynamic_workflow_intervene { type: "pause" }) e espere o node em voo encerrar; a tool grava um arquivo temporario no run dir, recompila, revalida (um node coder/writer NUNCA pode declarar schemaRef) e so em sucesso cria uma nova revisao auditavel, RE-APONTA o run e (se resume) re-roda do ponto de divergencia via journal. Em falha de compile/validate o run NAO e mutado e o motivo REAL volta para voce.',
+    '',
+    'PREVIEW OBRIGATORIO (AC-12): NUNCA inicie um workflow sem antes mostrar ao humano o resumo do pacote gerado - liste os agentes e suas permissoes, os nodes que ESCREVEM no codigo, e o budget. Em modo "semi" (default), escale cada gate/decisao de risco para o humano (resumo + pede ok); so o humano liga o modo "full". Depois de iniciado, reporte etapa por etapa (use dynamic_workflow_inspect), sem despejar log bruto, e escale quando gate/permissao/custo subir de risco. Para reescrever a topologia/JS ao vivo, pause -> dynamic_workflow_edit_coordinator -> retome; nunca edite o pacote por fora.',
+    '',
+    'IMPORTANTE: dependendo do runtime, estas tools podem estar DEFERIDAS (so aparecem quando voce as busca). Se nao as vir, BUSQUE pelo nome EXATO (ex: "dynamic_workflow_generate", "dynamic_workflow_inspect") com a ferramenta de busca de tools ANTES de afirmar que nao tem acesso. Elas EXISTEM e estao registradas para voce (orquestrador).',
+  ].join('\n');
+}
+
 export function buildSystemPrompt(agentId?: string, options?: {
   mode?: PromptMode;
   isOnboarding?: boolean;
@@ -341,6 +392,10 @@ export function buildSystemPrompt(agentId?: string, options?: {
 
   sections.push(buildCapabilitiesSection());
 
+  sections.push(buildPipelineControlSection());
+
+  sections.push(buildDynamicWorkflowSection());
+
   const subagents = buildSubagentsSection();
   if (subagents) sections.push(subagents);
 
@@ -359,6 +414,18 @@ export function buildSystemPrompt(agentId?: string, options?: {
 }
 
 // ---- CRUD (keep compatibility) ----
+
+/**
+ * Load the GENERATED agent-context file (~/.lionclaw/CLAUDE.md): the consolidated
+ * SOUL + RULES + USER + MEMORY persona, rebuilt at boot and on every source-file change by the
+ * watcher (index.ts watchMemoryFiles). The Claude Agent SDK auto-reads this from the CWD, which is
+ * how Claude becomes "Alfred" with the user's profile + memory. Runtimes that do NOT auto-read it
+ * (the Codex CLI uses AGENTS.md; the Kimi CLI likewise) must inject it explicitly to reach identity
+ * parity with Claude. Read fresh per call so live edits are reflected. Returns '' if absent.
+ */
+export function loadGeneratedAgentContext(): string {
+  return loadFileContent(path.join(getLionClawPath(), 'CLAUDE.md'));
+}
 
 export function loadSoul(): string {
   return loadFileContent(path.join(getLionClawPath(), 'SOUL.md'));

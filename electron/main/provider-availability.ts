@@ -38,9 +38,12 @@
 import { getSetting } from './db';
 import { getSecret } from './secrets-vault';
 import { isCodexAvailable } from './codex-bridge';
+import { createCodexDriver } from './codex-runtime/factory';
+import { toFactorySettings } from './codex-runtime/official-config';
 import { createLogger } from './logger';
 import { CLAUDE_MODELS } from '../../src/constants/claude-models';
 import { CODEX_MODELS } from '../../src/constants/codex-models';
+import { KIMI_MODELS } from '../../src/constants/kimi-models';
 import { CLAUDE_COMPAT_PRESETS } from '../../src/constants/claude-compat-presets';
 import { OPENAI_COMPATIBLE_PRESETS } from '../../src/constants/openai-compatible-presets';
 import { VERTEX_MODEL_CATALOG } from '../../src/constants/vertex-gemini-models';
@@ -440,6 +443,98 @@ async function checkCodexSdk(): Promise<ProviderStatus> {
   }
 }
 
+// SPEC-011 §5: Codex OFFICIAL driver health probe, ALONGSIDE the existing checkCodexSdk() bridge
+// probe (both coexist so the panel shows bridge health AND official-driver health). Routes through
+// the CodexDriverFactory so the reported reason reflects the ACTIVE driver/implementation. With the
+// flag OFF (default) the factory resolves the legacy bridge and this reports the same CLI health,
+// labeled implementation:'legacy-bridge'.
+async function checkCodexOfficial(): Promise<ProviderStatus> {
+  try {
+    const availability = await createCodexDriver(toFactorySettings()).isAvailable();
+    if (!availability.installed) {
+      return {
+        runtime: 'codex-sdk',
+        provider: 'codex-official',
+        connected: false,
+        reason: `Codex official driver (${availability.implementation}): CLI binary not found.`,
+      };
+    }
+    if (!availability.authenticated) {
+      return {
+        runtime: 'codex-sdk',
+        provider: 'codex-official',
+        connected: false,
+        reason: `Codex official driver (${availability.implementation}): installed but not authenticated (run \`codex login\`).`,
+      };
+    }
+    return {
+      runtime: 'codex-sdk',
+      provider: 'codex-official',
+      connected: true,
+      models: CODEX_MODELS.map(m => ({ id: m.slug, displayName: m.label })),
+    };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      runtime: 'codex-sdk',
+      provider: 'codex-official',
+      connected: false,
+      reason: `Codex official availability check failed: ${message}`,
+    };
+  }
+}
+
+// SPEC-011 §5 / §6.5 / §10: Kimi CLI-native availability probe.
+//
+// Mirrors checkCodexOfficial(): routes through the real isKimiAvailable()
+// (binary resolution + isLoggedIn subscription detection) so the External
+// Providers panel AND the orchestrator picker reflect live state. Kimi is FULL
+// SUBSCRIPTION: connected iff the kimi binary is installed AND the user is
+// authenticated via subscription /login. The models list is what lets
+// OrchestratorSelector expose the Kimi model picker once connected.
+//
+// The probe is loaded lazily so the kimi-agent-sdk is not pulled eagerly into the
+// module graph when the user never selects Kimi.
+async function checkKimiSdk(): Promise<ProviderStatus> {
+  try {
+    const { isKimiAvailable } = await import('./agent-runtime/kimi-availability');
+    const availability = await isKimiAvailable();
+    if (!availability.installed) {
+      return {
+        runtime: 'kimi-sdk',
+        provider: 'kimi',
+        connected: false,
+        reason: 'Kimi CLI nao encontrado.',
+      };
+    }
+    if (!availability.authenticated && availability.authMode === 'none') {
+      return {
+        runtime: 'kimi-sdk',
+        provider: 'kimi',
+        connected: false,
+        reason:
+          'Kimi instalado mas nao autenticado (faca login no CLI por assinatura).',
+      };
+    }
+    // authMode 'subscription' (logged in) counts as connected: Kimi is full
+    // subscription and the runtime can service requests via the /login session.
+    return {
+      runtime: 'kimi-sdk',
+      provider: 'kimi',
+      connected: true,
+      models: KIMI_MODELS.map(m => ({ id: m.slug, displayName: m.label })),
+    };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      runtime: 'kimi-sdk',
+      provider: 'kimi',
+      connected: false,
+      reason: `Kimi availability check failed: ${message}`,
+    };
+  }
+}
+
 async function checkLionOllama(): Promise<ProviderStatus> {
   const baseRaw = getSetting('orchestrator_ollama_base_url');
   if (!baseRaw) {
@@ -612,6 +707,8 @@ export async function checkProvider(
   if (runtime === 'claude-sdk' && provider === 'anthropic') return checkClaudeSdkAnthropic();
   if (runtime === 'claude-compat-sdk') return checkClaudeCompatPreset(provider);
   if (runtime === 'codex-sdk' && provider === 'codex') return checkCodexSdk();
+  if (runtime === 'codex-sdk' && provider === 'codex-official') return checkCodexOfficial();
+  if (runtime === 'kimi-sdk' && provider === 'kimi') return checkKimiSdk();
   if (runtime === 'lion-sdk' && provider === 'ollama') return checkLionOllama();
   if (runtime === 'lion-sdk' && provider === 'lmstudio') return checkLionLmStudio();
   if (runtime === 'lion-sdk' && provider === 'openai-compatible') return checkLionOpenAiCompatible();
@@ -660,6 +757,13 @@ export async function listProviderStatuses(): Promise<ProviderStatus[]> {
       checkProvider('lion-sdk',          'lmstudio'),
       checkProvider('lion-sdk',          'openai-compatible'),
       checkProvider('lion-sdk',          'vertex-ai'),
+      // SPEC-011 §10: appended to the tail so the kimi entry lands in
+      // results.slice(1) and preserves the results[0] claude-sdk-first ordering
+      // the spread below depends on.
+      checkProvider('kimi-sdk',          'kimi'),
+      // SPEC-011 §5: Codex official-driver health probe, ALONGSIDE the codex (bridge) entry above.
+      // Also appended to the tail so it lands in results.slice(1).
+      checkProvider('codex-sdk',         'codex-official'),
     ]);
     return [results[0], ...compatResults, ...results.slice(1)];
   })();

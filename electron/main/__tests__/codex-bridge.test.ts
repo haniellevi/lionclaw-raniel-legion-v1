@@ -124,7 +124,12 @@ import {
 
 /** Wait until at least N children have been spawned */
 async function waitForSpawn(n: number): Promise<void> {
-  await vi.waitFor(() => spawnedChildren.length >= n, { timeout: 3000 });
+  // vi.waitUntil (e nao vi.waitFor): waitFor resolve em qualquer retorno sem
+  // throw, mesmo `false`. Antes do drain do B4 o spawn ja tinha acontecido
+  // por ordenacao de microtasks quando o helper rodava; com o drain o spawn
+  // e legitimamente assincrono (pos-exit do child anterior) e o helper
+  // precisa REALMENTE esperar a condicao.
+  await vi.waitUntil(() => spawnedChildren.length >= n, { timeout: 3000 });
 }
 
 /** Complete the initialize handshake for a child */
@@ -142,7 +147,8 @@ function completeHandshake(child: FakeChild): void {
 
 /** Wait until the child stdin has at least one tools/call message */
 async function waitForToolsCall(child: FakeChild): Promise<void> {
-  await vi.waitFor(() => {
+  // vi.waitUntil pelo mesmo motivo do waitForSpawn acima (espera real).
+  await vi.waitUntil(() => {
     const lines = child.stdin.parsedLines();
     return lines.some((l) => l['method'] === 'tools/call');
   }, { timeout: 3000 });
@@ -297,11 +303,16 @@ describe('codex-bridge', () => {
     expect(onText).toHaveBeenNthCalledWith(2, ' World');
     expect(onText).toHaveBeenNthCalledWith(3, '!');
 
-    expect(onToolUse).toHaveBeenCalledWith('Bash');
-    expect(onToolUseComplete).toHaveBeenCalledWith('Bash', expect.objectContaining({
-      command: 'echo hello',
-      exitCode: 0,
-    }));
+    // SPEC K2 v2 (S4): callbacks agora carregam meta (callId/kind) — aditivo.
+    expect(onToolUse).toHaveBeenCalledWith('Bash', { callId: 'cmd_1', kind: 'bash' });
+    expect(onToolUseComplete).toHaveBeenCalledWith(
+      'Bash',
+      expect.objectContaining({
+        command: 'echo hello',
+        exitCode: 0,
+      }),
+      { callId: 'cmd_1' },
+    );
   });
 
   // ---------------------------------------------------------------------------
@@ -365,8 +376,8 @@ describe('codex-bridge', () => {
 
     await responsePromise;
 
-    expect(onToolUse).toHaveBeenCalledWith('mcp:google-calendar.list_events');
-    expect(onToolUseComplete).toHaveBeenCalledWith('mcp:google-calendar.list_events', {});
+    expect(onToolUse).toHaveBeenCalledWith('mcp:google-calendar.list_events', { callId: 'mcp_1', kind: 'mcp' });
+    expect(onToolUseComplete).toHaveBeenCalledWith('mcp:google-calendar.list_events', {}, { callId: 'mcp_1' });
   });
 
   it('mcp tool events: forwards text result payload for artifact detection', async () => {
@@ -402,7 +413,7 @@ describe('codex-bridge', () => {
 
     await responsePromise;
 
-    expect(onToolUseComplete).toHaveBeenCalledWith('mcp:nano-banana.generate_image', resultText);
+    expect(onToolUseComplete).toHaveBeenCalledWith('mcp:nano-banana.generate_image', resultText, { callId: 'mcp_artifact' });
   });
 
   it('mcp tool events: normalizes prefixed mcp tool names', async () => {
@@ -426,7 +437,7 @@ describe('codex-bridge', () => {
 
     await responsePromise;
 
-    expect(onToolUse).toHaveBeenCalledWith('mcp:google-gmail.search_messages');
+    expect(onToolUse).toHaveBeenCalledWith('mcp:google-gmail.search_messages', { callId: 'mcp_2', kind: 'mcp' });
   });
 
   it('mcp tool events: infers server from unique local registry entry', async () => {
@@ -451,7 +462,7 @@ describe('codex-bridge', () => {
 
     await responsePromise;
 
-    expect(onToolUse).toHaveBeenCalledWith('mcp:graph-search.graph_stats');
+    expect(onToolUse).toHaveBeenCalledWith('mcp:graph-search.graph_stats', { callId: 'mcp_3', kind: 'mcp' });
   });
 
   it('image generation events: forwards inline base64 image result', async () => {
@@ -483,14 +494,18 @@ describe('codex-bridge', () => {
 
     await responsePromise;
 
-    expect(onToolUse).toHaveBeenCalledWith('ImageGeneration');
-    expect(onToolUseComplete).toHaveBeenCalledWith('ImageGeneration', expect.objectContaining({
-      type: 'image_generation_result',
-      imageBase64,
-      mimeType: 'image/png',
-      prompt: 'Codex feliz',
-      toolName: 'codex.image_generation',
-    }));
+    expect(onToolUse).toHaveBeenCalledWith('ImageGeneration', { callId: 'ig_1', kind: 'image' });
+    expect(onToolUseComplete).toHaveBeenCalledWith(
+      'ImageGeneration',
+      expect.objectContaining({
+        type: 'image_generation_result',
+        imageBase64,
+        mimeType: 'image/png',
+        prompt: 'Codex feliz',
+        toolName: 'codex.image_generation',
+      }),
+      { callId: 'ig_1' },
+    );
   });
 
   // ---------------------------------------------------------------------------
@@ -804,6 +819,12 @@ describe('codex-bridge', () => {
       ownerKind: 'pipeline',
     });
     const secondResponse = second.send('second phase', {});
+
+    // B4 (drain do killSlot): o slot so aceita novo spawn apos o exit REAL do
+    // child anterior. Emitimos o exit do processo antigo pra liberar o dreno;
+    // a intencao original do teste (exit stale ignorado apos o slot reusado) e
+    // preservada re-emitindo um exit ATRASADO depois do novo spawn, abaixo.
+    oldChild.die(null);
 
     await waitForSpawn(2);
     const newChild = spawnedChildren[1];

@@ -55,6 +55,24 @@ export interface BootstrapResult {
   bootstrappedAt: string;
 }
 
+/** Uniao completa do retorno de `open-design:ensure-session`. */
+export type OpenDesignEnsureResult = BootstrapResult | { error: string };
+
+/**
+ * (A2-bis / A3) Retorno do canal `open-design:get-start-status`. O renderer
+ * (Phase4Container) usa estes dois booleanos para decidir entre auto-iniciar a
+ * fase OD e mostrar o CTA "Iniciar sessao de design". Os dois vem dos PREDICADOS
+ * CANONICOS do main (single source of truth): driveEngaged = isDriveEngaged
+ * (db.ts: driver === 'orchestrator' && status !== 'stopped'); startPending =
+ * isDriveStartPending (drive engajado E o GO ainda nao dado). NAO recomputar
+ * driveEngaged no renderer a partir do drive-store (divergiria do predicado
+ * canonico).
+ */
+export interface OpenDesignStartStatus {
+  driveEngaged: boolean;
+  startPending: boolean;
+}
+
 export type OpenDesignBootstrapStage =
   | 'run-dir'
   | 'design-briefing'

@@ -19,11 +19,12 @@ import {
   BookOpen,
   Clock,
   GitBranch,
+  Workflow,
+  FolderGit2,
 } from 'lucide-react';
 import { useAppStore, type Page } from '@/stores/app-store';
 import { useChatStore } from '@/stores/chat-store';
 import { useAuthStore } from '@/stores/auth-store';
-import { PipelinesActiveSidebar } from './PipelinesActiveSidebar';
 import { BootInstallIndicator } from './BootInstallIndicator';
 
 function useSchedulerBadge() {
@@ -67,6 +68,8 @@ const navItems: NavItem[] = [
   { id: 'channels', label: 'Canais', icon: <Radio size={20} /> },
   { id: 'knowledge', label: 'Conhecimento', icon: <BookOpen size={20} /> },
   { id: 'pipeline', label: 'Pipeline', icon: <GitBranch size={20} /> },
+  { id: 'dynamic-workflow', label: 'Workflows Dinamicos', icon: <Workflow size={20} /> },
+  { id: 'repositories', label: 'Repositorios', icon: <FolderGit2 size={20} /> },
   { id: 'memory', label: 'Cerebro', icon: <Brain size={20} /> },
   { id: 'logs', label: 'Logs', icon: <ScrollText size={20} /> },
   { id: 'usage', label: 'Codeburn', icon: <Flame size={20} /> },
@@ -81,7 +84,6 @@ export function Sidebar() {
   const schedulerBadge = useSchedulerBadge();
   const tasksBadge = useTasksBadge();
   const [appVersionLabel, setAppVersionLabel] = useState('');
-
   const computedNavItems = navItems;
 
   const showSessions = currentPage === 'chat' && !sidebarCollapsed;
@@ -191,6 +193,9 @@ export function Sidebar() {
           );
         })}
       </nav>
+
+      {/* Pipelines ativos: movido para o painel de Atividade do chat
+          (ActivityPanel), a pedido do dono — a sidebar nao mostra mais o bloco. */}
 
       {/* Session list when on chat page */}
       {showSessions && sessions.length > 0 && (
@@ -306,9 +311,6 @@ export function Sidebar() {
           </div>
         </div>
       )}
-
-      {/* Active pipelines summary */}
-      {!sidebarCollapsed && <PipelinesActiveSidebar />}
 
       {/* Spacer when no sessions shown */}
       {!showSessions && <div className="flex-1" />}

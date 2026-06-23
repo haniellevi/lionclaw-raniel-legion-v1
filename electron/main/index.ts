@@ -18,6 +18,14 @@ import { startKnowledgeBridge, stopKnowledgeBridge } from './knowledge-ipc-bridg
 import { registerExternalProviderVaultEntries } from './vault-registry';
 import { HarnessEngine } from './harness-engine';
 import { PipelineEngine } from './pipeline-engine';
+import { registerPipelineEngineRef } from './pipeline-engine-ref';
+import { initPipelineDriveCoordinator } from './pipeline-drive-coordinator';
+import { startPipelineControlPhaseCache } from './pipeline-control-core';
+// (SPEC-010 10.3/AC-25) wire do boot recovery do dynamic-workflow. Garante o
+// runner construido e recupera runs interrompidos (running -> interrupted) apos
+// crash. Chamado UMA vez no boot, apos registerIPCHandlers, em try/catch proprio
+// (falha NUNCA derruba o boot). Espelha o padrao startActiveMCPServers.
+import { recoverWorkflowRunsOnBoot } from './dynamic-workflows/workflow-control-core';
 import { startIngestQueueWatcher, stopIngestQueueWatcher } from './graph-ingest';
 import { formatAppVersionLabel, getAppVersion } from './app-version';
 import { getOpenDesignConfig } from './open-design/config';
@@ -773,12 +781,32 @@ function ensureBuiltinMCPServers(): void {
     }
   }
 
-  // SPEC-001 §11.6 helper MCPs (visible only to Codex SDK + Lion SDK surfaces).
+  // SPEC-001 §11.6 helper MCPs. Default visibleTo 'codex-lion-only' (Codex SDK +
+  // Lion SDK surfaces); lionclaw-pipeline-control e a excecao visibleTo 'all'
+  // (seam unico de pipeline-control para todos os runtimes, I6).
   // Dist layout differs from the standard built-ins: dist/<id>/src/index.js.
-  const helperServers = [
+  const helperServers: Array<{ id: string; name: string; visibleTo?: 'all' | 'codex-lion-only' }> = [
     { id: 'lionclaw-agents', name: 'LionClaw Agents' },
     { id: 'lionclaw-skills', name: 'LionClaw Skills' },
     { id: 'lionclaw-user-question', name: 'LionClaw User Question' },
+    // tools pipeline_* do drive do orquestrador. visibleTo 'all': o tool-search do
+    // Claude SO indexa MCP de SUBPROCESS (nao in-process via createSdkMcpServer),
+    // entao este subprocess e o seam UNICO de pipeline para TODOS os runtimes
+    // (Claude/Compat/Codex/Lion) - findavel via tool-search/MCP em todos. Gate de
+    // WRITE/caller no dispatch (jsonrpc-methods.ts) protege contra subagentes.
+    { id: 'lionclaw-pipeline-control', name: 'LionClaw Pipeline Control', visibleTo: 'all' },
+    // (SPEC-010 14.1) tools dynamic_workflow_* do orquestrador. visibleTo 'all':
+    // subprocess e o seam UNICO de dynamic-workflow-control para TODOS os runtimes
+    // (Claude/Compat/Codex/Lion), findavel via tool-search/MCP. Gate de WRITE/caller
+    // no dispatch (jsonrpc-methods.ts) protege contra subagentes. Anuncio condicional
+    // ao modelo via buildDynamicWorkflowSection() (prompt-builder.ts).
+    { id: 'lionclaw-dynamic-workflows', name: 'LionClaw Dynamic Workflows', visibleTo: 'all' },
+    // (A2) tools repo_graph_* (reader-only) do repo mode do chat. visibleTo
+    // 'all' (F10): subprocess e o seam unico para todos os runtimes; o anuncio
+    // condicional ao modelo vem de buildRepoGraphSection()
+    // (prompt-builder-repo-graph.ts), SO com repo ativo + graph ready/stale.
+    // Escrita (build/update) NAO existe no dispatch agent-facing (5.2).
+    { id: 'repo-graph', name: 'Repo Graph', visibleTo: 'all' },
   ];
 
   for (const helper of helperServers) {
@@ -800,7 +828,7 @@ function ensureBuiltinMCPServers(): void {
         args: [serverPath],
         envKeys: [],
         isActive: true,
-        visibleTo: 'codex-lion-only',
+        visibleTo: helper.visibleTo ?? 'codex-lion-only',
       });
       logger.info({ id: helper.id, serverPath }, 'Helper MCP server updated');
     } else {
@@ -811,7 +839,7 @@ function ensureBuiltinMCPServers(): void {
         args: [serverPath],
         envKeys: [],
         isActive: true,
-        visibleTo: 'codex-lion-only',
+        visibleTo: helper.visibleTo ?? 'codex-lion-only',
       });
       logger.info({ id: helper.id, serverPath }, 'Helper MCP server registered');
     }
@@ -969,6 +997,41 @@ html,body,#root{width:100%;height:100%;overflow:hidden;background:#191919}
       }
     }
 
+    // Serve imagem local arbitraria referenciada pelo agente no chat:
+    //   lionclaw-asset://host/local-image/<absPath via encodeURIComponent>
+    // App single-user/single-machine: o agente ja tem acesso ao FS; aqui apenas
+    // exibimos uma imagem que ele gerou/referenciou, sem expor file:// (bloqueado
+    // pela CSP) nem descartar o caminho local. Escopo: apenas extensoes de imagem.
+    if (pathname.startsWith('/local-image/')) {
+      try {
+        const abs = path.resolve(decodeURIComponent(pathname.replace('/local-image/', '')));
+        const ext = path.extname(abs).toLowerCase();
+        const allowed = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.bmp', '.avif'];
+        if (!allowed.includes(ext)) {
+          return new Response('Tipo de arquivo nao permitido', { status: 403, headers: { 'Content-Type': 'text/plain' } });
+        }
+        if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+          return new Response('Imagem nao encontrada', { status: 404, headers: { 'Content-Type': 'text/plain' } });
+        }
+        return net.fetch(pathToFileURL(abs).href);
+      } catch (err) {
+        return new Response(`Erro ao servir imagem: ${(err as Error).message}`, { status: 500, headers: { 'Content-Type': 'text/plain' } });
+      }
+    }
+
+    // Serve a REMOTE image referenced by the agent in chat (image-gen MCPs like Higgsfield return
+    // https URLs). The chat img-src CSP blocks remote http(s), so the main process fetches the
+    // bytes here (no CSP) and serves them back via lionclaw-asset:. Single-user/single-machine: the
+    // agent already has network access, so proxying an image URL it produced adds no new capability.
+    //   lionclaw-asset://host/remote-image/<https URL via encodeURIComponent>
+    if (pathname.startsWith('/remote-image/')) {
+      const remoteUrl = decodeURIComponent(pathname.replace('/remote-image/', ''));
+      if (!/^https?:\/\//i.test(remoteUrl)) {
+        return new Response('URL remota invalida', { status: 400, headers: { 'Content-Type': 'text/plain' } });
+      }
+      return net.fetch(remoteUrl);
+    }
+
     // Serve static files from resources/ directory
     const candidates = [
       path.join(__dirname, '../../resources', pathname),
@@ -1017,8 +1080,34 @@ html,body,#root{width:100%;height:100%;overflow:hidden;background:#191919}
   // 2. Register all IPC handlers
   harnessEngine = new HarnessEngine(() => mainWindow);
   pipelineEngine = new PipelineEngine(() => mainWindow, harnessEngine);
+  // SPEC pipe-control S4: expoe o MESMO getter do engine para as tools
+  // pipeline-control (in-process MCP do orquestrador, sem ctx).
+  registerPipelineEngineRef(() => pipelineEngine);
+  // SPEC pipe-control S6: coordenador de drive (event-driven). Assina o
+  // pipeline-event-bus, espelha config.drive em RAM e roda o recovery de boot
+  // (drives 'driving' -> 'awaiting-human', NAO retoma sozinho; AC-20). ADITIVO:
+  // so escuta o bus e chama metodos publicos do PipelineEngine.
+  initPipelineDriveCoordinator(getMainWindow);
+  // (F4 - SPEC estrada-fixes) cache de pipeline:phase-changed das tools
+  // pipeline_*: o estado awaiting-dev-confirmation (gate pre-codigo) so transita
+  // no bus; pipelineApproveCore consulta este cache para mapear o approve em
+  // confirmStartDevelopment. Assinado AQUI (antes de qualquer pipeline rodar),
+  // mesmo padrao do coordinator.
+  startPipelineControlPhaseCache();
   registerIPCHandlers(getMainWindow, () => harnessEngine, () => pipelineEngine);
   logger.info('IPC handlers registered');
+
+  // 2.4 (SPEC-010 10.3/AC-25) Boot recovery do dynamic-workflow: garante o runner
+  //     construido com deps reais e recupera runs que ficaram `running` apos um
+  //     crash (running -> interrupted; aguardam Retomar - nenhuma morte silenciosa,
+  //     13.8). try/catch proprio: falha de recovery NUNCA derruba o boot (mesmo
+  //     padrao de startActiveMCPServers). Unico ponto de chamada do recovery.
+  try {
+    const { recovered } = await recoverWorkflowRunsOnBoot();
+    logger.info({ recovered }, 'Dynamic workflow boot recovery complete');
+  } catch (error) {
+    logger.error({ error }, 'Dynamic workflow boot recovery failed (boot continues)');
+  }
 
   // 2.5 Ensure built-in MCP servers exist
   ensureBuiltinMCPServers();
@@ -1171,6 +1260,10 @@ app.on('before-quit', async (e) => {
   try {
     const { stopAll } = await import('./open-design/manager');
     await stopAll();
+  } catch { /* ignore */ }
+  try {
+    const { getKimiBridgeRegistry } = await import('./kimi-acp/mcp-bridge-registry');
+    await getKimiBridgeRegistry().stopAll();
   } catch { /* ignore */ }
   logger.info('Cleanup complete, quitting');
   app.exit(0);

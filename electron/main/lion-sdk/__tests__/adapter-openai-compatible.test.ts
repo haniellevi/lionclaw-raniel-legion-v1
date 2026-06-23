@@ -232,7 +232,7 @@ describe('OpenAI-compatible adapter', () => {
           type: 'function',
           function: {
             name: 'mcp_call',
-            arguments: { server_id: 'memory-search', tool: 'memory_search', args: { query: 'breno' } },
+            arguments: { server_id: 'memory-search', tool: 'memory_search', args: { query: 'projeto' } },
           },
         }],
       },
@@ -261,7 +261,7 @@ describe('OpenAI-compatible adapter', () => {
           arguments: JSON.stringify({
             server_id: 'memory-search',
             tool: 'memory_search',
-            args: { query: 'breno' },
+            args: { query: 'projeto' },
           }),
         },
       }],

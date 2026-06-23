@@ -8,6 +8,11 @@ const logger = createLogger('cartesia');
 export const DEFAULT_CARTESIA_MODEL = 'sonic-3';
 export const DEFAULT_CARTESIA_VOICE_ID = '694f9389-aac1-45b6-b726-9d9369183238';
 export const DEFAULT_CARTESIA_SPEED = 1.15;
+// Idioma de SINTESE da Cartesia. Segue a VOZ escolhida (persistido junto do
+// voice_id na selecao); fallback 'pt' (assistente fala PT-BR + voz default e PT).
+// Antes era HARDCODED 'pt' aqui, o que fazia uma voz inglesa pronunciar PT e sair
+// com sotaque estranho - a escolha da voz nao mudava o idioma.
+export const DEFAULT_CARTESIA_LANGUAGE = 'pt';
 export const CARTESIA_VERSION = '2026-03-01';
 
 export type VoiceLiveProvider = 'elevenlabs' | 'cartesia';
@@ -43,6 +48,17 @@ function getCartesiaSpeed(): number {
   const speed = Number.parseFloat(getSetting('cartesia_speed') || String(DEFAULT_CARTESIA_SPEED));
   if (!Number.isFinite(speed)) return DEFAULT_CARTESIA_SPEED;
   return Math.min(1.5, Math.max(0.6, speed));
+}
+
+/**
+ * Idioma de sintese: explicito (preview da voz) > idioma salvo da voz selecionada
+ * (`cartesia_voice_language`) > 'pt'. Casar o idioma com a voz evita o sotaque
+ * estranho de uma voz nativa de um idioma falando outro.
+ */
+function getCartesiaLanguage(explicitLanguage?: string): string {
+  const explicit = typeof explicitLanguage === 'string' ? explicitLanguage.trim() : '';
+  const configured = (getSetting('cartesia_voice_language') || '').trim();
+  return explicit || configured || DEFAULT_CARTESIA_LANGUAGE;
 }
 
 async function getCartesiaApiKey(): Promise<string> {
@@ -118,6 +134,7 @@ export async function listCartesiaVoices(options?: {
 export async function generateCartesiaSpeech(
   text: string,
   voiceId?: string,
+  language?: string,
 ): Promise<{ base64: string; format: 'mp3' }> {
   const apiKey = await getCartesiaApiKey();
   const selectedVoice = getCartesiaVoiceId(voiceId);
@@ -132,7 +149,7 @@ export async function generateCartesiaSpeech(
     body: JSON.stringify({
       model_id: getCartesiaModel(),
       transcript: text,
-      language: 'pt',
+      language: getCartesiaLanguage(language),
       voice: {
         mode: 'id',
         id: selectedVoice,

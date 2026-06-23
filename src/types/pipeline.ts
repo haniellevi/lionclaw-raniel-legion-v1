@@ -167,7 +167,7 @@ export const DEVELOPMENT_V2_RESETABLE_PHASES_AFTER_LOCK = new Set([7, 8, 9, 10, 
 /**
  * Returns the phase definitions array for the given project.
  */
-function getPhasesForProject(project: { pipelineType?: string }): readonly PhaseDefinition[] {
+export function getPhasesForProject(project: { pipelineType?: string }): readonly PhaseDefinition[] {
   if (project.pipelineType === 'security') return SECURITY_PIPELINE_PHASES;
   if (project.pipelineType === 'feature') return FEATURE_PIPELINE_PHASES;
   if (project.pipelineType === 'architecture-review') return ARCHITECTURE_REVIEW_PIPELINE_PHASES;
@@ -202,6 +202,184 @@ export function isCoderPhaseForProject(pipelineType: string | undefined, phase: 
 /** True se `phase` e a fase do Evaluator (harness-evaluator) do pipelineType. */
 export function isEvaluatorPhaseForProject(pipelineType: string | undefined, phase: number | null): boolean {
   return phase !== null && phase === getPhaseNumberForAgent(pipelineType, 'harness-evaluator');
+}
+
+// ---------------------------------------------------------------------------
+// Pure phase-set derivations (SPEC v3 §4.1, Sprint 1).
+//
+// Single source of truth: the 5 *_PIPELINE_PHASES arrays above. These pure
+// helpers replace the ~14 hardcoded Sets re-coded by hand in the engine. They
+// are renderer-safe (no electron/main imports). Adding a pipeline = one entry
+// in PIPELINE_TYPES + the array; nothing here needs editing.
+//
+// Invariants honored:
+//  - INV-8: THREE conversation-over-auto overrides (dev-9, feature-9,
+//    dev-v2-12). Those phases are type:'auto' yet accept manual messages, so a
+//    naive `!auto` derivation would WRONGLY drop them and break sendMessage +
+//    the feature spec-review (R-1).
+//  - INV-9: dev-v2 resetable is the lock-dependent Set, NOT the .resetable flag.
+//  - M-3 / RK-19: cross-type helpers. FLAT variants (deletes, metrics) union
+//    all loop phases; the PER-ROLE variant (coder/evaluator model fallback)
+//    keeps coder ({10,13,16}) and evaluator ({11,14,17}) separate — using the
+//    flat there would let the coder pick the evaluator's row and vice-versa.
+//  - The "history" tail (LOOP_HISTORY_BY_TYPE) preserves legacy phase_number
+//    values (13/14) that pre-date pipeline-type-aware persistence.
+// ---------------------------------------------------------------------------
+
+/** All known pipeline types, used to build cross-type unions. */
+const PIPELINE_TYPES: PipelineType[] = [
+  'development',
+  'development-v2',
+  'security',
+  'feature',
+  'architecture-review',
+];
+
+/**
+ * Conversation-over-auto overrides per pipeline type (INV-8 / R-1). These phase
+ * numbers are `type:'auto'` in the canonical array but the engine treats them as
+ * conversational (they accept a manual user message before auto-advancing).
+ * Derived empty for types without an override.
+ */
+const CONVERSATION_OVER_AUTO_OVERRIDES: Partial<Record<PipelineType, number[]>> = {
+  development: [9],
+  feature: [9],
+  'development-v2': [12],
+};
+
+/**
+ * Historical loop phase_numbers per type, layered ON TOP of the canonical loop
+ * phases. These are legacy values written before pipeline-type-aware
+ * persistence (HarnessEngine hardcoded Coder=13 / Evaluator=14). Preserved so a
+ * history read of an old project still finds its sprint messages. Mirrors the
+ * `[...,13,14]` tails in db.ts:getSprintMessagePhaseNumbersForProject.
+ *
+ * NOTE: development / feature have an EMPTY history because 13/14 ARE their
+ * canonical loop phases — no extra legacy numbers exist for them.
+ */
+export const LOOP_HISTORY_BY_TYPE: Record<PipelineType, number[]> = {
+  development: [],
+  feature: [],
+  security: [13, 14],
+  'architecture-review': [13, 14],
+  'development-v2': [13, 14],
+};
+
+/** Auto-advance phases for a pipeline type (derived from `.type === 'auto'`). */
+export function autoPhasesOf(type: string | undefined): Set<number> {
+  return new Set(
+    getPhasesForProject({ pipelineType: type })
+      .filter((p) => p.type === 'auto')
+      .map((p) => p.number),
+  );
+}
+
+/** Loop phases (Coder/Evaluator) for a pipeline type (derived from `.type === 'loop'`). */
+export function loopPhasesOf(type: string | undefined): Set<number> {
+  return new Set(
+    getPhasesForProject({ pipelineType: type })
+      .filter((p) => p.type === 'loop')
+      .map((p) => p.number),
+  );
+}
+
+/**
+ * Conversation phases for a pipeline type. A phase is conversational when it is
+ * neither auto nor loop, PLUS the explicit conversation-over-auto overrides
+ * (INV-8). `conversationPhasesOf('feature').has(9)` MUST be true (R-1).
+ */
+export function conversationPhasesOf(type: string | undefined): Set<number> {
+  const phases = getPhasesForProject({ pipelineType: type });
+  const auto = autoPhasesOf(type);
+  const loop = loopPhasesOf(type);
+  const result = new Set<number>(
+    phases.filter((p) => !auto.has(p.number) && !loop.has(p.number)).map((p) => p.number),
+  );
+  const overrides = CONVERSATION_OVER_AUTO_OVERRIDES[type as PipelineType] ?? [];
+  for (const n of overrides) result.add(n);
+  return result;
+}
+
+/**
+ * Resetable phases for a pipeline type. For development-v2 this is the
+ * lock-dependent Set (INV-9), NOT the `.resetable` flag: before the Design Lock,
+ * phases 1-5 are resetable; after, phases 7-15 (protecting the approved design).
+ * For the other four types it derives from `.resetable`.
+ */
+export function resetablePhasesOf(type: string | undefined, locked?: boolean): Set<number> {
+  if (type === 'development-v2') {
+    return locked === true
+      ? new Set(DEVELOPMENT_V2_RESETABLE_PHASES_AFTER_LOCK)
+      : new Set(DEVELOPMENT_V2_RESETABLE_PHASES_BEFORE_LOCK);
+  }
+  return new Set(
+    getPhasesForProject({ pipelineType: type })
+      .filter((p) => p.resetable)
+      .map((p) => p.number),
+  );
+}
+
+/** Highest phase number for a pipeline type. Replaces the magic `: 14` fallback (INV-11). */
+export function maxPhaseOf(type: string | undefined): number {
+  return getPhasesForProject({ pipelineType: type }).reduce((max, p) => Math.max(max, p.number), 0);
+}
+
+/**
+ * Resolve the phase number of an agentId within a pipeline type. Alias of
+ * `getPhaseNumberForAgent` with a clearer name for the registry call sites.
+ */
+export function phaseOfAgent(type: string | undefined, agentId: string): number | undefined {
+  return getPhaseNumberForAgent(type, agentId);
+}
+
+/**
+ * FLAT union of the canonical loop phases across ALL pipeline types. For the
+ * cross-type sites that aggregate every loop phase regardless of type (M-3).
+ */
+export function allLoopPhases(): Set<number> {
+  const result = new Set<number>();
+  for (const type of PIPELINE_TYPES) {
+    for (const n of loopPhasesOf(type)) result.add(n);
+  }
+  return result;
+}
+
+/**
+ * FLAT union of canonical loop phases ∪ historical loop phases across ALL
+ * types (M-3). Used by the cross-type sites without a pipelineType column:
+ * the sprint-reset deletes and getPipelineMetrics. Equals {10,11,13,14,16,17}.
+ */
+export function allLoopPhasesWithHistory(): Set<number> {
+  const result = allLoopPhases();
+  for (const type of PIPELINE_TYPES) {
+    for (const n of LOOP_HISTORY_BY_TYPE[type]) result.add(n);
+  }
+  return result;
+}
+
+/**
+ * PER-ROLE union of loop phases ∪ history across ALL types (M-3 / RK-19). The
+ * role is derived from POSITION in the array: the 1st loop phase of each type is
+ * the Coder, the 2nd is the Evaluator. Used by the model-fallback site, which
+ * separates coder from evaluator with `LIMIT 1` — the flat helper would mix the
+ * roles (coder = {10,13,16}, evaluator = {11,14,17}).
+ */
+export function allLoopPhasesByRoleWithHistory(role: 'coder' | 'evaluator'): Set<number> {
+  const roleIndex = role === 'coder' ? 0 : 1;
+  const result = new Set<number>();
+  for (const type of PIPELINE_TYPES) {
+    const loops = [...loopPhasesOf(type)].sort((a, b) => a - b);
+    const phase = loops[roleIndex];
+    if (phase !== undefined) result.add(phase);
+  }
+  // Layer the historical numbers for this role. LOOP_HISTORY_BY_TYPE keeps the
+  // legacy [coderHistory, evaluatorHistory] order (= [13, 14]) per type.
+  for (const type of PIPELINE_TYPES) {
+    const history = LOOP_HISTORY_BY_TYPE[type];
+    const histPhase = history[roleIndex];
+    if (histPhase !== undefined) result.add(histPhase);
+  }
+  return result;
 }
 
 // ---- Development V2 Sprint Metadata ----
@@ -583,7 +761,7 @@ export interface PipelineAuditAgentProgressEvent {
   findingsCount?: number;
   model?: string | null;
   agentName?: string;
-  runtime?: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | null;
+  runtime?: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | 'kimi' | null;
 }
 
 // ---- Audit Agent State (multi-panel security audit) ----
@@ -593,7 +771,7 @@ export interface AuditAgentState {
   slug: string;
   name: string;
   model: string | null;
-  runtime?: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | null;
+  runtime?: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | 'kimi' | null;
   status: 'queued' | 'running' | 'completed' | 'failed';
   streamContent: string;
   toolCalls: Array<{ tool: string; input: unknown }>;

@@ -4,8 +4,12 @@ export * from './pipeline';
 // ---- Open Design types ----
 export * from './open-design';
 
+// ---- Dynamic Workflow types (SPEC-010) ----
+export * from './dynamic-workflow';
+
 // Imports tipados pra usar dentro deste arquivo (ex: window.lionclaw.pipeline API).
 // `export *` apenas re-expoe; nao introduz binding local.
+import type { DynamicWorkflowAPI } from './dynamic-workflow';
 import type {
   PipelineProject,
   PipelineMessage,
@@ -58,6 +62,8 @@ export interface MessageMetadata {
   askQuestions?: AskQuestion[];
   askAnswers?: Record<string, string | string[]>;
   artifacts?: ArtifactData[];
+  /** K1 chat-push: origem da mensagem empurrada pelo drive do orquestrador. */
+  source?: 'pipeline-drive';
 }
 
 export interface ToolCallSummary {
@@ -81,6 +87,126 @@ export interface ChatSession {
   updatedAt: string;
 }
 
+// SPEC K2 (barra lateral de atividade do orquestrador). Prefixo `Live` para nao
+// colidir com o "Activity Board" do scheduler.
+// SPEC-010 (S16): 'workflow' ADITIVO ao union (13.3.3/AC-18: o bloco do Dynamic
+// Workflow Pipe na activity bar do orquestrador). Nenhum kind existente muda;
+// PipelineType e demais unions permanecem intocados.
+export type LiveActivityKind = 'subagent' | 'tool' | 'pipeline' | 'workflow'; // 'pipeline' reservado p/ v2
+export type LiveActivityPhase = 'start' | 'update' | 'end';
+export type LiveActivityStatus = 'running' | 'done' | 'error' | 'stopped';
+
+/** Evento de atividade ao vivo (wire), emitido no canal chat:stream como StreamChunk.activity. */
+export interface LiveActivityEvent {
+  /** id estavel. subagente: tool_use_id. tool: id gerado no emit (ver SPEC 5.2c). */
+  id: string;
+  /** id da atividade pai, para arvore (tool de um subagente). best-effort. */
+  parentId?: string;
+  kind: LiveActivityKind;
+  phase: LiveActivityPhase;
+  label: string; // nome do agente, nome da tool, etc.
+  status?: LiveActivityStatus;
+  agentId?: string | null;
+  model?: string;
+  toolName?: string;
+  tokens?: { input: number; output: number; cacheRead?: number; cacheCreation?: number };
+  costUsd?: number;
+  durationMs?: number;
+  summary?: string;
+  startedAt?: string; // ISO, gerado no main
+  endedAt?: string;
+  // ---- v2 (aditivo, todos opcionais) ----
+  /** bloco/turno a que pertence (derivado do DB no backend). */
+  turnIndex?: number;
+  /** subagente: a TAREFA; tool: detalhe curto. */
+  description?: string;
+  /** file_path (Read/Edit/Write/MultiEdit). */
+  file?: string;
+  /** Bash command. */
+  command?: string;
+  /** paths alterados (codex patch / edit). */
+  filesChanged?: string[];
+  /** a tool modificou arquivo? */
+  changed?: boolean;
+  /** exit code do Bash. */
+  exitCode?: number;
+  /** subagente: nº de tools que ele usou. */
+  toolUses?: number;
+  // ---- I2 (drive-ux): clique do bloco de fase navega ----
+  /** projeto do pipeline dirigido. SEMPRE setado quando kind === 'pipeline'. */
+  projectId?: string;
+}
+
+/** Estado da atividade no renderer (derivado do stream via upsert por id). */
+export interface LiveActivity {
+  id: string;
+  parentId?: string;
+  kind: LiveActivityKind;
+  label: string;
+  status: LiveActivityStatus;
+  agentId?: string | null;
+  toolName?: string;
+  tokens?: LiveActivityEvent['tokens'];
+  costUsd?: number;
+  durationMs?: number;
+  summary?: string;
+  startedAt?: string;
+  endedAt?: string;
+  // ---- v2 (aditivo, todos opcionais) ----
+  turnIndex?: number;
+  description?: string;
+  file?: string;
+  command?: string;
+  filesChanged?: string[];
+  changed?: boolean;
+  exitCode?: number;
+  toolUses?: number;
+  // ---- I2 (drive-ux): clique do bloco de fase navega ----
+  /** projeto do pipeline dirigido. SEMPRE setado quando kind === 'pipeline'. */
+  projectId?: string;
+}
+
+/**
+ * Bloco de atividade agrupado por turno (renderer). Arvore achatada de
+ * subagentes + tools (por parentId), com totais do turno. v2.
+ */
+export interface ActivityTurnBlock {
+  turnIndex: number;
+  sessionId: string;
+  /** ex.: primeira linha do user message do turno. */
+  title?: string;
+  /** arvore achatada (subagentes + tools), por parentId. */
+  items: LiveActivity[];
+  startedAt: string;
+  endedAt?: string;
+  totals: { tokens: number; costUsd: number; subagents: number; tools: number };
+  status: 'running' | 'done' | 'error' | 'stopped';
+}
+
+/**
+ * (A2) Payload do chunk `repo_graph` (SPEC spec-chat-repo-codegraph.md, secao
+ * 8). Politica anti-ruido: 1 chunk por chamada de tool USADA (com metrica),
+ * runtime-limited 1x/turno, progresso de build throttled (source 'build',
+ * UI-only — Z3: NUNCA persiste em repo_graph_turn_usage).
+ */
+export interface RepoGraphChunkPayload {
+  sessionId: string;
+  /** OPCIONAL (Z3): undefined em chunks source 'build' emitidos fora de turno. */
+  turnIndex?: number;
+  repositoryId: string;
+  /** Status do graph do repo no momento do evento (badge 12.1). */
+  status: import('./repo-graph').LocalRepositoryStatus;
+  used: boolean;
+  source: import('./repo-graph').RepoGraphUsageSource;
+  runtime?: string | null;
+  toolName?: string;
+  reason?: string;
+  resultCount?: number;
+  bytesReturned?: number;
+  durationMs?: number;
+  buildProgress?: string;
+}
+
 export interface StreamChunk {
   type:
     | 'text'
@@ -97,7 +223,11 @@ export interface StreamChunk {
     | 'artifact'
     | 'context_usage'
     | 'compacting'
-    | 'dreaming_status';
+    | 'dreaming_status'
+    | 'activity'
+    | 'assistant_pushed'
+    | 'drive_paused'
+    | 'repo_graph';
   sessionId?: string;
   content?: string;
   tool?: string;
@@ -126,6 +256,14 @@ export interface StreamChunk {
   /** Number of messages still queued after this one. Present on 'done' chunks when the
    *  message queue has pending messages, so the renderer can keep isStreaming=true. */
   queueRemaining?: number;
+  /** SPEC K2: evento de atividade ao vivo (subagente / tool). */
+  activity?: LiveActivityEvent;
+  /** K1 chat-push (orchestrator pipeline drive): mensagem completa de assistant empurrada
+   *  fora de um stream em curso. Presente apenas em chunks `type:'assistant_pushed'`. */
+  message?: ChatMessage;
+  /** (A2) uso do repo-graph no turno (badge "usado no turno"). Presente apenas
+   *  em chunks `type:'repo_graph'` (SPEC spec-chat-repo-codegraph.md, secao 8). */
+  repoGraph?: RepoGraphChunkPayload;
 }
 
 export interface ArtifactData {
@@ -251,7 +389,7 @@ export interface AgentConfig {
   thinkingBudget?: number;
   maxTurns?: number;
   skills: string[];
-  runtime: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp';
+  runtime: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | 'kimi';
   localConfig?: {
     provider: LocalLLMProvider;
     baseUrl: string;
@@ -485,6 +623,7 @@ export interface TelegramSaveConfig {
   allowedUserId: number;
   allowedUserName: string;
   notifyOnSchedulerTasks: boolean;
+  notifyOnDriveHandoff: boolean;
 }
 
 // ---- Audit ----
@@ -531,7 +670,11 @@ export type OrchestratorRuntime =
   | 'claude-sdk'
   | 'claude-compat-sdk'
   | 'codex-sdk'
-  | 'lion-sdk';
+  | 'lion-sdk'
+  // SPEC-011 §5: Kimi CLI-native orchestrator runtime (subscription auth via CLI).
+  // Reached ONLY by explicit selection; kimi-* model ids stay on lion-sdk (the
+  // frozen HTTP preset).
+  | 'kimi-sdk';
 
 export type OrchestratorProvider =
   // Claude SDK
@@ -541,6 +684,11 @@ export type OrchestratorProvider =
   | 'minimax'
   // Codex SDK
   | 'codex'
+  // Codex official driver health probe (SPEC-011 §5). Additive availability-reporting label only;
+  // NOT a selectable runtime - the public Codex runtime stays 'codex' / 'codex-sdk'.
+  | 'codex-official'
+  // Kimi CLI (subscription)
+  | 'kimi'
   // Lion-SDK (non-Anthropic-compat providers)
   | 'ollama'
   | 'lmstudio'
@@ -654,6 +802,7 @@ export interface AppSettings {
   voiceId?: string;
   voiceLiveProvider?: 'elevenlabs' | 'cartesia';
   cartesiaVoiceId?: string;
+  cartesiaVoiceLanguage?: string;
   cartesiaModel?: string;
   cartesiaSpeed?: number;
   voiceTranscriptionModel: VoiceTranscriptionModel;
@@ -667,6 +816,15 @@ export interface AppSettings {
   dreamingTurnBasedEnabled?: boolean;
   dreamingTurnBasedInterval?: number;
   dreamingTurnBasedModel?: string;
+
+  // SPEC-011 §10 / SPEC-009 §5.3 - Codex official dual-path flags (default OFF).
+  // Additive optional fields only; the flag-off / keys-absent path is byte-identical
+  // to today (legacy bridge stays 100% in control). No existing field changes type.
+  codexOfficialEnabled?: boolean;          // default false
+  codexOfficialDriver?: string;            // 'official-app-server' | 'official-sdk-ts'
+  codexOfficialSurfaces?: string;          // CSV of enabled surfaces
+  codexOfficialFallbackToBridge?: boolean; // default true
+  codexOfficialCanaryPercent?: number;     // default 0
 }
 
 export interface SettingsUpdateResult {
@@ -933,6 +1091,12 @@ export interface LionClawAPI {
       inputTokens: number;
       outputTokens: number;
     } | null>;
+    // Handoff (D1): garante uma sessao concreta do orquestrador ANTES do
+    // attach/send. Canal aditivo `chat:ensure-session`; nunca devolve telegram/
+    // scheduler (D5). Retorna { error } no catch (sem throw).
+    ensureSession: (
+      preferredSessionId?: string,
+    ) => Promise<{ sessionId: string } | { error: string }>;
     compactSession: () => Promise<{
       success: boolean;
       newSessionId?: string;
@@ -945,6 +1109,11 @@ export interface LionClawAPI {
       reason?: string;
     }>;
     onSessionsUpdated: (cb: () => void) => () => void;
+    onCompactionActive: (cb: (payload: { isActive: boolean; modelLabel?: string; source?: 'lionclaw' }) => void) => () => void;
+  };
+  activity: {
+    /** Activity Log v2 (SPEC K2): blocos por turno da sessao, para hidratar o painel no load/switch. */
+    getBlocks: (sessionId: string) => Promise<ActivityTurnBlock[]>;
   };
   agents: {
     list: () => Promise<AgentConfig[]>;
@@ -1051,6 +1220,8 @@ export interface LionClawAPI {
     getEnabled: () => Promise<string[]>;
     getBypass: () => Promise<boolean>;
     setBypass: (enabled: boolean) => Promise<boolean>;
+    getTelegramArmed: () => Promise<boolean>;
+    setTelegramArmed: (enabled: boolean) => Promise<boolean>;
   };
   settings: {
     get: () => Promise<AppSettings>;
@@ -1254,6 +1425,7 @@ export interface LionClawAPI {
     speakCartesia: (
       text: string,
       voiceId?: string,
+      language?: string,
     ) => Promise<{ base64: string; format: 'mp3' }>;
     readAudioFile: (path: string) => Promise<string>;
     listVoices: () => Promise<
@@ -1561,7 +1733,7 @@ export interface LionClawAPI {
             costUsd: number;
             durationMs: number;
             model: string | null;
-            runtime: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | null;
+            runtime: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | 'kimi' | null;
             startedAt?: string | null;
             completedAt?: string | null;
             filesAnalyzed: number;
@@ -1615,6 +1787,14 @@ export interface LionClawAPI {
     ) => () => void;
     onNotesUpdated: (
       cb: (event: PipelineNotesUpdatedEvent) => void,
+    ) => () => void;
+    /**
+     * (I1 - SPEC drive-ux-pack) Canal NOVO 'pipeline:messages-updated':
+     * mensagens persistidas da fase mudaram (ex: reply do drive); o store
+     * re-busca o historico da fase via loadPhaseHistory.
+     */
+    onMessagesUpdated: (
+      cb: (data: { projectId: string; phase: number }) => void,
     ) => () => void;
     onSprintComplete: (
       cb: (event: PipelineSprintCompleteEvent) => void,
@@ -1735,6 +1915,33 @@ export interface LionClawAPI {
       projectId: string,
     ) => Promise<{ ok: true } | { ok: false; message: string }>;
   };
+  /**
+   * Driver do orquestrador (SPEC orchestrator-pipeline-control, S8). Observa e
+   * opera o drive de um pipeline: badge "dirigindo", Assumir, autonomia (semi/
+   * full), Retomar. O coordenador (main) emite `drive:state-changed` sempre que o
+   * DriveState muda; o store leve do renderer faz upsert por projectId.
+   */
+  drive: {
+    getState: (projectId: string) => Promise<DriveState | null>;
+    start: (
+      projectId: string,
+      mode: 'semi' | 'full',
+    ) => Promise<{ ok: true; drive: DriveState } | { error: string }>;
+    assumir: (
+      projectId: string,
+    ) => Promise<{ ok: true; drive: DriveState } | { error: string }>;
+    stop: (projectId: string) => Promise<{ ok: true } | { error: string }>;
+    resume: (
+      projectId: string,
+    ) => Promise<{ ok: true; drive: DriveState } | { error: string }>;
+    setMode: (
+      projectId: string,
+      mode: 'semi' | 'full',
+    ) => Promise<{ ok: true; drive: DriveState } | { error: string }>;
+    onStateChanged: (
+      cb: (payload: { projectId: string; drive: DriveState | null }) => void,
+    ) => () => void;
+  };
   dialog: {
     openFile: (
       filters?: Array<{ name: string; extensions: string[] }>,
@@ -1765,6 +1972,35 @@ export interface LionClawAPI {
     onWindowsPrepSkipped: (
       handler: (payload: CodexWindowsPrepSkipped) => void,
     ) => () => void;
+  };
+  // SPEC-011 §10 / §6.4: runtime Kimi nativo. Espelha o shape de codex, com o
+  // campo extra `authMode` (assinatura via /login). Kimi e full assinatura: sem
+  // fallback de api-key.
+  kimi: {
+    status: () => Promise<{
+      installed: boolean;
+      version: string | null;
+      authenticated: boolean;
+      authMode: 'subscription' | 'none';
+    }>;
+    test: () => Promise<{ ok: boolean; message: string }>;
+    openLogin: () => Promise<{ ok: boolean; url?: string }>;
+    setBinaryPath: (path: string) => Promise<{ ok: boolean }>;
+  };
+  // runtime NATIVO Claude Code (diagnostico/config). authMode: OAuth de `claude login`
+  // (assinatura) OU ANTHROPIC_API_KEY (env/Vault). resolvedPath = o cli.js que o SDK usa
+  // (honra o path customizado quando configurado e existente).
+  claudeCli: {
+    status: () => Promise<{
+      installed: boolean;
+      version: string | null;
+      authenticated: boolean;
+      authMode: 'oauth' | 'api-key' | 'none';
+      resolvedPath: string;
+    }>;
+    test: () => Promise<{ ok: boolean; message: string }>;
+    openLogin: () => Promise<{ ok: boolean }>;
+    setBinaryPath: (path: string) => Promise<{ ok: boolean }>;
   };
   openDesign: {
     preflight: (
@@ -1851,7 +2087,11 @@ export interface LionClawAPI {
     ) => Promise<{ ok: true } | { error: string }>;
     ensureSession: (
       projectId: string,
-    ) => Promise<import('./open-design').BootstrapResult | { error: string }>;
+    ) => Promise<import('./open-design').OpenDesignEnsureResult>;
+    // (A2-bis) status de inicio da fase OD para o renderer decidir auto vs CTA.
+    getStartStatus: (
+      projectId: string,
+    ) => Promise<import('./open-design').OpenDesignStartStatus>;
   };
   pricing: {
     calculate: (input: {
@@ -1865,23 +2105,36 @@ export interface LionClawAPI {
       cacheCreationTokens?: number;
     }) => Promise<{ costUsd: number | null }>;
   };
+  /**
+   * SPEC-010 Dynamic Workflow Pipe (secao 14): superficie completa do dominio
+   * (23 invokes `dynamic-workflow:*` + onEvent do broadcast
+   * `dynamic-workflow:stream`; P0-RECOVERY adicionou `delete` e `get-messages`).
+   * As assinaturas vivem em DynamicWorkflowAPI (src/types/dynamic-workflow.ts),
+   * fonte unica para preload e store.
+   */
+  dynamicWorkflow: DynamicWorkflowAPI;
 }
 
 // ---- pipeline IPC return types — sincronizar com handlers em ipc-handlers.ts ----
 
 /**
  * Retorno de `pipeline:get-conversation-phases`. Cada chave mapeia para um
- * `pipelineType` do engine (campo `pipelineType` em `PipelineProject`):
- * - `security`     → SECURITY_CONVERSATION_PHASES (engine)
- * - `dev`          → DEV_CONVERSATION_PHASES (engine, tambem aplicado a feature)
- * - `architecture` → ARCHITECTURE_CONVERSATION_PHASES (engine, pipeline-type 'architecture-review')
+ * `pipelineType` e e derivada de `conversationPhasesOf(type)` (fonte unica em
+ * src/types/pipeline.ts):
+ * - `security`     → conversationPhasesOf('security')
+ * - `dev`          → conversationPhasesOf('development')
+ * - `feature`      → conversationPhasesOf('feature') (== dev via override feature-9, R-1)
+ * - `architecture` → conversationPhasesOf('architecture-review')
+ * - `developmentV2`→ conversationPhasesOf('development-v2')
  *
- * Note: `feature` nao tem entrada propria — o engine usa DEV_CONVERSATION_PHASES
- * pra ambos. Fica explicito aqui pra evitar surpresa em call sites futuros.
+ * Sprint 5 (SPEC v3 §4.4 / INV-21): `feature` ganhou entrada propria e explicita
+ * (antes herdava `dev`). O canal segue como passthrough de compat (R2); o
+ * pipeline-store nao o consome mais — deriva localmente de conversationPhasesOf.
  */
 export interface PipelineConversationPhases {
   security: number[];
   dev: number[];
+  feature: number[];
   architecture: number[];
   developmentV2: number[];
 }
@@ -2347,6 +2600,42 @@ export interface HarnessConfig {
    * `src/types/index.ts`.
    */
   openDesign?: import('./open-design').OpenDesignConfig;
+  /**
+   * Orchestrator pipeline-control drive state.
+   * SPEC orchestrator-pipeline-control secao 4.5. Persisted as part of
+   * config JSON without a dedicated DB column (R10-friendly). Modela QUEM
+   * dirige o pipeline (orquestrador vs humano) e o estado do drive.
+   */
+  drive?: DriveState;
+}
+
+/**
+ * DriveState (SPEC orchestrator-pipeline-control 4.5).
+ *
+ * Persistido em harness_projects.config.drive; coordena QUEM dirige o
+ * pipeline. Independente do lock de execucao (pipeline-shared/lock.ts), que
+ * so impede concorrencia de execucao no mesmo projeto.
+ *
+ * - driver: quem esta no volante (orquestrador ou humano).
+ * - status: estado do drive (dirigindo / esperando humano / parado).
+ * - handoff: tipo de cessao do volante (nenhuma / temporaria / permanente).
+ * - mode: autonomia (semi = gated em todo gate; full = auto nos gates baixos).
+ * - sessionId: sessao de chat que dirige (pra K1 chat-push).
+ * - requiresHumanPhases: fases que o orquestrador nao faz e cede ao humano.
+ * - startedAt: ISO do inicio do drive (B3.1). Campo ADITIVO, sem migration
+ *   (DriveState e JSON em config.drive). Setado ATOMICAMENTE so em
+ *   startDrive/resumeDrive; o renderer e READ-ONLY (deriva o elapsed do
+ *   BackgroundPipeIndicator). Drives pre-existentes sem o campo: indicador
+ *   mostra a fase sem relogio (graceful).
+ */
+export interface DriveState {
+  driver: 'orchestrator' | 'human';
+  status: 'driving' | 'awaiting-human' | 'stopped';
+  handoff: 'none' | 'temporary' | 'permanent';
+  mode: 'semi' | 'full';
+  sessionId?: string;
+  requiresHumanPhases: number[];
+  startedAt?: string;
 }
 
 export interface HarnessSprint {
@@ -2429,7 +2718,7 @@ export interface HarnessRound {
   /** How the cost was determined for this round. Null for rounds created before V44. */
   costSource?: CostSource | null;
   /** Runtime used to execute this round. Null for rounds created before V44. */
-  runtimeUsed?: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | null;
+  runtimeUsed?: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | 'kimi' | null;
   /** Provider slug used to execute this round. Null for rounds created before V44. */
   providerUsed?: string | null;
   /** Exact model slug executed in this round. Null for rounds created before V44. */

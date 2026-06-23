@@ -11,6 +11,7 @@ interface TelegramSetupProps {
     allowedUsers?: Array<{ userId: number; name: string }>;
     allowedUserIds?: number[];
     notifyOnSchedulerTasks?: boolean;
+    notifyOnDriveHandoff?: boolean;
   };
 }
 
@@ -37,6 +38,7 @@ export function TelegramSetup({ onClose, onSaved, existingConfig }: TelegramSetu
   const [userName, setUserName] = useState(existing.name);
   const [userId, setUserId] = useState(existing.userId);
   const [notifyTasks, setNotifyTasks] = useState(existingConfig?.notifyOnSchedulerTasks ?? true);
+  const [notifyDriveHandoff, setNotifyDriveHandoff] = useState(existingConfig?.notifyOnDriveHandoff ?? false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -73,6 +75,7 @@ export function TelegramSetup({ onClose, onSaved, existingConfig }: TelegramSetu
         allowedUserId: parseInt(userId, 10),
         allowedUserName: userName.trim(),
         notifyOnSchedulerTasks: notifyTasks,
+        notifyOnDriveHandoff: notifyDriveHandoff,
       });
 
       onSaved();
@@ -141,6 +144,16 @@ export function TelegramSetup({ onClose, onSaved, existingConfig }: TelegramSetu
               className="rounded border-zinc-600 bg-zinc-800 text-amber-500 focus:ring-amber-500/50"
             />
             <span className="text-sm text-zinc-300">Notificar tasks agendadas via Telegram</span>
+          </label>
+
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={notifyDriveHandoff}
+              onChange={(e) => setNotifyDriveHandoff(e.target.checked)}
+              className="rounded border-zinc-600 bg-zinc-800 text-amber-500 focus:ring-amber-500/50"
+            />
+            <span className="text-sm text-zinc-300">Avisar no Telegram quando o drive ceder a voce (aguardando humano)</span>
           </label>
 
           {error && (

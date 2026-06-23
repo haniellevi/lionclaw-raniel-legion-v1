@@ -10,6 +10,8 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../db', () => ({
   insertAuditEntry: vi.fn(),
+  // SPEC K2 v2 (S4): recordActivity persiste via upsertActivityLog (no-op aqui).
+  upsertActivityLog: vi.fn(),
 }));
 vi.mock('../../artifact-detector', () => ({
   captureToolUse: vi.fn(() => null),

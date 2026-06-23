@@ -19,10 +19,11 @@
 // `'tool_start'`.
 
 import crypto from "crypto";
-import type { CodexResponse, CodexStreamCallbacks } from "../codex-bridge";
+import type { CodexResponse, CodexStreamCallbacks, CodexToolUseMeta } from "../codex-bridge";
 import { captureToolResult, captureToolUse } from "../artifact-detector";
 import { insertAuditEntry } from "../db";
 import { createLogger } from "../logger";
+import { recordActivity, isWriteTool } from "../activity-log";
 import type { ArtifactData, AuditEntry, StreamChunk } from "../../../src/types";
 
 const logger = createLogger("codex-stream-translator");
@@ -37,6 +38,11 @@ export interface CodexStreamTranslatorOptions {
   onAuditEntry?: (entry: Omit<AuditEntry, "id" | "createdAt">) => void;
   /** Optional subagent label for the audit log (defaults to undefined). */
   subagent?: string;
+  /**
+   * SPEC K2 v2 (secao 5.5): turno (derivado do DB no backend) a que pertence a
+   * atividade. Carimbado no `recordActivity`. Default 0 quando nao resolvido.
+   */
+  turnIndex?: number;
 }
 
 export interface CodexStreamTranslator {
@@ -87,12 +93,16 @@ function artifactDedupKey(artifact: ArtifactData): string {
 export function createCodexStreamTranslator(
   opts: CodexStreamTranslatorOptions,
 ): CodexStreamTranslator {
-  const { sessionId, emit, onArtifact, onAuditEntry, subagent } = opts;
+  const { sessionId, emit, onArtifact, onAuditEntry, subagent, turnIndex = 0 } = opts;
   // Each begin/complete pair is matched by a synthetic toolUseId so the
   // artifact detector can dedupe internally. Codex bridge does not surface
   // a stable tool_use_id, so we mint one per tool start.
   let pendingToolUseId: string | null = null;
   const emittedArtifactKeys = new Set<string>();
+  // SPEC K2 v2 (secao 5.5): id ESTAVEL de atividade por tool. O bridge agora
+  // repassa o `call_id` em meta (correlaciona begin/end sob concorrencia). Sem
+  // callId, geramos um id sintetico no start e reusamos no end (fallback).
+  const activityIdByCallId = new Map<string, string>();
 
   function emitArtifactIfAny(artifact: ArtifactData | null): void {
     if (!artifact) return;
@@ -130,7 +140,7 @@ export function createCodexStreamTranslator(
         logger.debug({ err }, "audit insert for reasoning failed");
       }
     },
-    onToolUse: (name: string) => {
+    onToolUse: (name: string, meta?: CodexToolUseMeta) => {
       pendingToolUseId = crypto.randomUUID();
       try {
         const artifact = captureToolUse(pendingToolUseId, name, {});
@@ -149,8 +159,35 @@ export function createCodexStreamTranslator(
       } catch (err) {
         logger.debug({ err }, "audit insert for tool_call failed");
       }
+      // SPEC K2 v2 (secao 5.5): atividade da tool PROPRIA do codex (bash/edit/
+      // write/web/image). `mcp:*` (call_agent) ja coberto no v1 -> ignorar.
+      if (!name.startsWith("mcp:")) {
+        const callId = meta?.callId;
+        const activityId = callId
+          ? activityIdByCallId.get(callId) ??
+            (() => {
+              const id = pendingToolUseId ?? crypto.randomUUID();
+              activityIdByCallId.set(callId, id);
+              return id;
+            })()
+          : pendingToolUseId ?? crypto.randomUUID();
+        recordActivity(
+          sessionId,
+          turnIndex,
+          {
+            id: activityId,
+            kind: "tool",
+            phase: "start",
+            label: name,
+            status: "running",
+            toolName: name,
+            startedAt: new Date().toISOString(),
+          },
+          emit,
+        );
+      }
     },
-    onToolUseComplete: (name: string, result: unknown) => {
+    onToolUseComplete: (name: string, result: unknown, meta?: { callId?: string }) => {
       const artifactContent = stringifyResult(result);
       const resultString = stringifyResultForDisplay(result, artifactContent);
       try {
@@ -172,6 +209,57 @@ export function createCodexStreamTranslator(
         });
       } catch (err) {
         logger.debug({ err }, "audit insert for tool_result failed");
+      }
+      // SPEC K2 v2 (secao 5.5): fim da tool propria. Extrai do result:
+      // command/exitCode/durationMs (Bash), filesChanged/changed (Edit/Write),
+      // success -> status. `mcp:*` ignorado (call_agent ja coberto).
+      if (!name.startsWith("mcp:")) {
+        const callId = meta?.callId;
+        const activityId = callId
+          ? activityIdByCallId.get(callId) ?? crypto.randomUUID()
+          : crypto.randomUUID();
+        if (callId) activityIdByCallId.delete(callId);
+
+        const record = asRecord(result);
+        const command =
+          typeof record?.command === "string" ? record.command : undefined;
+        const exitCode =
+          typeof record?.exitCode === "number" ? record.exitCode : undefined;
+        const durationMs =
+          typeof record?.durationMs === "number" ? record.durationMs : undefined;
+        const filesChanged = Array.isArray(record?.filesChanged)
+          ? (record.filesChanged.filter((f) => typeof f === "string") as string[])
+          : undefined;
+        // `success` so vem no patch_apply_end; Bash/mcp/web nao trazem -> default ok.
+        const success = typeof record?.success === "boolean" ? record.success : true;
+        // TD-8: um Bash que falha (exitCode != 0) tambem e erro, alinhando ao
+        // claude (que deriva isError do tool_result). Sai com status 'error'.
+        const bashFailed = typeof exitCode === "number" && exitCode !== 0;
+        const isError = !success || bashFailed;
+        const write = isWriteTool(name);
+
+        recordActivity(
+          sessionId,
+          turnIndex,
+          {
+            id: activityId,
+            kind: "tool",
+            phase: "end",
+            label: name,
+            toolName: name,
+            status: isError ? "error" : "done",
+            command,
+            exitCode,
+            durationMs,
+            filesChanged: filesChanged && filesChanged.length > 0 ? filesChanged : undefined,
+            // CHANGED-PARITY: write sem erro -> changed:true; leitura (nao-write,
+            // sem erro) -> changed:false, para o badge "leu" aparecer aqui igual
+            // ao claude. Com erro -> undefined (nem leu nem alterou).
+            changed: isError ? undefined : write,
+            endedAt: new Date().toISOString(),
+          },
+          emit,
+        );
       }
     },
   };

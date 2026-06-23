@@ -16,10 +16,11 @@ import type {
   SecurityAgentStatusEvent,
   RepoManifest,
   PipelineType,
-  PipelineConversationPhases,
+  DriveState,
 } from '@/types';
 import type { AuditAgentState, AuditPanelSlots, PipelineAuditAgentProgressEvent } from '@/types/pipeline';
-import { isCoderPhaseForProject, isEvaluatorPhaseForProject } from '@/types/pipeline';
+import { isCoderPhaseForProject, isEvaluatorPhaseForProject, conversationPhasesOf } from '@/types/pipeline';
+import { useDriveStore } from './drive-store';
 
 // Estado plano permanece como ESPELHO do project ativo durante migração progressiva (Sprint A2-A3-A4).
 // setProjectState(activeProjectId, patch) também aplica ao state plano para manter consistência.
@@ -101,6 +102,13 @@ export interface PerProjectState {
   openDesignLockRejection: OpenDesignLockRejection | null;
   currentToolCalls: Array<{ tool: string; input: unknown }>;
   isStreaming: boolean;
+  /**
+   * I4 (drive-ux): epoch ms do inicio do turno de stream corrente da fase.
+   * Set na transicao isStreaming false->true; limpo no done/erro (decisao W4:
+   * sem congelar). Viver no store (por projeto) e o que faz o relogio do
+   * PipelineMetricsFooter sobreviver a navegacao (antes era ref local de mount).
+   */
+  streamTurnStartedAt: number | null;
   coderStream: Array<{ type: string; content?: string; tool?: string }>;
   evaluatorStream: Array<{ type: string; content?: string; tool?: string }>;
   currentRound: number;
@@ -122,6 +130,13 @@ export interface PerProjectState {
   auditPanelSlots: AuditPanelSlots;
   /** Set to true when the engine emits pipeline:stalled (agent stuck for 3min). */
   stalled: boolean;
+  /**
+   * (C-08) True quando o DRIVE deste projeto esta em awaiting-human (cedeu ao
+   * humano). Setado pelo listener drive:state-changed; faz o card "Pipelines
+   * ativos" mostrar "pausado, aguardando voce" em vez do spinner. Limpo quando o
+   * drive volta a driving (ou nao ha mais drive).
+   */
+  drivePaused: boolean;
 }
 
 // ---- Store state ----
@@ -153,6 +168,8 @@ interface PipelineState {
   streamContent: string;
   currentToolCalls: Array<{ tool: string; input: unknown }>;
   isStreaming: boolean;
+  // I4 (drive-ux): espelho plano do inicio do turno de stream (ver PerProjectState).
+  streamTurnStartedAt: number | null;
 
   // Split streams for coder/evaluator (phases 13/14)
   coderStream: Array<{ type: string; content?: string; tool?: string }>;
@@ -206,9 +223,6 @@ interface PipelineState {
   // Modelo atual do agente em execucao (atualizado via pipeline:phase-changed currentModel).
   // Espelha o campo plano de PerProjectState pra que a UI ativa exiba o badge sem refetch.
   currentModel: string | null;
-
-  // Conversation phases: populated on boot from pipeline:get-conversation-phases
-  conversationPhases: PipelineConversationPhases;
 
   // Cache for phase artifacts (markdown content or sprint data)
   artifactCache: Record<string, Record<number, ArtifactCacheEntry | undefined>>;
@@ -361,6 +375,14 @@ interface PipelineState {
   _appendAgentStream: (projectId: string, agent: string, entry: { type: string; content?: string; tool?: string }) => void;
   _handlePhaseChanged: (event: PipelinePhaseChangedEvent) => void;
   _handleProjectUpdated: (event: PipelineProjectUpdatedEvent) => void;
+  /**
+   * Refetch direcionado e debounced (~400ms por projectId) do
+   * metadata.securitySummary de um projeto security. Evita o badge stale
+   * durante o run sem chamar loadProjects nem clobberar status/currentPhase
+   * live que _handlePhaseChanged acabou de setar. No-op se o projeto sumiu
+   * ou nao e pipelineType === 'security'.
+   */
+  _refreshSecuritySummary: (projectId: string) => void;
   _handleNotesUpdated: (event: PipelineNotesUpdatedEvent) => void;
   _handleSprintComplete: (event: PipelineSprintCompleteEvent) => void;
   _handleSprintUpdated: (data: { sprintIndex: number; status: string; round: number }) => void;
@@ -391,6 +413,7 @@ const initialRuntimeState = {
   streamContent: '',
   currentToolCalls: [] as Array<{ tool: string; input: unknown }>,
   isStreaming: false,
+  streamTurnStartedAt: null as number | null,
   coderStream: [] as Array<{ type: string; content?: string; tool?: string }>,
   evaluatorStream: [] as Array<{ type: string; content?: string; tool?: string }>,
   currentRound: 0,
@@ -411,6 +434,7 @@ const initialRuntimeState = {
   auditAgents: new Map<string, AuditAgentState>(),
   auditPanelSlots: [null, null, null] as AuditPanelSlots,
   stalled: false,
+  drivePaused: false,
 };
 
 // ---- Slot rotation helper (multi-panel security audit) ----
@@ -434,6 +458,27 @@ function assignAgentToPanel(
 
 export { assignAgentToPanel };
 
+// ---- I4 (drive-ux): inicio do turno de stream ----
+
+// Calcula o streamTurnStartedAt ao setar isStreaming=true: na transicao
+// false->true marca Date.now(); se a fase ja esta em streaming, preserva o
+// valor do turno corrente (backfill com Date.now() apenas se estiver null por
+// estado stale). Funcao pura, exportada para teste unitario.
+export function nextStreamTurnStartedAt(
+  cur: Pick<PerProjectState, 'isStreaming' | 'streamTurnStartedAt'> | undefined,
+  now: number = Date.now(),
+): number {
+  return cur?.isStreaming ? (cur.streamTurnStartedAt ?? now) : now;
+}
+
+// ---- ITEM 3a (security badge staleness): debounce do refetch de securitySummary ----
+
+// Timers por projectId para coalescer bursts de phase-changed/project-updated
+// num unico refetch direcionado do metadata.securitySummary. Module-level (vive
+// fora do store) para sobreviver entre chamadas dos handlers sem virar estado.
+const SECURITY_SUMMARY_REFRESH_DEBOUNCE_MS = 400;
+const securitySummaryRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
 // ---- Store ----
 
 export const usePipelineStore = create<PipelineState>()(
@@ -445,12 +490,6 @@ export const usePipelineStore = create<PipelineState>()(
   _lastTouchedAt: new Map<string, number>(),
   artifactCache: {},
   sprintHistoryCache: {},
-  conversationPhases: {
-    security:      [4, 5, 7, 9],
-    dev:           [1, 3, 5, 6, 7, 8, 9, 10, 12],
-    architecture:  [2, 4, 6, 7, 9],
-    developmentV2: [1, 3, 5, 8, 9, 10, 11, 12, 13, 15],
-  },
   ...initialRuntimeState,
 
   // ---- Per-project state helpers (Sprint A2 infrastructure) ----
@@ -466,6 +505,7 @@ export const usePipelineStore = create<PipelineState>()(
     openDesignLockRejection: null,
     currentToolCalls: [],
     isStreaming: false,
+    streamTurnStartedAt: null,
     coderStream: [],
     evaluatorStream: [],
     currentRound: 0,
@@ -486,6 +526,7 @@ export const usePipelineStore = create<PipelineState>()(
     auditAgents: new Map<string, AuditAgentState>(),
     auditPanelSlots: [null, null, null] as AuditPanelSlots,
     stalled: false,
+    drivePaused: false,
   }),
 
   _setProjectState: (projectId: string, patch: Partial<PerProjectState>) => {
@@ -549,6 +590,7 @@ export const usePipelineStore = create<PipelineState>()(
       streamContent: entry.streamContent,
       currentToolCalls: entry.currentToolCalls,
       isStreaming: entry.isStreaming,
+      streamTurnStartedAt: entry.streamTurnStartedAt,
       coderStream: entry.coderStream,
       evaluatorStream: entry.evaluatorStream,
       currentRound: entry.currentRound,
@@ -587,6 +629,21 @@ export const usePipelineStore = create<PipelineState>()(
     try {
       const projects = await window.lionclaw.pipeline.listProjects();
       set({ projects });
+      // Hidratacao do card "Pipelines ativos" (barra de Atividade): apos reload
+      // do renderer (Vite/HMR) o Map projectStates volta VAZIO e o card sumia
+      // mesmo com pipeline rodando. Semeia currentPhase/phaseStatus a partir do
+      // status persistido, SOMENTE quando a entry nao tem estado vivo (nunca
+      // sobrescreve um streaming em andamento).
+      for (const p of projects) {
+        if (p.status !== 'running' && p.status !== 'paused') continue;
+        const cur = get().projectStates.get(p.id);
+        if (cur && (cur.isStreaming || cur.phaseStatus !== 'idle')) continue;
+        get()._setProjectState(p.id, {
+          currentPhase: p.currentPhase ?? cur?.currentPhase ?? null,
+          phaseStatus: p.status,
+          awaitingUser: p.awaitingUser ?? cur?.awaitingUser ?? false,
+        });
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       set({ error: message });
@@ -717,6 +774,10 @@ export const usePipelineStore = create<PipelineState>()(
         set({ error: result.error });
         return;
       }
+      // C-09: limpa tambem o drive-store (badge/relogio "dirigindo"). O IPC de
+      // delete ja emite drive:null, mas limpamos direto aqui para nao depender da
+      // ordem de chegada do evento. _apply(null) remove a chave do Map.
+      useDriveStore.getState()._apply(projectId, null);
       set((state) => {
         const newStates = new Map(state.projectStates);
         newStates.delete(projectId);
@@ -793,6 +854,8 @@ export const usePipelineStore = create<PipelineState>()(
               isStreaming: false,
               streamContent: '',
               currentToolCalls: [],
+              // I4: projeto nao esta mais rodando — marcador de turno stale limpo.
+              streamTurnStartedAt: null,
             }
           : {};
       get()._setProjectState(projectId, {
@@ -887,8 +950,10 @@ export const usePipelineStore = create<PipelineState>()(
     // Persist via _setProjectState so the Map is updated and survives _hydrateFlatFromMap.
     const cur = get().projectStates.get(activeProjectId);
     const phase = cur?.currentPhase ?? null;
+    // I4: transicao false->true marca o inicio do turno; turno corrente preserva.
+    const streamTurnStartedAt = nextStreamTurnStartedAt(cur);
     if (phase === null) {
-      get()._setProjectState(activeProjectId, { isStreaming: true, error: null });
+      get()._setProjectState(activeProjectId, { isStreaming: true, streamTurnStartedAt, error: null });
     } else {
       const existing = cur?.phaseMessages[phase] ?? [];
       get()._setProjectState(activeProjectId, {
@@ -897,17 +962,18 @@ export const usePipelineStore = create<PipelineState>()(
           [phase]: [...existing, userMsg],
         },
         isStreaming: true,
+        streamTurnStartedAt,
         error: null,
       });
     }
     try {
       const result = await window.lionclaw.pipeline.send(activeProjectId, message, attachments);
       if ('error' in result) {
-        get()._setProjectState(activeProjectId, { error: result.error, isStreaming: false });
+        get()._setProjectState(activeProjectId, { error: result.error, isStreaming: false, streamTurnStartedAt: null });
       }
     } catch (err) {
       const message_ = err instanceof Error ? err.message : String(err);
-      get()._setProjectState(activeProjectId, { error: message_, isStreaming: false });
+      get()._setProjectState(activeProjectId, { error: message_, isStreaming: false, streamTurnStartedAt: null });
     }
   },
 
@@ -1154,14 +1220,15 @@ export const usePipelineStore = create<PipelineState>()(
 
   // ---- Utility selectors ----
 
+  // Sprint 5 (SPEC v3 §4.4 / INV-21): derive from the single canonical source
+  // conversationPhasesOf(type) instead of the removed `conversationPhases` state
+  // (which was hydrated via the pipeline:get-conversation-phases IPC roundtrip).
+  // Byte-identical: the old default literals AND the IPC payload both came from
+  // conversationPhasesOf(type). `feature` resolves correctly on its own now
+  // (== dev via the feature-9 override, R-1) — no more shared-dev fallthrough.
   isConversationPhase: (phase: number | null, pipelineType?: string) => {
     if (phase === null) return false;
-    const { conversationPhases } = get();
-    if (pipelineType === 'security') return conversationPhases.security.includes(phase);
-    if (pipelineType === 'architecture-review') return conversationPhases.architecture.includes(phase);
-    if (pipelineType === 'development-v2') return conversationPhases.developmentV2.includes(phase);
-    // 'feature' tambem cai aqui — engine reusa DEV_CONVERSATION_PHASES pra ambos.
-    return conversationPhases.dev.includes(phase);
+    return conversationPhasesOf(pipelineType).has(phase);
   },
 
   isInTechPhase: (projectId: string) => {
@@ -1195,6 +1262,8 @@ export const usePipelineStore = create<PipelineState>()(
     get()._setProjectState(projectId, {
       streamContent: cur.streamContent + text,
       isStreaming: true,
+      // I4: transicao false->true marca o inicio do turno da fase.
+      streamTurnStartedAt: nextStreamTurnStartedAt(cur),
     });
   },
 
@@ -1207,15 +1276,19 @@ export const usePipelineStore = create<PipelineState>()(
 
   _appendAgentStream: (projectId: string, agent: string, entry: { type: string; content?: string; tool?: string }) => {
     const cur = get().projectStates.get(projectId) ?? get()._createEmptyProjectState();
+    // I4: transicao false->true marca o inicio do turno da fase.
+    const streamTurnStartedAt = nextStreamTurnStartedAt(cur);
     if (agent === 'evaluator') {
       get()._setProjectState(projectId, {
         evaluatorStream: [...cur.evaluatorStream, entry],
         isStreaming: true,
+        streamTurnStartedAt,
       });
     } else {
       get()._setProjectState(projectId, {
         coderStream: [...cur.coderStream, entry],
         isStreaming: true,
+        streamTurnStartedAt,
       });
     }
   },
@@ -1223,7 +1296,8 @@ export const usePipelineStore = create<PipelineState>()(
   _finalizeAssistantMessage: (projectId: string) => {
     const cur = get().projectStates.get(projectId) ?? get()._createEmptyProjectState();
     if (!cur.streamContent && cur.currentToolCalls.length === 0) {
-      get()._setProjectState(projectId, { isStreaming: false });
+      // I4 (W4): done limpa o marcador do turno — sem congelar.
+      get()._setProjectState(projectId, { isStreaming: false, streamTurnStartedAt: null });
       return;
     }
     const msg: PipelineMessage = {
@@ -1237,6 +1311,7 @@ export const usePipelineStore = create<PipelineState>()(
         streamContent: '',
         currentToolCalls: [],
         isStreaming: false,
+        streamTurnStartedAt: null,
       });
       return;
     }
@@ -1249,6 +1324,7 @@ export const usePipelineStore = create<PipelineState>()(
       streamContent: '',
       currentToolCalls: [],
       isStreaming: false,
+      streamTurnStartedAt: null,
     });
   },
 
@@ -1350,6 +1426,13 @@ export const usePipelineStore = create<PipelineState>()(
         ),
       }));
     }
+
+    // ITEM 3a: refresca o securitySummary (debounced) para projetos security,
+    // matando o badge stale durante o run. O lookup confirma o tipo antes de
+    // agendar; _refreshSecuritySummary tambem guarda internamente.
+    if (get().projects.find((p) => p.id === event.projectId)?.pipelineType === 'security') {
+      get()._refreshSecuritySummary(event.projectId);
+    }
   },
 
   _handleProjectUpdated: (event: PipelineProjectUpdatedEvent) => {
@@ -1370,6 +1453,66 @@ export const usePipelineStore = create<PipelineState>()(
         return next;
       }),
     }));
+
+    // ITEM 3a: refresca o securitySummary (debounced) para projetos security
+    // no tail do update live, mantendo o badge fresco sem loadProjects.
+    if (get().projects.find((p) => p.id === event.projectId)?.pipelineType === 'security') {
+      get()._refreshSecuritySummary(event.projectId);
+    }
+  },
+
+  _refreshSecuritySummary: (projectId: string) => {
+    // Guard de entrada: o projeto ainda existe e e security. Evita agendar
+    // refetch para projetos nao-security ou ja deletados (leak de debounce).
+    const existing = get().projects.find((p) => p.id === projectId);
+    if (!existing || existing.pipelineType !== 'security') return;
+
+    // Debounce ~400ms por projectId: limpa o timer anterior e reagenda. O
+    // refetch async contorna a corrida de ordem de eventos com o set() terminal
+    // de phase===null em _handlePhaseChanged.
+    const prevTimer = securitySummaryRefreshTimers.get(projectId);
+    if (prevTimer !== undefined) clearTimeout(prevTimer);
+
+    const timer = setTimeout(() => {
+      securitySummaryRefreshTimers.delete(projectId);
+      // Reconfirma existencia + tipo no momento do disparo (pode ter sido
+      // deletado durante a janela de debounce).
+      const stillThere = get().projects.find((p) => p.id === projectId);
+      if (!stillThere || stillThere.pipelineType !== 'security') return;
+
+      void window.lionclaw.pipeline
+        .getProject(projectId)
+        .then((result) => {
+          if ('error' in result) return;
+          // Reconfirma de novo apos o await: o projeto pode ter sumido ou
+          // mudado de tipo durante o refetch.
+          const target = get().projects.find((p) => p.id === projectId);
+          if (!target || target.pipelineType !== 'security') return;
+          // Copia SO metadata.securitySummary de volta - nunca espalha o result
+          // inteiro (evita sobrescrever status/currentPhase live que
+          // _handlePhaseChanged acabou de setar). Pre-fase-3 o getProject nao
+          // anexa a key, entao isso escreve undefined, inofensivo (o guard do
+          // card ja esconde quando securitySummary undefined/null).
+          set((state) => ({
+            projects: state.projects.map((p) =>
+              p.id === projectId
+                ? {
+                    ...p,
+                    metadata: {
+                      ...(p.metadata ?? {}),
+                      securitySummary: result.metadata?.securitySummary,
+                    },
+                  }
+                : p,
+            ),
+          }));
+        })
+        .catch(() => {
+          // Refetch best-effort: falha de IPC nao deve quebrar o handler live.
+        });
+    }, SECURITY_SUMMARY_REFRESH_DEBOUNCE_MS);
+
+    securitySummaryRefreshTimers.set(projectId, timer);
   },
 
   _handleNotesUpdated: (event: PipelineNotesUpdatedEvent) => {
@@ -1456,7 +1599,8 @@ export const usePipelineStore = create<PipelineState>()(
   },
 
   _handleStreamError: (projectId: string, message: string) => {
-    get()._setProjectState(projectId, { error: message, isStreaming: false });
+    // I4: erro encerra o turno — marcador limpo (mesma regra do done).
+    get()._setProjectState(projectId, { error: message, isStreaming: false, streamTurnStartedAt: null });
   },
 
   _handleAgentCompleted: (projectId: string) => {
@@ -1511,12 +1655,15 @@ export const usePipelineStore = create<PipelineState>()(
   // ---- IPC listener registration ----
 
   init: () => {
-    // Fetch conversation phases from backend to keep frontend in sync with engine constants.
-    void window.lionclaw.pipeline.getConversationPhases().then((phases) => {
-      set({ conversationPhases: phases });
-    }).catch(() => {
-      // Non-critical: defaults are hardcoded above
-    });
+    // Sprint 5 (SPEC v3 §4.4 / INV-21): the conversation-phases IPC roundtrip is
+    // gone. `isConversationPhase` derives directly from conversationPhasesOf(type)
+    // (src/types/pipeline.ts) — the same source the backend used to compute the
+    // payload — so there is nothing to fetch on boot.
+
+    // Card "Pipelines ativos" da barra de Atividade: carrega os projetos ja no
+    // boot do renderer (nao so ao visitar a pagina Pipeline), senao apos um
+    // reload o card so reaparecia depois de navegar ate o pipe.
+    void get().loadProjects();
 
     const unsubStream = window.lionclaw.pipeline.onStream((chunk: PipelineStreamChunk) => {
       const eventProjectId = chunk.projectId ?? null;
@@ -1527,7 +1674,11 @@ export const usePipelineStore = create<PipelineState>()(
       const store = usePipelineStore.getState();
       switch (chunk.type) {
         case 'thinking':
-          get()._setProjectState(eventProjectId, { isStreaming: true });
+          get()._setProjectState(eventProjectId, {
+            isStreaming: true,
+            // I4: transicao false->true marca o inicio do turno da fase.
+            streamTurnStartedAt: nextStreamTurnStartedAt(get().projectStates.get(eventProjectId)),
+          });
           break;
         case 'text': {
           // Multi-panel security audit: route per-agent streams to auditAgents map
@@ -1639,6 +1790,29 @@ export const usePipelineStore = create<PipelineState>()(
       }
       usePipelineStore.getState()._handleNotesUpdated(event);
     });
+
+    // (I1 - SPEC drive-ux-pack) Replies do drive: o main emite
+    // 'pipeline:messages-updated' { projectId, phase } logo apos persistir a
+    // reply do orquestrador (pipelineReplyCore) e no fim do turno da fase
+    // (coordinator, cinto-e-suspensorio). Listener GLOBAL registrado no init
+    // (V4): nenhum listener em componente. O store decide a relevancia (so
+    // re-busca projeto que ele ja conhece) e re-busca via loadPhaseHistory -
+    // re-fetch idempotente, devolve a lista completa (replies humanas e do
+    // drive intercaladas).
+    const unsubMessagesUpdated = window.lionclaw.pipeline.onMessagesUpdated(
+      (data: { projectId: string; phase: number }) => {
+        const eventProjectId = data.projectId ?? null;
+        if (!eventProjectId || typeof data.phase !== 'number') {
+          console.warn('[pipeline-store] onMessagesUpdated event without projectId/phase ignored');
+          return;
+        }
+        const state = usePipelineStore.getState();
+        const isRelevant =
+          state.activeProjectId === eventProjectId || state.projectStates.has(eventProjectId);
+        if (!isRelevant) return;
+        void state.loadPhaseHistory(eventProjectId, data.phase);
+      },
+    );
 
     const unsubSprint = window.lionclaw.pipeline.onSprintComplete((event: PipelineSprintCompleteEvent) => {
       const eventProjectId = event.projectId ?? null;
@@ -1827,11 +2001,42 @@ export const usePipelineStore = create<PipelineState>()(
       },
     );
 
+    // (C-08) Estado da UI quando o DRIVE para/escala. O relogio por-projeto
+    // (isStreaming/streamTurnStartedAt) e o que move o cronometro do
+    // PipelineMetricsFooter e o spinner do card "Pipelines ativos". Ao ceder ao
+    // humano (awaiting-human) ou parar (stopped), o turno do drive NAO emite
+    // pipeline:stream 'done' por este projeto, entao sem este listener o relogio
+    // congelaria parecendo travamento. Zera o relogio nos dois casos; em
+    // awaiting-human marca drivePaused para o card exibir "pausado, aguardando
+    // voce". Ao voltar a driving, limpa o flag (o stream reabre o relogio).
+    const unsubDriveState = window.lionclaw.drive.onStateChanged(
+      ({ projectId, drive }: { projectId: string; drive: DriveState | null }) => {
+        if (!projectId) return;
+        const status = drive?.status;
+        if (status === 'awaiting-human') {
+          get()._setProjectState(projectId, {
+            isStreaming: false,
+            streamTurnStartedAt: null,
+            drivePaused: true,
+          });
+        } else if (status === 'stopped') {
+          get()._setProjectState(projectId, {
+            isStreaming: false,
+            streamTurnStartedAt: null,
+            drivePaused: false,
+          });
+        } else if (status === 'driving') {
+          get()._setProjectState(projectId, { drivePaused: false });
+        }
+      },
+    );
+
     return () => {
       unsubStream();
       unsubPhase();
       unsubProjectUpdated();
       unsubNotes();
+      unsubMessagesUpdated();
       unsubSprint();
       unsubSprintUpdated();
       unsubAgentCompleted();
@@ -1844,6 +2049,7 @@ export const usePipelineStore = create<PipelineState>()(
       unsubManifest();
       unsubAuditProgress();
       unsubStalled();
+      unsubDriveState();
     };
   },
   }),

@@ -167,14 +167,14 @@ function ToolCallRow({ tool, input, isLast, isStreaming }: ToolCallRowProps) {
   }
 
   return (
-    <div className="flex items-center gap-1.5 py-0.5">
+    <div className="flex items-center gap-1.5 py-0.5 min-w-0">
       {isStreaming && isLast ? (
         <Loader2 size={10} className="text-amber-400 animate-spin shrink-0" />
       ) : (
         <CheckCircle2 size={10} className="text-green-500 shrink-0" />
       )}
       <Wrench size={10} className="text-amber-500 shrink-0" />
-      <span className="bg-amber-500/20 text-amber-400 text-[10px] px-1.5 py-0.5 rounded font-mono">
+      <span className="bg-amber-500/20 text-amber-400 text-[10px] px-1.5 py-0.5 rounded font-mono truncate max-w-[60%]">
         {tool}
       </span>
       {label && (
@@ -368,7 +368,7 @@ function LiveStreamPanel({ phase, stream }: LiveStreamPanelProps) {
           )}
         </div>
         {toolEntries.length > 0 && (
-          <div className="mb-2 space-y-0.5">
+          <div className="mb-2 space-y-0.5 min-w-0 overflow-hidden">
             {toolEntries.map((tc, i) => (
               <ToolCallRow
                 key={i}
@@ -424,7 +424,7 @@ function LiveStreamPanel({ phase, stream }: LiveStreamPanelProps) {
 
       {/* Tool calls */}
       {currentToolCalls.length > 0 && (
-        <div className="mb-2 space-y-0.5">
+        <div className="mb-2 space-y-0.5 min-w-0 overflow-hidden">
           {currentToolCalls.map((tc, i) => (
             <ToolCallRow
               key={i}

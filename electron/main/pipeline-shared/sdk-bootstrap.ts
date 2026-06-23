@@ -26,6 +26,7 @@ import fs from 'fs';
 import path from 'path';
 import { createLogger } from '../logger';
 import { getApiKey } from '../secrets-vault';
+import { getSetting } from '../db';
 
 const logger = createLogger('sdk-bootstrap');
 
@@ -33,8 +34,28 @@ const logger = createLogger('sdk-bootstrap');
  * Resolve the path to the Claude Code CLI executable.
  * The SDK normally resolves this via import.meta.url, but in Electron's
  * main process context the resolution can fail. We resolve it explicitly.
+ *
+ * Override opt-in (Settings > Claude Code CLI): se o usuario configurou um path
+ * customizado do binario (claude_cli_binary_path) E ele existe em disco, usa ele.
+ * Conserta o caso "cli.js empacotado nao resolve" (ex: node_modules em outro HD/SSD).
+ * Campo vazio (default) => resolucao automatica de sempre, byte-identica. Guard de
+ * existencia: um path quebrado NAO pode brickar o runtime primario; cai no fallback
+ * automatico e loga aviso. Mesmo padrao opt-in do codex_binary_path / kimi_binary_path.
  */
 export function getClaudeCodeExecutablePath(): string {
+  try {
+    const custom = (getSetting('claude_cli_binary_path') || '').trim();
+    if (custom) {
+      if (fs.existsSync(custom)) return custom;
+      logger.warn(
+        { custom },
+        'claude_cli_binary_path configurado mas nao existe em disco; usando resolucao automatica',
+      );
+    }
+  } catch {
+    // getSetting pode falhar se o DB ainda nao inicializou; ignora e segue no auto.
+  }
+
   try {
     const req = createRequire(import.meta.url);
     const sdkEntry = req.resolve('@anthropic-ai/claude-agent-sdk');

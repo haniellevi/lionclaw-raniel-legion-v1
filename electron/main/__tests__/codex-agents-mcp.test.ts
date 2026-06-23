@@ -12,8 +12,8 @@
  * 3. run_codex_agent wrong runtime
  * 4. run_codex_agent executeAgent throws
  * 5. codex_agents_health
- * 6. getCodexAgentsDescription — empty (no codex agents)
- * 7. getCodexAgentsDescription — populated (2 codex agents)
+ * 6. getCodexAgentsDescription -- empty (no codex agents)
+ * 7. getCodexAgentsDescription -- populated (2 codex agents)
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -30,9 +30,13 @@ vi.mock('../logger', () => ({
 }));
 
 // ---- Mock db ----
+// getSetting is now on the transitive call path: codex_agents_health -> toFactorySettings()
+// -> readCodexOfficialConfig() reads the codexOfficial* settings (SPEC-011 S9 / T6). It returns
+// undefined here so readCodexOfficialConfig falls back to its flag-OFF defaults (legacy bridge).
 vi.mock('../db', () => ({
   getAgent: vi.fn(),
   getAllAgents: vi.fn(),
+  getSetting: vi.fn(() => undefined),
 }));
 
 // ---- Mock agent-runtime ----
@@ -40,9 +44,20 @@ vi.mock('../agent-runtime', () => ({
   executeAgent: vi.fn(),
 }));
 
-// ---- Mock codex-bridge ----
-vi.mock('../codex-bridge', () => ({
-  isCodexAvailable: vi.fn(),
+// ---- Mock codex-runtime factory + official-config ----
+// SPEC-011 S9 (T6): codex_agents_health now routes its probe through
+// createCodexDriver(toFactorySettings()).isAvailable() instead of calling isCodexAvailable()
+// on the bridge directly. With the flag OFF the resolved driver is the legacy bridge, so the
+// reported health is identical to before plus the active `implementation` name.
+const isAvailableMock = vi.fn();
+vi.mock('../codex-runtime/factory', () => ({
+  createCodexDriver: () => ({ isAvailable: isAvailableMock }),
+}));
+vi.mock('../codex-runtime/official-config', () => ({
+  toFactorySettings: () => ({
+    codexOfficialEnabled: false,
+    codexOfficialDriver: 'official-app-server',
+  }),
 }));
 
 // ---- Mock @anthropic-ai/claude-agent-sdk ----
@@ -73,10 +88,9 @@ vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
 // ---- Imports after mocks ----
 import { getAgent, getAllAgents } from '../db';
 import { executeAgent } from '../agent-runtime';
-import { isCodexAvailable } from '../codex-bridge';
 
 // Import the module under test. The server is built lazily via
-// getCodexAgentsServer() — calling it triggers the mocked createSdkMcpServer
+// getCodexAgentsServer() -- calling it triggers the mocked createSdkMcpServer
 // and populates capturedTools.
 import { getCodexAgentsServer } from '../codex-agents-mcp';
 import { getCodexAgentsDescription } from '../codex-agent-tools';
@@ -88,7 +102,7 @@ await getCodexAgentsServer();
 // ---- Helper: find a tool handler by name ----
 function getToolHandler(toolName: string) {
   const entry = capturedTools.find((t) => t.name === toolName);
-  if (!entry) throw new Error(`Tool "${toolName}" not captured — check mock setup`);
+  if (!entry) throw new Error(`Tool "${toolName}" not captured -- check mock setup`);
   return entry.handler;
 }
 
@@ -222,9 +236,17 @@ describe('codex-agents-mcp: codex_agents_health', () => {
     vi.clearAllMocks();
   });
 
-  it('5. Returns JSON string with installed, version, authenticated fields', async () => {
-    const healthStatus = { installed: true, version: '1.0.0', authenticated: true };
-    (isCodexAvailable as Mock).mockResolvedValue(healthStatus);
+  it('5. Returns JSON string with installed, version, authenticated, implementation fields', async () => {
+    // SPEC-011 S9 (T6): the probe goes through createCodexDriver(...).isAvailable(), which returns a
+    // CodexAvailability shape ({ installed, authenticated, implementation, version? }). With the flag
+    // OFF the driver is the legacy bridge, so installed/authenticated are reported the same as before,
+    // now annotated with the active implementation name.
+    isAvailableMock.mockResolvedValue({
+      installed: true,
+      version: '1.0.0',
+      authenticated: true,
+      implementation: 'legacy-bridge',
+    });
 
     const handler = getToolHandler('codex_agents_health');
     const result = await handler({}) as { content: Array<{ text: string }> };
@@ -234,6 +256,25 @@ describe('codex-agents-mcp: codex_agents_health', () => {
     expect(parsed.installed).toBe(true);
     expect(parsed.version).toBe('1.0.0');
     expect(parsed.authenticated).toBe(true);
+    expect(parsed.implementation).toBe('legacy-bridge');
+  });
+
+  it('5b. version defaults to null when the driver omits it', async () => {
+    // CodexAvailability.version is optional; the tool coerces an absent version to null.
+    isAvailableMock.mockResolvedValue({
+      installed: false,
+      authenticated: false,
+      implementation: 'legacy-bridge',
+    });
+
+    const handler = getToolHandler('codex_agents_health');
+    const result = await handler({}) as { content: Array<{ text: string }> };
+
+    const parsed = JSON.parse(result.content[0].text);
+    expect(parsed.installed).toBe(false);
+    expect(parsed.version).toBe(null);
+    expect(parsed.authenticated).toBe(false);
+    expect(parsed.implementation).toBe('legacy-bridge');
   });
 });
 
@@ -270,7 +311,7 @@ describe('getCodexAgentsDescription', () => {
         isActive: true,
         codexConfig: { model: 'gpt-5.4-mini' },
       },
-      // Inactive agent — must be excluded
+      // Inactive agent -- must be excluded
       {
         id: 'codex-inactive',
         name: 'Codex Inactive',
@@ -279,7 +320,7 @@ describe('getCodexAgentsDescription', () => {
         isActive: false,
         codexConfig: { model: 'gpt-5.5' },
       },
-      // Cloud agent — must be excluded
+      // Cloud agent -- must be excluded
       {
         id: 'cloud-1',
         name: 'Cloud Agent',

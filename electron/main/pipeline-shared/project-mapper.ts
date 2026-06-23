@@ -1,4 +1,5 @@
 import type { HarnessProject } from '../../../src/types';
+import type { PipelineType } from '../../../src/types/pipeline';
 
 /**
  * Campos base de PipelineProject extraidos do row de HarnessProject.
@@ -17,7 +18,9 @@ export interface PipelineProjectBase {
   specPath: string;
   status: 'idle' | 'running' | 'paused' | 'done' | 'failed' | 'aborted' | 'interrupted';
   currentPhase: number | null;
-  pipelineType: 'development' | 'security' | 'feature';
+  // Alargado para o PipelineType completo (S6 do handoff depende disso para o card
+  // montar o request sem cast 'as'); inclui development-v2 e architecture-review.
+  pipelineType: PipelineType;
   createdAt: string;
   updatedAt: string;
 }
