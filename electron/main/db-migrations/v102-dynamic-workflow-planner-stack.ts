@@ -1,0 +1,32 @@
+import type Database from 'better-sqlite3';
+
+/**
+ * Migration V102 (SPEC-010 SM-45; par R10 do edit em
+ * seed-agents/dynamic-workflow-sprint-planner.ts, que cobre fresh installs via
+ * ensureAllSeedAgents no boot).
+ *
+ * SMOKE (run greenfield slug-utils) mostrou o planner deixando `stack: []` na
+ * sprint, mesmo o SPEC dizendo TS/Vitest/Node -> caiu no coder GENERICO em vez de
+ * especialista TS, e o validador de criterios apontou finding. Causa: greenfield
+ * (sem package.json) + o planner nao puxou a stack do TEXTO do SPEC.
+ *
+ * Esta migration reforca a secao "4. ESCOLHA DO ESPECIALISTA POR STACK": PREENCHER
+ * o campo `stack` a partir do SPEC (nunca vazio, mesmo sem package.json).
+ *
+ * Padrao V101 (REPLACE CIRURGICO do bloco; preserva customizacao). Idempotente:
+ * re-rodar e no-op (o bloco OLD ja virou NEW; nao casa mais).
+ */
+
+const OLD_BLOCK = `4. ESCOLHA DO ESPECIALISTA POR STACK
+   - Atribua o coder de cada sprint conforme a stack: backend, frontend, banco, etc`;
+
+const NEW_BLOCK = `4. ESCOLHA DO ESPECIALISTA POR STACK
+   - PREENCHA o campo \`stack\` de cada sprint com as tecnologias REAIS dela, lidas do SPEC (ex: ["typescript","vitest","node"]). NUNCA deixe \`stack\` vazio: mesmo em projeto novo/sem package.json, infira a stack do TEXTO do SPEC. Stack vazia impede escolher o especialista certo e vira finding de validacao
+   - Atribua o coder de cada sprint conforme a stack: backend, frontend, banco, etc`;
+
+export function applyMigrationV102(db: Database.Database): void {
+  db.prepare(
+    `UPDATE agents SET system_prompt = REPLACE(system_prompt, ?, ?)
+       WHERE id = 'dynamic-workflow-sprint-planner' AND system_prompt LIKE ?`,
+  ).run(OLD_BLOCK, NEW_BLOCK, `%${OLD_BLOCK}%`);
+}

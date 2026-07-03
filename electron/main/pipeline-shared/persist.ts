@@ -25,6 +25,10 @@ import {
   savePipelineMessage as dbSavePipelineMessage,
   updateHarnessRound as dbUpdateHarnessRound,
 } from '../db';
+import { createLogger } from '../logger';
+import { textProbe } from './text-probe';
+
+const logger = createLogger('pipeline-persist');
 
 // Discriminated union — explicito por target type.
 export type PersistMessageTarget =
@@ -68,6 +72,12 @@ export function persistMessage(
   content: string,
   metadata?: PersistMessageMetadata,
 ): void {
+  // (F8 Trilho A, costura 1) Sonda de integridade na ENTRADA do persist.
+  // DEBUG-only: nao polui producao em info.
+  logger.debug(
+    { kind: target.kind, role, probe: textProbe(content) },
+    '(F8) persistMessage entrada',
+  );
   if (target.kind === 'pipeline') {
     dbSavePipelineMessage({
       projectId: target.projectId,

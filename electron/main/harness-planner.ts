@@ -3,7 +3,7 @@ import path from 'path';
 import { jsonrepair } from 'jsonrepair';
 import { createLogger } from './logger';
 import { extractBalancedJsonObjectCandidates, unwrapKnownJsonWrappers } from './json-extractor';
-import { insertHarnessSprint, getAllAgents } from './db';
+import { replaceHarnessSprintsForProject, getAllAgents } from './db';
 import type { AgentConfig, HarnessProject } from '../../src/types';
 import {
   findLegacyHarnessSprintsPath,
@@ -669,18 +669,19 @@ export function saveSprintsJson(
     fs.writeFileSync(mdPath, sprintsJsonToMarkdown(sprintsJson), 'utf-8');
   }
 
-  // Create sprint records in DB
-  for (const sprint of sprintsJson.sprints) {
-    insertHarnessSprint({
-      projectId,
+  // Replace sprint records in DB (idempotente e atomico: substitui o plano
+  // anterior dentro de db.transaction; re-rodar o planner nao empilha planos)
+  replaceHarnessSprintsForProject(
+    projectId,
+    sprintsJson.sprints.map(sprint => ({
       sprintIndex: sprint.index,
       sprintJsonId: sprint.id,
       name: sprint.name,
       coderAgentId: sprint.coder_agent_id,
       evaluatorAgentId,
       maxRounds: sprintsJson.project.config.max_rounds_per_sprint,
-    });
-  }
+    })),
+  );
 
   logger.info({ projectId, version, format, sprintCount: sprintsJson.sprints.length }, 'Saved sprints');
 

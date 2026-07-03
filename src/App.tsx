@@ -4,6 +4,8 @@ import { useAppStore } from '@/stores/app-store';
 import { useAuthStore } from '@/stores/auth-store';
 import { useChatStore } from '@/stores/chat-store';
 import { usePipelineStore } from '@/stores/pipeline-store';
+import { useDriveStore } from '@/stores/drive-store';
+import { useDynamicWorkflowStore } from '@/stores/dynamic-workflow-store';
 import { ChatPage } from '@/pages/ChatPage';
 import { SettingsPage } from '@/pages/SettingsPage';
 import { AuthPage } from '@/pages/AuthPage';
@@ -19,6 +21,8 @@ import { ChannelsPage } from '@/pages/ChannelsPage';
 import { KnowledgePage } from '@/pages/KnowledgePage';
 import HarnessPage from '@/pages/HarnessPage';
 import PipelinePage from '@/pages/PipelinePage';
+import { DynamicWorkflowPage } from '@/pages/DynamicWorkflowPage';
+import RepositoriesPage from '@/pages/RepositoriesPage';
 import { ConfirmDialog } from '@/components/chat/ConfirmDialog';
 import type { ConfirmAction } from '@/types';
 
@@ -63,8 +67,12 @@ function LionClawApp() {
   const { currentPage, setPage } = useAppStore();
   const { handleStreamChunk, loadSessions } = useChatStore();
   const { init: pipelineInit } = usePipelineStore();
+  const { init: driveInit } = useDriveStore();
+  const dynamicWorkflowInit = useDynamicWorkflowStore((s) => s.init);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
   const pipelineCleanupRef = useRef<(() => void) | null>(null);
+  const driveCleanupRef = useRef<(() => void) | null>(null);
+  const dynamicWorkflowCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     checkAuth();
@@ -101,6 +109,29 @@ function LionClawApp() {
     // No return cleanup: listeners persist for the app lifetime.
   }, [isAuthenticated, pipelineInit]);
 
+  // Register drive `drive:state-changed` listener once at app-level (SPEC S8) so
+  // the driver badge/state stays live regardless of which page is mounted.
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    if (driveCleanupRef.current) return; // already registered
+    const cleanup = driveInit();
+    driveCleanupRef.current = cleanup;
+    // No return cleanup: listener persists for the app lifetime.
+  }, [isAuthenticated, driveInit]);
+
+  // Register the dynamic-workflow `dynamic-workflow:stream` listener once at
+  // app-level so the run view / pipezinho / stream stay live no matter which
+  // page is mounted. Antes so o ChatPage montava (cockpit); na pagina de
+  // Workflows o run congelava apesar dos eventos chegarem. init() e idempotente
+  // (refcount no store), entao coexiste com o mount do ChatPage sem duplicar.
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    if (dynamicWorkflowCleanupRef.current) return; // already registered
+    const cleanup = dynamicWorkflowInit();
+    dynamicWorkflowCleanupRef.current = cleanup;
+    // No return cleanup: listener persists for the app lifetime.
+  }, [isAuthenticated, dynamicWorkflowInit]);
+
   // Subscribe to chat stream events
   useEffect(() => {
     if (!isAuthenticated) return;
@@ -108,10 +139,12 @@ function LionClawApp() {
     const unsubConfirm = window.lionclaw.chat.onConfirmRequest((action) => {
       setConfirmAction(action);
     });
+    const unsubCompaction = window.lionclaw.chat.onCompactionActive((payload) => useChatStore.getState().setCompactionActive(payload));
     loadSessions();
     return () => {
       unsubStream();
       unsubConfirm();
+      unsubCompaction();
     };
   }, [isAuthenticated, handleStreamChunk, loadSessions]);
 
@@ -163,6 +196,8 @@ function LionClawApp() {
       case 'vault': return <VaultPage />;
       case 'harness': return <HarnessPage />;
       case 'pipeline': return <PipelinePage />;
+      case 'dynamic-workflow': return <DynamicWorkflowPage />;
+      case 'repositories': return <RepositoriesPage />;
       default: return <ChatPage />;
     }
   };

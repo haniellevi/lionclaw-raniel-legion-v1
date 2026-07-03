@@ -66,6 +66,10 @@ vi.mock('../db', () => ({
   getEnabledTools: vi.fn(() => []),
   getSessionMessages: vi.fn(() => []),
   insertTaskExecution: vi.fn(),
+  // K1/R3 (pipe-control): a logica de turnIndex semeado adicionada ao caminho
+  // compat usa estes dois; sem eles o executor quebra antes de chegar ao query().
+  getTurnIndexForUserMessage: vi.fn(() => 0),
+  getLatestUserTurnIndex: vi.fn(() => 0),
 }));
 
 vi.mock('../knowledge-state', () => ({
@@ -127,6 +131,10 @@ vi.mock('../codex-agents-mcp', () => ({
   getCodexAgentsServer: () => undefined,
 }));
 
+vi.mock('../dreaming-turn-engine', () => ({
+  recordCompletedMainChatTurn: vi.fn(),
+}));
+
 vi.mock('../pipeline-shared/sdk-bootstrap', () => ({
   ensureNodeInPath: vi.fn(),
   getClaudeCodeExecutablePath: () => '/tmp/claude-cli.js',
@@ -145,6 +153,7 @@ vi.mock('../sdk-session-id', () => ({
 // ---- Imports (must come AFTER vi.mock declarations) ----
 import {
   buildAgentDefinitions,
+  buildCompatEnv,
   executeClaudeCompatSdkQuery,
 } from '../claude-compat-sdk';
 import { getAllAgents } from '../db';
@@ -256,5 +265,51 @@ describe('SPEC-004 §5.6.4 — buildAgentDefinitions subagent model override', (
 
     expect(Object.keys(defs)).toEqual(['subagent-1']);
     expect(defs['subagent-1'].model).toBe('claude-sonnet-4-6');
+  });
+});
+
+describe('SPEC-008 §13.2 — buildCompatEnv sanitizes inherited Anthropic env', () => {
+  it('strips inherited ANTHROPIC_* and API_TIMEOUT_MS, re-injecting the subscription token', () => {
+    const selection = makeSelection({
+      provider: 'zai',
+      apiKey: 'subscription-token',
+    });
+
+    const env = buildCompatEnv(selection, {
+      ANTHROPIC_API_KEY: 'leak',
+      ANTHROPIC_AUTH_TOKEN: 'stale',
+      ANTHROPIC_BASE_URL: 'https://leak.example/anthropic',
+      API_TIMEOUT_MS: '999',
+      PATH: '/usr/bin',
+    } as NodeJS.ProcessEnv);
+
+    // Inherited Anthropic auth/config is stripped...
+    expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+    // ...and replaced by the subscription's own values.
+    expect(env.ANTHROPIC_AUTH_TOKEN).toBe('subscription-token');
+    expect(env.ANTHROPIC_BASE_URL).toBe('https://api.z.ai/api/anthropic');
+    expect(env.API_TIMEOUT_MS).toBe('3000000');
+    // Non-Anthropic runtime env survives sanitization.
+    expect(env.PATH).toBe('/usr/bin');
+  });
+
+  it('strips a leaked ANTHROPIC_API_KEY even for MiniMax (regression guard)', () => {
+    const selection = makeSelection({
+      provider: 'minimax',
+      model: 'MiniMax-M2.7',
+      apiKey: 'minimax-subscription',
+    });
+
+    const env = buildCompatEnv(selection, {
+      ANTHROPIC_API_KEY: 'leak',
+      ANTHROPIC_MODEL: 'inherited-should-be-dropped',
+      PATH: '/usr/bin',
+    } as NodeJS.ProcessEnv);
+
+    expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(env.ANTHROPIC_AUTH_TOKEN).toBe('minimax-subscription');
+    // MiniMax re-injects its router keys from selection.model, not the env.
+    expect(env.ANTHROPIC_MODEL).toBe('MiniMax-M2.7');
+    expect(env.ANTHROPIC_BASE_URL).toBe('https://api.minimax.io/anthropic');
   });
 });

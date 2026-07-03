@@ -54,9 +54,17 @@ const RECORDER_CHUNK_MS = 100;
 const BARGE_IN_START_THRESHOLD_DB = -32;
 const BARGE_IN_MIN_SPEECH_MS = 360;
 const BARGE_IN_GRACE_MS = 900;
-const STREAM_FIRST_CHUNK_MIN_WORDS = 28;
-const STREAM_FIRST_CHUNK_TARGET_WORDS = 40;
-const STREAM_FIRST_CHUNK_MAX_WORDS = 55;
+// Primeiro bloco: pequeno de proposito pra COMECAR a falar rapido. O resto NAO espera
+// o final do stream: e cortado em frases continuamente (ver findFollowUpSpeechCut) e o
+// audio do proximo bloco e gerado enquanto o atual toca (prefetch), entao a fala flui
+// sem o gap de "fala o 1o bloco -> silencio -> volta no final".
+const STREAM_FIRST_CHUNK_MIN_WORDS = 30;
+const STREAM_FIRST_CHUNK_TARGET_WORDS = 45;
+const STREAM_FIRST_CHUNK_MAX_WORDS = 70;
+// Teto SO pra um trecho longo sem pontuacao nao ficar bufferizado ate o final.
+const STREAM_FOLLOWUP_MAX_WORDS = 60;
+
+type LiveSpeechResult = { base64: string; format: 'mp3' | 'opus' };
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
@@ -124,6 +132,33 @@ function findStreamingSpeechCut(text: string, final: boolean): number {
   }
 
   return targetIndex;
+}
+
+// Corte dos blocos SEGUINTES (depois do primeiro), usado enquanto o texto ainda streama.
+// Corta apos a ULTIMA pontuacao de fim de frase seguida de espaco, esvaziando todas as
+// frases completas e deixando so a frase parcial no buffer. Sem fim de frase, corta numa
+// pausa/espaco apenas se o buffer ja passou STREAM_FOLLOWUP_MAX_WORDS (evita bufferizar um
+// monologo sem pontuacao ate o final). Retorna -1 quando ainda nao ha o que falar.
+function findFollowUpSpeechCut(text: string): number {
+  let sentenceCut = -1;
+  for (let index = 0; index < text.length; index += 1) {
+    if (/[.!?]/.test(text[index]) && (index === text.length - 1 || /\s/.test(text[index + 1]))) {
+      sentenceCut = index + 1;
+    }
+  }
+  if (sentenceCut >= 0) return sentenceCut;
+
+  const wordEnds = collectWordEnds(text, STREAM_FOLLOWUP_MAX_WORDS + 1);
+  if (wordEnds.length <= STREAM_FOLLOWUP_MAX_WORDS) return -1;
+  for (let index = text.length - 1; index >= 0; index -= 1) {
+    if (/[,;:]/.test(text[index]) && (index === text.length - 1 || /\s/.test(text[index + 1]))) {
+      return index + 1;
+    }
+  }
+  for (let index = text.length - 1; index >= 0; index -= 1) {
+    if (/\s/.test(text[index])) return index;
+  }
+  return -1;
 }
 
 function getRecorderMimeType(): string {
@@ -224,6 +259,8 @@ export function useVoiceConversation({ disabled, autoStart, onSendMessage }: Use
   const streamingSpeechFinalRef = useRef(false);
   const streamingSpeechTokenRef = useRef<number | null>(null);
   const streamingSpeechFirstChunkQueuedRef = useRef(false);
+  // Prefetch: audio do PROXIMO bloco, gerado enquanto o atual toca (fala sem gap).
+  const streamingSpeechPrefetchRef = useRef<Promise<LiveSpeechResult> | null>(null);
 
   const isCurrentTimings = useCallback((timings: VoiceTurnTimings) => (
     timingsRef.current === timings && timingsRef.current.id === timings.id
@@ -284,6 +321,7 @@ export function useVoiceConversation({ disabled, autoStart, onSendMessage }: Use
     streamingSpeechFinalRef.current = false;
     streamingSpeechTokenRef.current = null;
     streamingSpeechFirstChunkQueuedRef.current = false;
+    streamingSpeechPrefetchRef.current = null;
   }, []);
 
   const stopBargeInMonitor = useCallback(() => {
@@ -719,8 +757,14 @@ export function useVoiceConversation({ disabled, autoStart, onSendMessage }: Use
     }
   }, [disabled, isCurrentTimings, logTimings, restartListeningSoon, startBargeInMonitor, stopBargeInMonitor, updateState]);
 
+  const generateLiveAudio = useCallback((text: string): Promise<LiveSpeechResult> => {
+    return window.lionclaw.voice.speakLive(text.slice(0, 5000));
+  }, []);
+
+  // Toca um bloco JA gerado (a geracao/prefetch fica na fila). Antes esta funcao gerava
+  // o audio internamente, o que serializava geracao+playback e criava gap entre blocos.
   const playLiveSpeechChunk = useCallback(async (
-    text: string,
+    result: LiveSpeechResult,
     speechToken: number,
     timings: VoiceTurnTimings,
   ) => {
@@ -731,15 +775,6 @@ export function useVoiceConversation({ disabled, autoStart, onSendMessage }: Use
       && speechTokenRef.current === speechToken
     );
 
-    if (!canContinueSpeaking()) return false;
-    if (isCurrentTimings(timings)) {
-      timings.ttsStartedAt ??= performance.now();
-    }
-
-    const result = await window.lionclaw.voice.speakLive(text.slice(0, 5000));
-    if (isCurrentTimings(timings)) {
-      timings.ttsEndedAt = performance.now();
-    }
     if (!canContinueSpeaking()) return false;
 
     const mimeType = result.format === 'opus' ? 'audio/ogg' : 'audio/mpeg';
@@ -812,15 +847,41 @@ export function useVoiceConversation({ disabled, autoStart, onSendMessage }: Use
       if (speechToken == null) return;
       const timings = timingsRef.current;
 
-      while (
+      const guardsOk = () => (
         activeRef.current
         && !disabled
         && !interruptedPlaybackRef.current
         && speechTokenRef.current === speechToken
-      ) {
-        const nextText = streamingSpeechQueueRef.current.shift();
-        if (!nextText) break;
-        const continued = await playLiveSpeechChunk(nextText, speechToken, timings);
+      );
+
+      if (isCurrentTimings(timings)) {
+        timings.ttsStartedAt ??= performance.now();
+      }
+
+      while (guardsOk()) {
+        // Audio do bloco atual: usa o prefetch disparado na iteracao anterior, senao gera agora.
+        let audioPromise = streamingSpeechPrefetchRef.current;
+        streamingSpeechPrefetchRef.current = null;
+        if (!audioPromise) {
+          const text = streamingSpeechQueueRef.current.shift();
+          if (!text) break;
+          audioPromise = generateLiveAudio(text);
+        }
+        // Dispara a geracao do PROXIMO bloco JA, pra rodar em paralelo com o playback deste
+        // (a fila toca serial; sem isso cada bloco esperava sua propria geracao -> gap).
+        const following = streamingSpeechQueueRef.current.shift();
+        if (following) {
+          const prefetch = generateLiveAudio(following);
+          prefetch.catch(() => {}); // descartado em cancel/barge-in: evita unhandled rejection
+          streamingSpeechPrefetchRef.current = prefetch;
+        }
+
+        const result = await audioPromise;
+        if (isCurrentTimings(timings)) {
+          timings.ttsEndedAt = performance.now();
+        }
+        if (!guardsOk()) return;
+        const continued = await playLiveSpeechChunk(result, speechToken, timings);
         if (!continued) return;
       }
 
@@ -867,6 +928,7 @@ export function useVoiceConversation({ disabled, autoStart, onSendMessage }: Use
     }
   }, [
     disabled,
+    generateLiveAudio,
     isCurrentTimings,
     logTimings,
     playLiveSpeechChunk,
@@ -905,6 +967,7 @@ export function useVoiceConversation({ disabled, autoStart, onSendMessage }: Use
       }
       buffer = '';
     } else if (!streamingSpeechFirstChunkQueuedRef.current) {
+      // Primeiro bloco: corte otimizado pra latencia (comeca a falar cedo, num limite natural).
       const cut = findStreamingSpeechCut(buffer, false);
       if (cut >= 0) {
         const chunk = buffer.slice(0, cut).trim();
@@ -913,6 +976,16 @@ export function useVoiceConversation({ disabled, autoStart, onSendMessage }: Use
           chunks.push(chunk);
           streamingSpeechFirstChunkQueuedRef.current = true;
         }
+      }
+    } else {
+      // Blocos seguintes: corta em frases CONTINUAMENTE enquanto o texto streama, pra manter a
+      // fila abastecida e a fala fluir sem o gap de "fala o 1o bloco -> silencio -> volta no final".
+      let cut = findFollowUpSpeechCut(buffer);
+      while (cut >= 0) {
+        const chunk = buffer.slice(0, cut).trim();
+        buffer = buffer.slice(cut).trimStart();
+        if (chunk.length >= 2) chunks.push(chunk);
+        cut = findFollowUpSpeechCut(buffer);
       }
     }
 

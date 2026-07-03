@@ -6,7 +6,7 @@
 
 Assistente pessoal de IA em app desktop Electron. Single-user, single-machine, com acesso ao terminal, filesystem, internet, MCPs locais e agentes especializados.
 
-Versao atual do pacote: `v3.0` (confirmar numero da versao com o time; `package.json` esta em `3.0.0`).
+Versao atual do pacote: `v3.5.0` (`package.json`).
 
 ---
 
@@ -32,6 +32,7 @@ Versao atual do pacote: `v3.0` (confirmar numero da versao com o time; `package.
 18. [Empacotamento e Release](#empacotamento-e-release)
 19. [Troubleshooting](#troubleshooting)
 20. [Licenca](#licenca)
+21. [v3.5.0](#v350)
 
 ---
 
@@ -100,10 +101,10 @@ O chat agora tem **conversa por voz ao vivo**: orquestracao client-side com dete
 O **Dreaming** mantem a memoria do agente sem intervencao manual, em duas camadas:
 
 - **Gate de Dreaming** (obrigatorio, com fail-safe): roda automaticamente nos pontos certos para revisar e consolidar memoria (`dreaming-gate.ts`). E fail-safe: se o passo de IA falhar, o fluxo principal nao quebra.
-- **Turn-Based Dreaming** (opt-in): a cada N turnos do chat, dispara um ciclo de manutencao. Configurado em **Settings > Dreaming**: toggle (default OFF), intervalo de turnos (10 a 500, default 20) e modelo dedicado (`dreaming-turn-engine.ts`, migration V74 `dreaming_state`). O Dreaming so faz operacoes REMOVE/UPDATE na memoria - nunca cria conteudo do nada.
+- **Turn-Based Dreaming** (opt-in): a cada N turnos do chat, dispara um ciclo de manutencao. Configurado em **Settings > Dreaming**: toggle (default OFF) e intervalo de turnos (10 a 500, default 20) (`dreaming-turn-engine.ts`, migration V74 `dreaming_state`). O Dreaming so faz operacoes REMOVE/UPDATE na memoria - nunca cria conteudo do nada.
 
 > [!NOTE]
-> Se o campo "modelo dedicado" do turn-based for preenchido, o ciclo usa a Claude API direto e exige credencial Claude valida (`dreaming-turn-engine.ts:588-597`). Vazio = herda a selecao de compactacao.
+> O Turn-Based Dreaming herda a selecao de compactacao - roda na assinatura/credencial do orquestrador ativo (a mesma que o chat usa). A Anthropic API key (Sonnet 4.6) entra so como fallback. Nao existe mais campo de modelo dedicado por turno, e o setting `dreaming_turn_based_model` esta deprecado.
 
 ### Sincronizacao do orquestrador para os sub-agentes
 
@@ -205,7 +206,7 @@ A tela **Usage** foi substituida por um terminal embutido do CodeBurn. O LionCla
 
 ### Seeds e DB atualizados
 
-O boot garante todos os seed agents por uma chamada unica (`ensureAllSeedAgents`) e materializa snapshots em `~/.lionclaw/agents/<id>/config.json`. No boot, o app aplica todas as migrations pendentes do SQLite; atualmente a ultima e a **V77** (`electron/main/db.ts:34,619-620`).
+O boot garante todos os seed agents por uma chamada unica (`ensureAllSeedAgents`) e materializa snapshots em `~/.lionclaw/agents/<id>/config.json`. No boot, o app aplica todas as migrations pendentes do SQLite; atualmente a ultima e a **V114** (`electron/main/db.ts:74,981`).
 
 ---
 
@@ -568,7 +569,7 @@ pnpm install --frozen-lockfile   # roda manualmente para ver o stderr real
 Se voce ja tem o LionClaw instalado e quer subir para esta release, o fluxo e basicamente `git pull` + reinstalar dependencias + rebuild nativo. **Nao existe um script unico de upgrade**; siga os passos do seu sistema.
 
 > [!NOTE]
-> O banco SQLite e o vendor Open Design se **auto-curam no boot**: as migrations pendentes (ate V77) sao aplicadas automaticamente e o boot-installer reinstala o vendor se detectar drift de ABI ou de lockfile. Voce nao roda migration na mao.
+> O banco SQLite e o vendor Open Design se **auto-curam no boot**: as migrations pendentes (ate V114) sao aplicadas automaticamente e o boot-installer reinstala o vendor se detectar drift de ABI ou de lockfile. Voce nao roda migration na mao.
 
 Antes de comecar, garanta que sua working tree esta limpa (`git status`) - o LionClaw nunca faz commit por voce.
 
@@ -600,7 +601,7 @@ npm run dev
 
 No primeiro boot pos-upgrade:
 
-- As migrations rodam ate V77.
+- As migrations rodam ate V114.
 - Os seed agents sao reconciliados (INSERT-ONLY; suas customizacoes sobrevivem).
 - O vendor Open Design reinstala se necessario.
 
@@ -1066,7 +1067,7 @@ Ingestao de **PDF, DOCX, TXT, Markdown e CSV** (`knowledge-engine.ts:210-221`). 
 
 O agente mantem uma **memoria de trabalho** em `~/.lionclaw/MEMORY.md`, injetada em todo prompt. Ela e organizada em quatro secoes e e atualizada por compactacao.
 
-A **compactacao** (`memory-pipeline.ts:137` `runCompaction`) resume e consolida o historico. Ela e disparada manualmente, na troca de orquestrador, e na rotacao de sessao do Telegram - **nao ha cron**. A pagina **Cerebro** (MemoryPage) permite inspecionar e editar a memoria.
+A **compactacao** (`memory-pipeline.ts` `runCompaction`) resume e consolida o historico. Ela e disparada manualmente, na troca de orquestrador, e na rotacao de sessao do Telegram - **nao ha cron**. Roda na assinatura/credencial do orquestrador ativo (a mesma que o chat usa), com a Anthropic API key (Sonnet 4.6) so como fallback de ultimo recurso. A pagina **Cerebro** (MemoryPage) permite inspecionar e editar a memoria.
 
 Ver tambem [Dreaming](#dreaming-manutencao-automatica-de-memoria), que faz manutencao automatica REMOVE/UPDATE da memoria.
 
@@ -1192,7 +1193,7 @@ Sequencia do boot atual, na ordem real do `app.whenReady` (`electron/main/index.
 2. Cria arquivos base em `~/.lionclaw/` (`ensureLionClawFiles`).
 3. Copia skills default se ainda nao existem (`copyDefaultSkills`).
 4. Gera `CLAUDE.md` a partir de `SOUL.md`, `RULES.md`, `USER.md`, `MEMORY.md` e inicia o watcher desses arquivos.
-5. Inicializa SQLite e aplica todas as migrations pendentes (atualmente ate **V77**).
+5. Inicializa SQLite e aplica todas as migrations pendentes (atualmente ate **V114**).
 6. Roda `seedToolDefaults`, `ensureAllSeedAgents` e `ensureDreamingSkillFrontmatter`.
 7. Registra entradas do Vault para os providers externos.
 8. Inicia Knowledge Bridge (UDS para o MCP subprocess).
@@ -1559,3 +1560,109 @@ Se o keytar ainda falhar, o app usa fallback criptografado local.
 ## Licenca
 
 UNLICENSED - Proprietary (LionLabs)
+
+## v3.5.0
+
+Esta secao reune as features que entraram nesta release e ainda nao tinham entrada propria nas secoes acima. O que ja esta coberto em outras secoes (pipeline unificado, Development V2 + Open Design, Security e Architecture Review, voz/chat ao vivo, Dreaming, sincronizacao do orquestrador, Memory Graph, Knowledge Base) nao e repetido aqui.
+
+### Repositorio no orquestrador (Repo Mode)
+
+Vincula uma pasta de codigo local a uma conversa do chat e disponibiliza o code graph (CodeGraph) desse repositorio aos agentes, so para leitura, para que eles consultem a estrutura do codigo antes de `Glob`/`Grep`/`Read` brutos. A indexacao roda 100% local (provider CodeGraph via CLI, sem API externa) e o indice fica em `.codegraph/` dentro do proprio repositorio. Distinto do `graphify`, que e tooling de desenvolvimento do proprio LionClaw, e do `graph-search` do Memory Graph (`README.md:1250`).
+
+- Como usar no chat: nos controles da conversa, "Vincular repositorio" abre o dialog de pasta do sistema, valida e canonicaliza o caminho (realpath + git toplevel) via `validateRepoRootPath` e anexa o repo a sessao (`src/components/chat/RepoSelectorControl.tsx:46`, `electron/main/repo-graph/validate-root.ts:49` chamado de `electron/main/repo-graph/engine.ts:158`, anexo da sessao em `electron/main/repo-graph/engine.ts:211`). O vinculo e 1:1 por conversa (re-anexar troca o repo) e "Remover" desfaz so naquela conversa.
+- Consentimento explicito: criar ou atualizar o graph SEMPRE exige acao do usuario. Ao ativar um repo sem graph, um dialog oferece "Criar agora", "Agora nao" (suprime o aviso na sessao) e "Nao perguntar de novo neste repo" (flag global do repo). Agentes nao tem tool de build/update: o engine so expoe a visao de leitura (`asReader()`) ao caminho agent-facing, e build/update sao alcancaveis apenas pelos handlers IPC da UI (`electron/main/repo-graph/engine.ts:599`, `electron/main/ipc/repo-graph.ts:226`).
+- Estado e badge no chat: uma badge mostra 8 estados (sem repo, graph ausente, indexando, pronto, usado neste turno, desatualizado, erro, runtime limitado), derivados em `badgeState()` (`src/stores/repo-graph-store.ts:240`, visuais em `src/components/chat/RepoGraphBadge.tsx:9`). "desatualizado" (stale) nunca bloqueia, apenas sinaliza que vale atualizar (`electron/main/repo-graph/engine.ts:240`); "runtime limitado" aparece quando o runtime ativo do chat nao suporta as tools `repo_graph_*` (flag por turno `markRuntimeLimited`, `src/stores/repo-graph-store.ts:237,249`).
+- Tools dos agentes: 7 tools read-only `repo_graph_*` (status, search, minimal_context, impact, node, callers, callees) servidas pelo MCP `repo-graph` e despachadas ao RepoGraphReader do engine (`mcp-servers/repo-graph/src/index.ts:59`).
+- Pagina Repositorios: ha uma area dedicada no menu lateral ("Repositorios") para gerenciar os repos registrados e ver metricas de economia (tool calls e tokens com e sem graph ativo) via `repo-graph:metrics` (`src/components/common/Sidebar.tsx:72`, `electron/main/ipc/repo-graph.ts:206`).
+
+A superficie de preload e `window.lionclaw.repoGraph.*` (12 invokes + listener `onStatus` com cleanup; `electron/preload/index.ts:789`). Build e update rodam em background com run persistido em `repo_graph_runs`; o progresso chega pelo broadcast `repo-graph:on-status` (`electron/main/repo-graph/engine.ts:407`).
+
+### CodeGraph
+
+A peca que da ao Repo Mode o seu indice estrutural e o provider **CodeGraph**, que roda o CodeGraph como subprocesso de CLI (`@colbymchenry/codegraph`, pinado em `^0.9.9`). A lib embutida exige Node 22.5+ (`node:sqlite`) e o Electron 33 roda Node 20, entao o provider spawna o binario de `node_modules/.bin/codegraph` em vez de importar a lib (`electron/main/repo-graph/provider-codegraph.ts:6-21,81-96`, `package.json:39`). O indice fica em `<repo>/.codegraph/codegraph.db`, dentro da propria pasta do repositorio. Nao confundir com o grafo de desenvolvimento em `graphify-out/`.
+
+- Onde fica: a pagina **Repositorios** na sidebar (`src/components/common/Sidebar.tsx:72`, `src/pages/RepositoriesPage.tsx`). La voce adiciona um repo, cria o indice (botao "Criar graph"), reindexa, faz update incremental ("Atualizar" = `codegraph sync`) e remove. Remover o repo do LionClaw nao apaga o `.codegraph/` local (`src/pages/RepositoriesPage.tsx:301`).
+- No system prompt: quando o graph esta `ready` (ou `stale`), o app injeta uma secao condicional no system prompt anunciando as tools e pedindo usar `repo_graph_search`/`repo_graph_minimal_context` antes de busca bruta no repo (`electron/main/prompt-builder-repo-graph.ts:60-105`). Sem repo ativo o prompt fica byte-identico (zero overhead): `appendRepoGraphSection` retorna o prompt inalterado quando `getRepoGraphPromptSection()` e vazio (`electron/main/prompt-builder-repo-graph.ts:124-143`).
+- Consentimento estrutural (Reader/Writer): o agente recebe apenas a visao read-only (`engine.asReader()`); build e update (Writer) so existem nos handlers IPC da UI. Nenhum runtime alcanca escrita do graph (`electron/main/repo-graph/engine.ts:8-10,599-615`).
+- Comandos da CLI mapeados: `status` (probe do indice), `query` (search/node), `callers`, `callees`, `impact`, `files`, `init --index`, `index --force` e `sync`; `node` e um wrapper de `query --json` com match exato de nome (`electron/main/repo-graph/provider-codegraph.ts:292,308-408`).
+- Staleness: o graph fica `stale` quando o `HEAD`/worktree muda apos o ultimo index, mas continua consultavel (badge amarela; staleness nunca bloqueia). A pagina mostra "Economia com CodeGraph", comparando tool calls e tokens por turno com e sem o graph (`src/pages/RepositoriesPage.tsx:136-205`).
+
+### Telegram: notify proativo
+
+A secao **Canais (Telegram)** (`README.md:1101-1105`) ja cobre o bot bidirecional single-user e multimodal. O que e novo nesta release e o **push proativo**: a tool `telegram_notify(message)` deixa o orquestrador te avisar no Telegram quando voce esta longe do PC (tarefa concluida, gate aguardando decisao). Ela e exposta pelo seam compartilhado `lionclaw-pipeline-control` (registrado com `visibleTo: 'all'`), logo alcancavel pelos quatro runtimes pelo mesmo MCP que expoe as tools `pipeline_*` (`mcp-servers/lionclaw-pipeline-control/src/index.ts:276-281`, `electron/main/index.ts:797`).
+
+- Gate anti-spam (armar/desarmar): por padrao o push fica **DESARMADO** (setting global `telegram:armed`; ausencia da chave = desarmado; `electron/main/db.ts:3124-3132`). So o **chip Telegram** no composer do chat (icone Megaphone/MegaphoneOff) arma o estado, fora do gate de sessao (`src/pages/ChatPage.tsx:852-866`), via os canais `tools:get-telegram-armed` / `tools:set-telegram-armed` (`electron/main/ipc/system.ts:208-222`) expostos como `window.lionclaw.tools.get/setTelegramArmed` (`electron/preload/index.ts:154-155`).
+- Comportamento sem throw: desarmado, a tool retorna `{ sent: false, disarmed: true }` com instrucao em PT-BR para o agente pedir que voce acenda o icone; com o bot offline retorna `reason: 'bot-offline'`; armado e online, dispara `sendTelegramNotification` e retorna `{ sent: true }` (`electron/main/local-ipc/jsonrpc-methods.ts:1188-1218`).
+- Push orchestrator-only: so o chat ativo empurra pelo seam compartilhado, nunca subagentes; o system prompt instrui o agente a respeitar `disarmed: true` em vez de insistir (`electron/main/prompt-builder.ts:308`).
+
+Para receber avisos proativos, acenda o chip **Telegram** ao lado do chip Repo no chat. Separado disso, existe o `notifyDriveHandoff`, aviso de handoff do drive que so envia se a flag propria `notifyOnDriveHandoff` estiver ligada (`electron/main/telegram-bridge.ts:379-384`).
+
+### Barra lateral de Atividade do orquestrador (Activity Log v2)
+
+Painel lateral persistente no chat (`src/components/chat/ActivityPanel.tsx`) que mostra, agrupado por turno colapsavel, tudo que o orquestrador e seus sub-agentes executaram: chamadas de tool, sub-agentes e fases de pipeline/workflow, com detalhe e metricas. Fica no lado direito da pagina de Chat: colapsado vira um trilho fino com o icone Activity (botao flutuante no mobile) e abre sozinho na primeira atividade do turno. Cada bloco de turno traz titulo (primeira linha da mensagem do usuario), status agregado e totais (sub-agentes, tools, tokens, custo); abre em andamento e colapsa ao concluir.
+
+- Sink central `recordActivity` (`electron/main/activity-log.ts:46`) emite o evento ao vivo e persiste no `activity_log` em try/catch (falha de DB nunca trava a UI). Instrumentado nos runtimes que dirigem o loop: Claude/orquestrador (`orchestrator.ts`), Claude-compat Z.ai/MiniMax (`claude-compat-sdk/index.ts`), Lion (`lion-sdk/stream-translator.ts`), Codex (`codex-sdk/stream-translator.ts`) e Kimi (`kimi-sdk/stream-translator.ts`).
+- `deriveToolDetail` (`electron/main/activity-log.ts:129`) extrai o "o que chamou" por tipo de tool: arquivo (Read/Edit/Write/MultiEdit/NotebookEdit), comando (Bash), pattern (Grep/Glob), query (ToolSearch/WebSearch), url (WebFetch), descricao (Task) e um fallback generico para tools desconhecidas e MCP (nome com ":").
+- Sub-agente exibe status em PT-BR, reloginho ao vivo (congela na duracao final), tokens in/out, custo e summary; tool de escrita ganha badge "alterou" vs "leu" (heuristica `isWriteTool`, `electron/main/activity-log.ts:78`). Fases de pipeline tem bloco proprio clicavel que abre o pipeline (via `project_id`, migration V81).
+- Live update vs persistencia: o evento ao vivo viaja no proprio stream do chat como `StreamChunk { type: 'activity', activity: { ..., turnIndex } }`, emitido antes de qualquer escrita em disco (`electron/main/activity-log.ts:55`), sem canal IPC dedicado. A persistencia fica na tabela `activity_log` (migration V79, `electron/main/db-migrations/v79-activity-log.ts`), uma linha por `(session_id, turn_index, activity_id)` com upsert idempotente. Ao trocar de sessao o painel rehidrata via IPC `activity:get-blocks` (`electron/main/ipc/activity.ts`, exposto em `electron/preload/index.ts:50-53`); na compactacao (que cria sessao nova) os blocos sao zerados (clear-on-compaction, `src/stores/chat-store.ts`).
+
+### Orquestrador dirigindo Pipelines
+
+O orquestrador do chat pode CRIAR e DIRIGIR um pipeline de ponta a ponta, fazendo o papel do humano nas fases conversacionais. Voce conversa com o Lion ("quero construir tal feature"), ele oferece dirigir um pipeline e, com o seu ok, cuida das respostas, aprovacoes e gates por voce, narrando o progresso no chat. E aditivo sobre o pipeline existente (nao altera o pipeline-engine): as tools `pipeline_*` sao anunciadas ao orquestrador (Claude, Codex, Lion) e servidas pelo seam compartilhado `lionclaw-pipeline-control` (MCP registrado com `visibleTo: 'all'`, `mcp-servers/lionclaw-pipeline-control/src/index.ts:13`; anuncio canonico em `buildPipelineControlSection`, `electron/main/prompt-builder.ts:296-316`), um coordenador event-driven (`PipelineDriveCoordinator`, assina o bus de eventos do pipeline e enfileira um turno do orquestrador a cada estado acionavel, sem polling; `electron/main/pipeline-drive-coordinator.ts:794`) e estado persistido em `config.drive` (`DriveState`, `src/types/index.ts:2603-2639`).
+
+- Inicio: o orquestrador chama `pipeline_create(projectPath, pipelineType, name, brief, drive?)` com `drive:"semi"|"full"` para criar e dirigir num passo, ou `pipeline_drive(id, mode)` para assumir um pipeline ja existente (`electron/main/prompt-builder.ts:302-303`, `electron/main/pipeline-control-core.ts:502-576`).
+- Autonomia (semi/full): em `semi` ele escala os control gates (PRD, SPEC, validacao de sprints) com `pipeline_escalate` (resumo + pede seu ok) e conduz o resto; em `full` ele decide os gates lendo o artefato vs a intencao e so escala se divergir. Os gates de decisao do humano (o design no Development V2 e a escolha de alvo no Architecture Review) sao SEMPRE seus, mesmo no full (`electron/main/prompt-builder.ts:312`).
+- Fases requiresHuman: o drive cede o volante (handoff temporario) e retoma sozinho na fase seguinte quando voce conclui.
+- Resiliencia: no restart do app, drives que estavam dirigindo viram `awaiting-human` (nao retomam sozinhos) e pedem retomada no chat (`recoverInterruptedDrives`, `electron/main/pipeline-drive-coordinator.ts:1352-1385`).
+
+Na UI, o avanco aparece no chat como um bloco de pipeline na barra de Atividade mais um chip indicador com relogio (`src/components/chat/BackgroundPipeIndicator.tsx`). Voce intervem a qualquer momento respondendo direto no chat (retoma o drive parado) ou pelos botoes do header do Pipeline (`src/components/pipeline/DriveControls.tsx`): Retomar, Parar e Assumir (handoff permanente que desliga o orquestrador daquele pipeline). O seletor semi/full fica no card do pipeline ativo na barra de Atividade. Os canais `drive:get-state | start | assumir | stop | resume | set-mode` cobrem essas acoes (`electron/main/ipc/drive.ts:31-179`).
+
+### Workflows Dinamicos
+
+Orquestra entregas de feature de ponta a ponta rodando um `workflow.js` sandboxado que coordena subagents. O script roda fora do processo principal em `utilityProcess.fork` dentro de um contexto `vm` limpo, sem acesso ao DOM nem ao global do host (`electron/main/dynamic-workflows/workflow-sandbox.ts:357`, `workflow-sandbox-child.ts:413`). O template embutido `adversarial-feature-delivery` (`electron/main/dynamic-workflows/templates/adversarial-feature-delivery.ts:7-11,413-415`) divide o run em tres fases: Planejamento (Sprint Planner -> 3 plan-validators adversariais em paralelo -> re-plan limitado), Desenvolvimento (por sprint, na ordem: coder especialista -> validadores adversariais em paralelo -> fix loop limitado com um refuter read-only que descarta ruido por evidencia) e Entrega (gate aprovado pelo humano ou pelo orquestrador, conforme a autonomia). Cada papel e um seed agent do squad `dynamic-workflow` (`electron/main/seed-agents/index.ts:393-406`).
+
+- Como usar / onde fica: aba "Workflows Dinamicos" na sidebar (`src/components/common/Sidebar.tsx:71`, `src/App.tsx:199`). Em "Novo Workflow" voce informa o `projectPath` e cola/aponta a SPEC (texto ou arquivo `.md`), escolhe a politica de gate (Humano aprova / Orquestrador decide / Automatico (checks)) e a autonomia (`semi` default ou `full`) (`src/components/dynamic-workflow/NewDynamicWorkflowModal.tsx:44-48,81-83`). O proprio orquestrador do chat tambem cria e dirige runs pelas tools `dynamic_workflow_*`.
+- Conducao por chat (Maestro): a tela do run tem o chat do Maestro a esquerda; falar com ele o roda de verdade e ele AGE pelas tools de conducao (aprovar gate, intervir, replanejar) conforme a autonomia (`electron/main/dynamic-workflows/run-maestro-chat.ts:4-15`).
+- Cockpit: a direita, abas lazy Stream, Nodes, Artefatos, Custo, Manifest e Linha do tempo (`src/components/dynamic-workflow/DynamicWorkflowRunView.tsx:70`).
+- Nunca perde trabalho: journal ordenado de chamadas (`appendJournalEntry`/`listJournalEntries`/`truncateJournalFrom`, `electron/main/dynamic-workflows/workflow-runner.ts:300-305`), checkpoints por node e resume idempotente recuperam runs interrompidos (`recoverInterruptedRuns`, `electron/main/dynamic-workflows/workflow-runner.ts:3948`); o codigo vive numa worktree dedicada por run, com sprints sequenciais (`electron/main/dynamic-workflows/workflow-worktree.ts:137`). Deletar e a unica acao destrutiva e pede confirmacao; Abortar so para e preserva tudo (`src/pages/DynamicWorkflowPage.tsx:158-180`).
+
+O namespace IPC `dynamic-workflow:*` fica no preload (`electron/preload/index.ts:822-863`).
+
+### Kimi (K2.7) como runtime CLI nativo
+
+O runtime `kimi` roda agentes pela CLI nativa do Kimi (Moonshot) usando a sua assinatura: o LionClaw aproveita a sessao do `/login` do proprio CLI, sem API key separada (`electron/main/agent-runtime/kimi-availability.ts:270-294`). E um runtime "Campo B" (o CLI dirige o loop agentico): o executor faz spawn de `kimi acp`, conduz o handshake e o `session/prompt` via protocolo ACP e auto-responde permissoes, traduzindo os eventos ao vivo para os callbacks canonicos do agent-runtime (`electron/main/agent-runtime/execute.ts:98-99`, `electron/main/kimi-acp/acp-driver.ts:1-21`). E auth full assinatura: nao ha fallback por api-key; sem login o run falha com erro claro em vez de custo silencioso de US$ 0.
+
+- Modelo: unico, `kimi-code/kimi-for-coding`, rotulado "Kimi K2.7 Code" (id namespaced exigido pelo CLI 0.15.0; `src/constants/kimi-models.ts:17-37`).
+- Custo: estimativa PAYG-equivalente marcada `subscription-equivalent-payg`, calculada dentro do executor (`electron/main/agent-runtime/kimi-executor.ts:341-380`), no mesmo padrao do MiniMax Token Plan.
+- Concorrencia: pool limitado de subprocessos `kimi acp` (`acquireKimiSlot`, `electron/main/agent-runtime/kimi-executor.ts:164-171`); um 429/quota degrada so aquele run, classificado como `KimiQuotaError` (`electron/main/agent-runtime/kimi-executor.ts:390-392`, definido em `electron/main/agent-runtime/kimi-concurrency.ts`), sem derrubar os demais.
+- Tools: expostas ao CLI por uma bridge HTTP-MCP em loopback apenas no perfil agent-scoped; runs de pipeline e one-shot rodam sem tools externas (`electron/main/agent-runtime/kimi-executor.ts:229-240`).
+- Onde fica na UI: card "Kimi CLI" em Settings > Provedores externos (`src/components/settings/ExternalProvidersPanel.tsx:195`), com status de instalacao/login, botao "Conectar Kimi" (device-auth via browser), "Testar conexao" e path custom do binario. Por agente, escolha o runtime "Kimi (assinatura via CLI)" no seletor de Runtime do formulario de sub-agente (`src/components/agents/AgentFormModal.tsx:815`). Os 4 canais IPC `kimi:*` (status, test, open-login, set-binary-path) ficam em `window.lionclaw.kimi` (`electron/preload/index.ts:690-695`).
+
+Distinto do provider "Kimi (Moonshot)" OpenAI-compat do Lion-SDK / runtime `external` (HTTP por API key, `src/components/agents/AgentFormModal.tsx:64`) ja citado em outras secoes: este e um runtime CLI nativo com executor proprio.
+
+### Codex oficial (App Server / novo SDK)
+
+Alem do bridge legado (`legacy-bridge`, default) ja documentado na secao **Codex CLI**, o LionClaw tem um segundo driver para o runtime Codex: o `official-app-server`, que sobe um processo `codex app-server` por escopo de sessao e fala JSON-RPC sobre stdio (`initialize`/`initialized`, `thread/start`, `turn/start`, `turn/interrupt`, etc.), traduzindo os eventos do App Server de volta para o contrato congelado `CodexStreamCallbacks`/`CodexResponse` (`electron/main/codex-runtime/official-app-server-driver.ts:1`). A escolha entre os dois drivers vive em `getActiveCodexImplementation`, consumida por `createCodexDriver(...)`: com a flag desligada (padrao) ela sempre resolve o legacy-bridge (`electron/main/codex-runtime/factory.ts:21,34-38`). Como o bridge legado, o driver oficial usa a assinatura ChatGPT via OAuth do CLI (`codex login`), sem API key separada.
+
+A selecao e por superficie e default-OFF, lida centralmente de 5 settings (`electron/main/codex-runtime/official-config.ts:59`):
+
+| Setting | Default | O que faz |
+|---------|---------|-----------|
+| `codexOfficialEnabled` | `false` | Liga o driver oficial. Desligado, todo o fluxo Codex e byte-identico ao legado. |
+| `codexOfficialDriver` | `official-app-server` | Nome do driver. A variante `official-sdk-ts` existe como valor de setting/tipo mas ainda nao e implementada (a factory lanca `CodexOfficialNotImplementedError`, `electron/main/codex-runtime/factory.ts:43-45`); a UI nao a expoe. |
+| `codexOfficialSurfaces` | `` (vazio = todas) | CSV das superficies que usam o oficial: `chat`, `pipeline`, `one-shot`, `codex-agents-mcp`, `agent-scoped`. |
+| `codexOfficialFallbackToBridge` | `true` | Se a criacao da sessao oficial falhar, cai para o bridge (`electron/main/agent-runtime/codex-session-factory.ts:275`). |
+| `codexOfficialCanaryPercent` | `0` | Percentual de canary, apenas persistido/reservado. Ainda nao gateia a selecao: `isSurfaceOfficial` so olha `enabled` + `surfaces` e nao consome o canary (`electron/main/codex-runtime/official-config.ts:82-88`). |
+
+Na UI fica em **Settings > Provedores externos > Codex CLI**, bloco "Driver Codex (avancado)" (`src/components/settings/CodexSection.tsx:276`). Ele mostra o driver ativo, fallback on/off, a saude do CLI e uma probe dedicada do driver oficial (`checkCodexOfficial`, `electron/main/provider-availability.ts:451`), mais um toggle de dois botoes Bridge (legado) / Oficial (App Server) que liga/desliga o driver oficial (`src/components/settings/CodexSection.tsx:324-351`). A troca persiste pelo canal `settings:update` e vale no proximo run do Codex, sem reiniciar (`src/components/settings/CodexSection.tsx:119`). Desligar o oficial fecha as sessoes oficiais ativas (escopos nao-chat) antes de voltar ao bridge, sem migration (`electron/main/ipc/settings.ts:466`).
+
+### Claude Code CLI (config/diagnostico)
+
+O Claude e o runtime nativo do LionClaw: o SDK cloud usa o `cli.js` empacotado do `@anthropic-ai/claude-agent-sdk` e autentica pela assinatura via `claude login` (OAuth em `~/.claude`) ou por `ANTHROPIC_API_KEY` (env ou Vault). Por isso ele era o unico runtime sem menu de config. A secao **Claude Code CLI** em **Settings > Provedores externos** (`src/components/settings/ClaudeCodeSection.tsx`) da paridade com as secoes de Codex e Kimi: status, versao, modo de auth, testar conexao, conectar e path customizado do binario. Toda a deteccao de auth e read-only e segue a ordem real do SDK (`ANTHROPIC_API_KEY` no env, senao `~/.claude`, senao API key no Vault) (`electron/main/ipc/claude-cli.ts:40-51`).
+
+- Status: mostra se o binario resolve ("Claude Code CLI nao resolvido" / "Resolvido mas sem auth" / "Conectado"), a versao lida do `package.json` ao lado do `cli.js`, o `authMode` (`oauth` / `api-key` / `none`) e o path resolvido (`claude-cli:status`, `electron/main/ipc/claude-cli.ts:81-93`).
+- Testar conexao: roda o binario com `--version` (timeout 10s) e reporta versao + modo de auth, ou o erro real (pega o caso `ENOENT` de `cli.js` em outro HD) (`claude-cli:test`, `electron/main/ipc/claude-cli.ts:97-151`).
+- Conectar Claude: abre um terminal externo rodando `claude login` para OAuth via browser (`claude-cli:open-login`, `electron/main/ipc/claude-cli.ts:160-200`); depois use "Testar conexao".
+- Path customizado (opcional): grava a setting `claude_cli_binary_path`. `getClaudeCodeExecutablePath()` so honra esse path quando preenchido E existente em disco; campo vazio mantem a resolucao automatica byte-identica, e um path quebrado cai no fallback automatico sem brickar o runtime (`electron/main/pipeline-shared/sdk-bootstrap.ts:45-68`). Util quando o `cli.js` empacotado nao resolve sozinho (ex: `node_modules` em outro HD/SSD).
+
+Os 4 canais `claude-cli:{status,test,open-login,set-binary-path}` sao expostos no renderer como `window.lionclaw.claudeCli` (`electron/preload/index.ts:700-705`).

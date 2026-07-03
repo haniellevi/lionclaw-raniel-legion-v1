@@ -199,7 +199,7 @@ export function ChannelsPage() {
             loadChannels();
             setTelegramTestResult(null);
           }}
-          existingConfig={telegramChannel?.config as { allowedUserId?: number; allowedUserName?: string; allowedUsers?: Array<{ userId: number; name: string }>; allowedUserIds?: number[]; notifyOnSchedulerTasks?: boolean } | undefined}
+          existingConfig={telegramChannel?.config as { allowedUserId?: number; allowedUserName?: string; allowedUsers?: Array<{ userId: number; name: string }>; allowedUserIds?: number[]; notifyOnSchedulerTasks?: boolean; notifyOnDriveHandoff?: boolean } | undefined}
         />
       )}
     </div>

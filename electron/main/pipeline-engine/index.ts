@@ -24,11 +24,24 @@ import os from 'os';
 import path from 'path';
 import { createLogger } from '../logger';
 import { emitIPC } from '../pipeline-shared/ipc-emitter';
+import { emitPipelineStream, makeConversationOnText } from './stream';
+import {
+  createEmptyMetrics as createEmptyMetricsFn,
+  mergeMetrics as mergeMetricsFn,
+  accumulateMetrics as accumulateMetricsFn,
+  flushAccumulatedMetrics as flushAccumulatedMetricsFn,
+  collectMetrics as collectMetricsFn,
+  type AccumulatedMetrics,
+} from './metrics';
+import {
+  closeCodexSessions as closeCodexSessionsModule,
+  hasCodexSessionForPhase as hasCodexSessionForPhaseModule,
+  maybeKillIdleCodexOnGate as maybeKillIdleCodexOnGateModule,
+} from './codex-sessions';
 import { setProjectStatus } from '../pipeline-shared/status';
-import { persistMessage, persistHarnessRound } from '../pipeline-shared/persist';
+import { persistMessage } from '../pipeline-shared/persist';
 import {
   ensureProjectLock,
-  releaseProjectLock,
 } from '../pipeline-shared/lock';
 import { PipelinePausedError } from '../agent-runtime/types';
 import type { OllamaChatMessage, OllamaToolCallRecord } from '../ollama-client';
@@ -39,98 +52,137 @@ import {
   CodexAuthError,
   CodexUnavailableError,
   shutdownCodexBridge,
-  resetCodexPool,
-  hasAliveCodexSlotForProject,
 } from '../codex-bridge';
 import {
   getHarnessProject,
   getAgent,
-  getDb,
+  updateHarnessProjectPipelineColumns,
   getPipelinePhaseMessagesAsChatHistory,
   savePipelinePhaseMetrics,
   getHarnessSprints,
   getPipelineMetrics,
   updateHarnessProject,
   updateHarnessSprint,
-  deletePipelineMessagesFromPhase,
-  deletePipelinePhaseMetricsFromPhase,
-  deletePipelineMessagesForSprint,
-  deletePipelinePhaseMetricsForSprint,
-  deleteHarnessRoundsForSprint,
-  resetHarnessSprintStatus,
-  deleteHarnessSprintsForProject,
   getHarnessSprintByIndex,
   patchSecuritySummaryJson,
   getSecuritySummaryJson,
+  PIPELINE_GREETING_AGENT_ID,
 } from '../db';
 import type { PipelineMetrics } from '../db';
-import type { PipelineProject, PipelinePhaseNumber, PhaseDefinition } from '../../../src/types/pipeline';
+import type { PipelineProject, PipelinePhaseNumber } from '../../../src/types/pipeline';
 import type { AgentConfig } from '../../../src/types';
+import { conversationPhasesOf } from '../../../src/types/pipeline';
 import {
-  SECURITY_PIPELINE_PHASES,
-  PIPELINE_PHASES,
-  FEATURE_PIPELINE_PHASES,
-  ARCHITECTURE_REVIEW_PIPELINE_PHASES,
-  DEVELOPMENT_V2_PIPELINE_PHASES,
-  DEVELOPMENT_V2_RESETABLE_PHASES_BEFORE_LOCK,
-  DEVELOPMENT_V2_RESETABLE_PHASES_AFTER_LOCK,
-  DEVELOPMENT_V2_AUTO_PHASES,
-  DEVELOPMENT_V2_LOOP_PHASES,
-  DEVELOPMENT_V2_CONVERSATION_PHASES,
-} from '../../../src/types/pipeline';
-import { getDevV2Briefing, type DevV2BriefingCtx } from './dev-v2-briefings';
+  getAutoPhases,
+  getPhaseName,
+  getPhaseAgentId,
+  getPhaseNumberForAgent,
+  PHASE_NAMES,
+  PHASE_AGENT_IDS,
+} from './registry';
+import {
+  getConversationGreeting as getConversationGreetingModule,
+  getArchitectureReviewConversationGreeting,
+} from './greetings';
+import { getDevV2Briefing } from './dev-v2-briefings';
 import { buildDesignLockPathsBlock as buildDesignLockPathsBlockHelper } from './dev-v2-lock-paths';
-import { wipeOpenDesign } from '../open-design/full-wipe';
+import { dispatchConversationMessage, isPureConversationPhase, type MessageRouterEngine } from './message-router';
+import {
+  resetPhase as resetPhaseModule,
+  resetSprint as resetSprintModule,
+  getResetPreview as getResetPreviewModule,
+  type ResetEngineContext,
+  type ResetPreview,
+} from './reset';
+import {
+  completePipeline as completePipelineModule,
+  failPhase as failPhaseModule,
+  advanceToNextPhase as advanceToNextPhaseModule,
+  advancePhase as advancePhaseModule,
+  abortPipeline as abortPipelineModule,
+  pausePipeline as pausePipelineModule,
+  resumePipeline as resumePipelineModule,
+  recoverInterruptedPipelines as recoverInterruptedPipelinesModule,
+  type LifecycleEngineContext,
+  type CompletePipelineOptions,
+  type FailPhaseOptions,
+} from './lifecycle';
+import type { PipelineEngineContext } from './handlers/context';
+import {
+  runArchitecturePhase1Map as runArchitecturePhase1MapModule,
+  handleArchitecturePhase2TriageMessage as handleArchitecturePhase2TriageMessageModule,
+  runArchitecturePhase3Diagnosis as runArchitecturePhase3DiagnosisModule,
+  handleArchitecturePhase4DecisionMessage as handleArchitecturePhase4DecisionMessageModule,
+  runArchitecturePhase5Spec as runArchitecturePhase5SpecModule,
+  handleArchitecturePhase6SpecValidationMessage as handleArchitecturePhase6SpecValidationMessageModule,
+  handleArchitecturePhase7SpecEnricherMessage as handleArchitecturePhase7SpecEnricherMessageModule,
+} from './handlers/architecture-review';
+import {
+  runSecurityPhase1 as runSecurityPhase1Module,
+  runSecurityPhase2 as runSecurityPhase2Module,
+  runSecurityPhase3 as runSecurityPhase3Module,
+  runSecurityPhase6 as runSecurityPhase6Module,
+  handleSecurityPhase4Message as handleSecurityPhase4MessageModule,
+  handleSecurityPhase5Message as handleSecurityPhase5MessageModule,
+  handleSecurityPhase7Message as handleSecurityPhase7MessageModule,
+  handleSecurityPhase9Message as handleSecurityPhase9MessageModule,
+  runResolutionTracker as runResolutionTrackerModule,
+} from './handlers/security';
+import {
+  runPhase2 as runPhase2Module,
+  runPhase4 as runPhase4Module,
+  runPhase9 as runPhase9Module,
+  runPhase11 as runPhase11Module,
+  handlePhase1Message as handlePhase1MessageModule,
+  handlePhase3Message as handlePhase3MessageModule,
+  handleTechPhaseMessage as handleTechPhaseMessageModule,
+  handlePhase10Message as handlePhase10MessageModule,
+  handlePhase12Message as handlePhase12MessageModule,
+  handlePhase9Message as handlePhase9MessageModule,
+  runPhase2Feature as runPhase2FeatureModule,
+  runPhase4Feature as runPhase4FeatureModule,
+} from './handlers/dev-feature';
+import {
+  runPhase2WithBriefing as runPhase2WithBriefingModule,
+  runDevV2Phase4DesignPlan as runDevV2Phase4DesignPlanModule,
+  runDevV2Phase6DesignLock as runDevV2Phase6DesignLockModule,
+  runDevV2Phase7PrdCompleto as runDevV2Phase7PrdCompletoModule,
+  runDevV2Phase12SpecGeneration as runDevV2Phase12SpecGenerationModule,
+  runDevV2Phase14Planner as runDevV2Phase14PlannerModule,
+  handleDevV2Phase12SpecReview as handleDevV2Phase12SpecReviewModule,
+  handlePhase1MessageDevV2 as handlePhase1MessageDevV2Module,
+  handlePhase3MessageDevV2 as handlePhase3MessageDevV2Module,
+  handleDevV2Phase13SpecEnricher as handleDevV2Phase13SpecEnricherModule,
+  finalizeDevV2ConversationPhase as finalizeDevV2ConversationPhaseModule,
+} from './handlers/development-v2';
 import { HarnessEngine } from '../harness-engine';
 import {
-  DISCOVERY_AGENT_ID,
   PRD_GENERATOR_ID,
-  PRD_VALIDATOR_ID,
-  SPRINT_VALIDATOR_ID,
-  SPEC_ENRICHER_ID,
-  SPEC_BUILDER_ID,
   SPEC_VALIDATOR_ID,
   TECH_DATABASE_ID,
   TECH_BACKEND_ID,
   TECH_FRONTEND_ID,
   TECH_SECURITY_ID,
-  RESOLUTION_TRACKER_ID,
-  FEAT_DISCOVERY_ID,
-  FEAT_PRD_GENERATOR_ID,
-  FEAT_PRD_VALIDATOR_ID,
-  FEAT_PRD_COMPLETO_ID,
   FEAT_TECH_DATABASE_ID,
   FEAT_TECH_BACKEND_ID,
   FEAT_TECH_FRONTEND_ID,
   FEAT_TECH_SECURITY_ID,
-  ARCHITECTURE_MAPPER_ID,
-  ARCHITECTURE_TARGET_TRIAGE_ID,
-  ARCHITECTURE_DIAGNOSTICIAN_ID,
-  ARCHITECTURE_DECISION_INTERVIEWER_ID,
-  ARCH_SPEC_VALIDATOR_ID,
-  ARCHITECTURE_SPEC_ENRICHER_ID,
-  PIPE2_PRD_COMPLETO_ID,
+  // 8A.4: DISCOVERY_AGENT_ID / PRD_VALIDATOR_ID / PIPE2_PRD_COMPLETO_ID /
+  // PIPE2_SPEC_BUILDER_ID / PIPE2_SPEC_VALIDATOR_ID / PIPE2_SPEC_ENRICHER_ID moved
+  // with the dev-v2 handler bodies into handlers/development-v2.ts.
+  // 8A.5: RESOLUTION_TRACKER_ID moved to handlers/security.ts;
+  // FEAT_PRD_GENERATOR_ID / FEAT_PRD_COMPLETO_ID moved to handlers/dev-feature.ts.
   PIPE2_TECH_FRONTEND_ID,
-  PIPE2_SPEC_BUILDER_ID,
-  PIPE2_SPEC_VALIDATOR_ID,
-  PIPE2_SPEC_ENRICHER_ID,
 } from '../seed-agents/index';
 import { SecurityAuditRunner } from '../security-audit-runner';
-import { runRepoProfiler } from '../repo-profiler';
-import type { PhaseCallbacks } from '../repo-profiler';
 import { parseSecurityFindings } from '../security-findings-parser';
 import {
   generatePipelineDocsId,
   getPipelineDocsContext,
   migrateLegacyDocsToFolder,
-  findConsolidatedSecurityReport,
-  findHarnessSprintsReadPath,
   migrateHarnessSprintsToPipelineDocs,
-  resolveHarnessSprintsPath,
-  resolvePrdPath,
 } from '../pipeline-paths';
 import {
-  ensureArchitectureReviewContext,
   getArchitectureReviewContext,
   patchArchitectureReviewManifest,
 } from '../architecture-review-paths';
@@ -157,234 +209,22 @@ function resolveModelForAgent(agent: AgentConfig | undefined | null): string | n
 // Constants
 // ---------------------------------------------------------------------------
 
-/** Conversation phases in the security pipeline (sendMessage is valid only in these). */
-export const SECURITY_CONVERSATION_PHASES = new Set([4, 5, 7, 9]);
-export const ARCHITECTURE_CONVERSATION_PHASES = new Set([2, 4, 6, 7, 9]);
+// Sprint 5 (SPEC v3 §4.4 / SO-1 end): the 4 *_CONVERSATION_PHASES aliases
+// (SECURITY / ARCHITECTURE / DEV / DEV_V2) that lived here are DELETED. They
+// were a Sprint 3 bridge kept only because ipc-handlers.ts imported 3 of them;
+// now ipc-handlers (and the store) derive conversation phases directly from
+// conversationPhasesOf(type) in pipeline.ts (the single source of truth). The
+// one remaining in-engine consumer — the auto-phase rejection guard in
+// sendMessage — now calls conversationPhasesOf(project.pipelineType) inline
+// (byte-identical: each alias WAS conversationPhasesOf(type)).
 
-/** Conversation phases in the dev/feature pipeline (sendMessage is valid only in these). */
-export const DEV_CONVERSATION_PHASES = new Set([1, 3, 5, 6, 7, 8, 9, 10, 12]);
-
-/**
- * Conversation phases in the development-v2 pipeline.
- * Phase 5 (Open Design Studio) is special: not a normal agent conversation but
- * included here so the engine treats it as a pausing phase.
- */
-// Alias dos conjuntos canonicos de pipeline.ts (fonte unica de verdade). Antes
-// re-declarados localmente com os mesmos valores — divergencia silenciosa numa
-// renumeracao era o mesmo modo de falha do bug do gate fase-14/15.
-export const DEV_V2_CONVERSATION_PHASES = DEVELOPMENT_V2_CONVERSATION_PHASES;
-
-/** Auto-advance phases: these transition to the next phase automatically. */
-const AUTO_PHASES = new Set([2, 4, 9, 11]);
-
-/** Loop phases (Coder/Evaluator): only one allowed globally at a time. */
-const LOOP_PHASES = new Set([13, 14]);
-
-/** Phases that can be reset by the user. */
-const RESETABLE_PHASES = new Set([1, 2, 4, 9, 11, 12]);
-
-// ---------------------------------------------------------------------------
-// Security pipeline derived constants
-// ---------------------------------------------------------------------------
-
-/** Phases in the security pipeline that auto-advance. */
-const SECURITY_AUTO_PHASES = new Set([1, 2, 3, 6, 8]);
-
-/** Loop phases in the security pipeline (Coder=10, Evaluator=11). */
-const SECURITY_LOOP_PHASES = new Set([10, 11]);
-
-/** Phases in the security pipeline that can be reset by the user. */
-const SECURITY_RESETABLE_PHASES = new Set([1, 2, 3, 6, 8, 9]);
-
-/** Phase number -> human-readable name (security pipeline). */
-const SECURITY_PHASE_NAMES: Record<number, string> = Object.fromEntries(
-  SECURITY_PIPELINE_PHASES.map((p) => [p.number, p.name]),
-);
-
-/** Phase number -> agent ID (security pipeline). */
-const SECURITY_PHASE_AGENT_IDS: Record<number, string> = Object.fromEntries(
-  SECURITY_PIPELINE_PHASES.map((p) => [p.number, p.agentId]),
-);
-
-/**
- * Artifact map for security pipeline reset.
- * Files paths are relative to project.projectPath.
- */
-const SECURITY_PHASE_ARTIFACT_MAP: Record<
-  number,
-  { files: string[]; fromPhase: number; wipeSprints: boolean }
-> = {
-  1: { files: ['.lionclaw/manifest.json'], fromPhase: 1, wipeSprints: true },
-  2: { files: [], fromPhase: 2, wipeSprints: true },
-  3: { files: [], fromPhase: 3, wipeSprints: true },
-  6: { files: [], fromPhase: 6, wipeSprints: true },
-  8: { files: [], fromPhase: 8, wipeSprints: true },
-  9: { files: [], fromPhase: 9, wipeSprints: false },
-};
-
-// ---------------------------------------------------------------------------
-// Feature pipeline derived constants
-// ---------------------------------------------------------------------------
-
-/** Phases in the feature pipeline that auto-advance. */
-const FEATURE_AUTO_PHASES = new Set([2, 4, 9, 11]);
-
-/** Loop phases in the feature pipeline (Coder=13, Evaluator=14). */
-const FEATURE_LOOP_PHASES = new Set([13, 14]);
-
-/** Phases in the feature pipeline that can be reset by the user. */
-const FEATURE_RESETABLE_PHASES = new Set([1, 2, 4, 9, 11, 12]);
-
-/** Phase number -> human-readable name (feature pipeline). */
-const FEATURE_PHASE_NAMES: Record<number, string> = Object.fromEntries(
-  FEATURE_PIPELINE_PHASES.map((p) => [p.number, p.name]),
-);
-
-/** Phase number -> agent ID (feature pipeline). */
-const FEATURE_PHASE_AGENT_IDS: Record<number, string> = Object.fromEntries(
-  FEATURE_PIPELINE_PHASES.map((p) => [p.number, p.agentId]),
-);
-
-/**
- * Artifact map para reset da feature pipeline.
- * Caminhos de arquivo relativos a project.projectPath.
- * O arquivo feature-discovery-notes tem nome dinamico (timestamp), por isso
- * o reset da fase 1 nao pode deletar o arquivo pelo nome, deleta apenas mensagens do DB.
- */
-const FEATURE_PHASE_ARTIFACT_MAP: Record<
-  number,
-  { files: string[]; fromPhase: number; wipeSprints: boolean }
-> = {
-  1: { files: ['stories-requisitos.md', 'PRD.md', 'SPEC.md'], fromPhase: 1, wipeSprints: true },
-  2: { files: ['stories-requisitos.md', 'PRD.md', 'SPEC.md'], fromPhase: 2, wipeSprints: true },
-  4: { files: ['PRD.md', 'SPEC.md'], fromPhase: 4, wipeSprints: true },
-  9: { files: ['SPEC.md'], fromPhase: 9, wipeSprints: true },
-  11: { files: [], fromPhase: 11, wipeSprints: true },
-  12: { files: [], fromPhase: 12, wipeSprints: false },
-};
-
-// ---------------------------------------------------------------------------
-// Architecture-review pipeline derived constants
-// ---------------------------------------------------------------------------
-
-/** Phases in the architecture-review pipeline that auto-advance. */
-const ARCHITECTURE_AUTO_PHASES = new Set([1, 3, 5, 8]);
-
-/** Loop phases in the architecture-review pipeline (Coder=10, Evaluator=11). */
-const ARCHITECTURE_LOOP_PHASES = new Set([10, 11]);
-
-/** Phases in the architecture-review pipeline that can be reset by the user. */
-const ARCHITECTURE_RESETABLE_PHASES = new Set([1, 2, 3, 4, 5, 8, 9]);
-
-/** Phase number -> human-readable name (architecture-review pipeline). */
-const ARCHITECTURE_PHASE_NAMES: Record<number, string> = Object.fromEntries(
-  ARCHITECTURE_REVIEW_PIPELINE_PHASES.map((p) => [p.number, p.name]),
-);
-
-/** Phase number -> agent ID (architecture-review pipeline). */
-const ARCHITECTURE_PHASE_AGENT_IDS: Record<number, string> = Object.fromEntries(
-  ARCHITECTURE_REVIEW_PIPELINE_PHASES.map((p) => [p.number, p.agentId]),
-);
-
-/**
- * Artifact map for architecture-review pipeline reset (per SPEC §9 reset table).
- * Files are paths *relative to the runDir* — handler do reset combina com
- * `<runDir>` resolvido via `getArchitectureReviewContext`.
- *
- * Convencao: o nome literal aqui e o stem do basename (sem `<runId>`),
- * porque o reset handler interpola `<runId>` real ao apagar.
- *
- * Reset rules:
- *  - Reset fase 1: deleta tudo do runDir (representado por '*' aqui).
- *  - Reset fase N: deleta artefatos de N..MAX (em §9 da SPEC).
- */
-const ARCHITECTURE_PHASE_ARTIFACT_MAP: Record<
-  number,
-  { files: string[]; fromPhase: number; wipeSprints: boolean }
-> = {
-  1: { files: ['*'],                                                                                                  fromPhase: 1, wipeSprints: true  },
-  2: { files: ['ArchitectureCandidates', 'ArchitectureDiagnosis', 'ArchitectureDecisions', 'SPEC', 'sprints'],         fromPhase: 2, wipeSprints: true  },
-  3: { files: ['ArchitectureDiagnosis', 'ArchitectureDecisions', 'SPEC', 'sprints'],                                   fromPhase: 3, wipeSprints: true  },
-  4: { files: ['ArchitectureDecisions', 'SPEC', 'sprints'],                                                            fromPhase: 4, wipeSprints: true  },
-  5: { files: ['SPEC', 'sprints'],                                                                                     fromPhase: 5, wipeSprints: true  },
-  8: { files: ['sprints'],                                                                                             fromPhase: 8, wipeSprints: true  },
-  9: { files: [],                                                                                                      fromPhase: 9, wipeSprints: false },
-};
-
-// ---------------------------------------------------------------------------
-// Development-v2 pipeline derived constants
-// ---------------------------------------------------------------------------
-
-/** Phases in the development-v2 pipeline that auto-advance. */
-const DEV_V2_AUTO_PHASES = DEVELOPMENT_V2_AUTO_PHASES;
-
-/** Loop phases in the development-v2 pipeline (Coder=16, Evaluator=17). */
-const DEV_V2_LOOP_PHASES = DEVELOPMENT_V2_LOOP_PHASES;
-
-/** Phase number -> human-readable name (development-v2 pipeline). */
-const DEV_V2_PHASE_NAMES: Record<number, string> = Object.fromEntries(
-  DEVELOPMENT_V2_PIPELINE_PHASES.map((p) => [p.number, p.name]),
-);
-
-/** Phase number -> agent ID (development-v2 pipeline). */
-const DEV_V2_PHASE_AGENT_IDS: Record<number, string> = Object.fromEntries(
-  DEVELOPMENT_V2_PIPELINE_PHASES.map((p) => [p.number, p.agentId]),
-);
-
-/**
- * Artifact map for development-v2 pipeline reset.
- * Files paths are relative to the pipeline docs directory
- * (<projectPath>/docs/Docs<pipelineDocsId>/).
- */
-const DEV_V2_PHASE_ARTIFACT_MAP: Record<
-  number,
-  { files: string[]; fromPhase: number; wipeSprints: boolean }
-> = {
-  1:  { files: [], fromPhase: 1,  wipeSprints: true  },
-  2:  { files: [], fromPhase: 2,  wipeSprints: true  },
-  3:  { files: [], fromPhase: 3,  wipeSprints: true  },
-  // Fase 4 (Design Plan): gera o prompt oficial que a fase 5 enviara ao OD.
-  4:  { files: [], fromPhase: 4,  wipeSprints: true  },
-  // Fase 5 (Open Design Studio): reset faz o FULL-WIPE do design via
-  // wipeOpenDesign (ramo dev-v2 em resetPhase, abaixo): para o daemon, apaga
-  // o projeto do sidecar (.od/projects/<id>) e o snapshot do lock
-  // (`<docs>/design/`), e ZERA os ponteiros de config (locked,
-  // openDesignProjectId, conversationId, initialPromptHash). PRESERVA o
-  // `open-design-prompt.md` (fase 4) — ao reabrir, o bootstrap recria
-  // projeto+conversa e reinjeta o prompt, gerando o primeiro design do zero.
-  // (files:[] aqui porque a delecao real e feita pelo wipeOpenDesign.)
-  5:  { files: [], fromPhase: 5,  wipeSprints: true  },
-  // Fase 6 (Design Lock auto): nao e resetavel diretamente (fora dos Sets
-  // RESETABLE); o full-wipe acontece pelo reset da fase 5 ou via destructiveUnlock.
-  6:  { files: [], fromPhase: 5,  wipeSprints: true  },
-  7:  { files: [], fromPhase: 7,  wipeSprints: true  },
-  8:  { files: [], fromPhase: 8,  wipeSprints: false },
-  9:  { files: [], fromPhase: 9,  wipeSprints: false },
-  10: { files: [], fromPhase: 10, wipeSprints: false },
-  11: { files: [], fromPhase: 11, wipeSprints: false },
-  12: { files: [], fromPhase: 12, wipeSprints: true  },
-  13: { files: [], fromPhase: 13, wipeSprints: false },
-  14: { files: [], fromPhase: 14, wipeSprints: true  },
-  15: { files: [], fromPhase: 15, wipeSprints: false },
-};
-
-function buildDevV2StoryCoverageMap(stories: string | null): string {
-  if (!stories?.trim()) return '- (user stories ausentes)';
-  const lines = stories.split(/\r?\n/);
-  const result: string[] = [];
-  for (const line of lines) {
-    const match = line.match(/\b(US|UC)-?\d{1,3}\b/i);
-    if (!match) continue;
-    const id = match[0].toUpperCase().replace(/^([A-Z]+)-?(\d+)$/, (_m, p, n) => `${p}-${String(n).padStart(2, '0')}`);
-    const title = line
-      .replace(/^#+\s*/, '')
-      .replace(/\*\*/g, '')
-      .replace(new RegExp(`^${id.replace('-', '[- ]?')}\\s*[—\\-:]*\\s*`, 'i'), '')
-      .trim();
-    if (title) result.push(`- ${id}: ${title}`);
-  }
-  return result.length > 0 ? Array.from(new Set(result)).join('\n') : '- (sem IDs de user story detectados)';
-}
+// Sprint 3 (SPEC v3 §4.2): the per-type AUTO/LOOP/RESETABLE Sets and the
+// name/agentId/artifact Records were moved to ./registry. The auto/loop/
+// resetable wrappers now delegate to the pure canonical derivations in
+// pipeline.ts (single source of truth). The literal Sets are deleted; this
+// file imports the dispatch wrappers + the dev-legacy PHASE_NAMES/
+// PHASE_AGENT_IDS Records (still referenced directly at fallback call-sites)
+// from ./registry.
 
 // ---------------------------------------------------------------------------
 // Architecture-review phase 4 — decision validation helpers
@@ -475,51 +315,9 @@ export function validateDecisionsMd(md: string): DecisionValidation {
  * development-v2 projects use DEVELOPMENT_V2_PIPELINE_PHASES;
  * all others use PIPELINE_PHASES.
  */
-function getPhasesForProject(project: { pipelineType?: string }): readonly PhaseDefinition[] {
-  if (project.pipelineType === 'security') return SECURITY_PIPELINE_PHASES;
-  if (project.pipelineType === 'feature') return FEATURE_PIPELINE_PHASES;
-  if (project.pipelineType === 'architecture-review') return ARCHITECTURE_REVIEW_PIPELINE_PHASES;
-  if (project.pipelineType === 'development-v2') return DEVELOPMENT_V2_PIPELINE_PHASES;
-  return PIPELINE_PHASES;
-}
-
-/** Returns the auto-advance phase set for the given project. */
-function getAutoPhases(project: { pipelineType?: string }): Set<number> {
-  if (project.pipelineType === 'security') return SECURITY_AUTO_PHASES;
-  if (project.pipelineType === 'feature') return FEATURE_AUTO_PHASES;
-  if (project.pipelineType === 'architecture-review') return ARCHITECTURE_AUTO_PHASES;
-  if (project.pipelineType === 'development-v2') return DEV_V2_AUTO_PHASES;
-  return AUTO_PHASES;
-}
-
-/** Returns the loop phase set for the given project. */
-function getLoopPhases(project: { pipelineType?: string }): Set<number> {
-  if (project.pipelineType === 'security') return SECURITY_LOOP_PHASES;
-  if (project.pipelineType === 'feature') return FEATURE_LOOP_PHASES;
-  if (project.pipelineType === 'architecture-review') return ARCHITECTURE_LOOP_PHASES;
-  if (project.pipelineType === 'development-v2') return DEV_V2_LOOP_PHASES;
-  return LOOP_PHASES;
-}
-
-/**
- * Returns the resetable phase set for the given project.
- * For development-v2, the resetable set depends on whether the Design Lock has
- * been applied (config.openDesign.locked === true).
- */
-function getResetablePhases(
-  project: { pipelineType?: string; config?: { openDesign?: { locked?: boolean } } },
-): Set<number> {
-  if (project.pipelineType === 'security') return SECURITY_RESETABLE_PHASES;
-  if (project.pipelineType === 'feature') return FEATURE_RESETABLE_PHASES;
-  if (project.pipelineType === 'architecture-review') return ARCHITECTURE_RESETABLE_PHASES;
-  if (project.pipelineType === 'development-v2') {
-    const locked = project.config?.openDesign?.locked === true;
-    return locked
-      ? DEVELOPMENT_V2_RESETABLE_PHASES_AFTER_LOCK
-      : DEVELOPMENT_V2_RESETABLE_PHASES_BEFORE_LOCK;
-  }
-  return RESETABLE_PHASES;
-}
+// Sprint 3 (SPEC v3 §4.2): getPhasesForProject / getAutoPhases / getLoopPhases /
+// getResetablePhases moved to ./registry (wrappers now delegate to the pure
+// canonical derivations in pipeline.ts). Imported back at the top of this file.
 
 /**
  * Returns true if the project has destructive-unlock capability available.
@@ -532,182 +330,19 @@ export function canDestructiveUnlock(
   return project.pipelineType === 'development-v2' && project.config?.openDesign?.locked === true;
 }
 
-/**
- * Returns the architecture-review specific auto-greeting for conversation
- * phases. Kept separate from the legacy development greetings so this pipeline
- * can never fall through to Backend/Frontend PRD/stories instructions.
- */
-export function getArchitectureReviewConversationGreeting(
-  phase: number,
-  projectName: string,
-): string | null {
-  switch (phase) {
-    case 2:
-      return (
-        `Projeto "${projectName}" (architecture-review). Inicie a triagem de alvos arquiteturais. ` +
-        `Leia o Architecture Map gerado na fase anterior, proponha candidatos numerados de aprofundamento, ` +
-        `recomende um candidato e aguarde a escolha do usuario.`
-      );
-    case 4:
-      return (
-        `Projeto "${projectName}" (architecture-review). Inicie a entrevista de decisao arquitetural. ` +
-        `Use Map, Candidates e Diagnosis como contexto, conduza uma pergunta por vez, registre decisoes fechadas ` +
-        `no arquivo ArchitectureDecisions do run e sugira fechar quando os pontos essenciais estiverem cobertos.`
-      );
-    case 6:
-      return (
-        `Projeto "${projectName}" (architecture-review). Inicie a validacao da SPEC arquitetural. ` +
-        `Leia a SPEC e os artefatos Architecture Map, Candidates, Diagnosis e Decisions. ` +
-        `Nao procure PRD.md nem stories-requisitos.md; este pipeline usa artefatos arquiteturais como fonte.`
-      );
-    case 7:
-      return (
-        `Projeto "${projectName}" (architecture-review). Inicie o enriquecimento da SPEC arquitetural. ` +
-        `Leia a SPEC e os artefatos Architecture Map, Candidates, Diagnosis e Decisions. ` +
-        `Enriqueça apenas gaps tecnicos de arquitetura, contratos, erros, permissoes, rollback, testes e criterios de aceite. ` +
-        `Nao procure PRD.md, stories-requisitos.md ou design-contract.json.`
-      );
-    case 9:
-      return (
-        `Projeto "${projectName}" (architecture-review). Inicie a validacao do plano de sprints. ` +
-        `Revise se os sprints implementam a SPEC arquitetural e se mantem rastreabilidade com as decisoes do run.`
-      );
-    default:
-      return `Inicie a fase ${phase} do projeto "${projectName}" (architecture-review).`;
-  }
-}
+// Sub-phase 8C.1 (SPEC v3 §4.9): getArchitectureReviewConversationGreeting moved
+// verbatim to ./greetings. Re-exported here so phase-helpers.ts (which re-exports
+// it from './index') stays unchanged (INV-17).
+export { getArchitectureReviewConversationGreeting };
 
-/** Returns the human-readable name for a phase in the context of the given project. */
-function getPhaseName(phaseNumber: number, project: { pipelineType?: string } | undefined): string | undefined {
-  if (!project) return PHASE_NAMES[phaseNumber];
-  if (project.pipelineType === 'security') return SECURITY_PHASE_NAMES[phaseNumber];
-  if (project.pipelineType === 'feature') return FEATURE_PHASE_NAMES[phaseNumber];
-  if (project.pipelineType === 'architecture-review') return ARCHITECTURE_PHASE_NAMES[phaseNumber];
-  if (project.pipelineType === 'development-v2') return DEV_V2_PHASE_NAMES[phaseNumber];
-  return PHASE_NAMES[phaseNumber];
-}
-
-/**
- * Resolve a phase number by agentId for the project's pipeline type.
- * Returns undefined if no phase uses that agent.
- *
- * Use this instead of hardcoding phase numbers like `pipelineType === 'security' ? 8 : 11`.
- * Single source of truth: the *_PIPELINE_PHASES arrays in src/types/pipeline.ts.
- */
-export function getPhaseNumberForAgent(
-  project: { pipelineType?: string },
-  agentId: string,
-): number | undefined {
-  return getPhasesForProject(project).find((p) => p.agentId === agentId)?.number;
-}
-
-/** Returns the agent ID for a phase in the context of the given project. */
-export function getPhaseAgentId(phaseNumber: number, project: { pipelineType?: string }): string | undefined {
-  if (project.pipelineType === 'security') return SECURITY_PHASE_AGENT_IDS[phaseNumber];
-  if (project.pipelineType === 'feature') return FEATURE_PHASE_AGENT_IDS[phaseNumber];
-  if (project.pipelineType === 'architecture-review') return ARCHITECTURE_PHASE_AGENT_IDS[phaseNumber];
-  if (project.pipelineType === 'development-v2') return DEV_V2_PHASE_AGENT_IDS[phaseNumber];
-  return PHASE_AGENT_IDS[phaseNumber];
-}
-
-/** Returns the artifact map entry for a phase in the context of the given project. */
-function getPhaseArtifactMap(
-  phaseNumber: number,
-  project: { pipelineType?: string },
-): { files: string[]; fromPhase: number; wipeSprints: boolean } | undefined {
-  if (project.pipelineType === 'security') return SECURITY_PHASE_ARTIFACT_MAP[phaseNumber];
-  if (project.pipelineType === 'feature') return FEATURE_PHASE_ARTIFACT_MAP[phaseNumber];
-  if (project.pipelineType === 'architecture-review') return ARCHITECTURE_PHASE_ARTIFACT_MAP[phaseNumber];
-  if (project.pipelineType === 'development-v2') return DEV_V2_PHASE_ARTIFACT_MAP[phaseNumber];
-  return PHASE_ARTIFACT_MAP[phaseNumber];
-}
-
-/** Returns the maximum phase number for the given project type. */
-function getMaxPhase(project: { pipelineType?: string }): number {
-  const phases = getPhasesForProject(project);
-  return phases.reduce((max, p) => Math.max(max, p.number), 0);
-}
-
-/**
- * Mapping from a resetable phase number to the artifact files it produced,
- * the minimum phase_number to delete from the DB tables, and whether all
- * harness_sprints for the project should be wiped.
- *
- * File paths are relative to project.projectPath.
- */
-const PHASE_ARTIFACT_MAP: Record<
-  number,
-  { files: string[]; fromPhase: number; wipeSprints: boolean }
-> = {
-  1: {
-    files: ['discovery-notes.md', 'stories-requisitos.md', 'PRD.md', 'SPEC.md'],
-    fromPhase: 1,
-    wipeSprints: true,
-  },
-  2: {
-    files: ['stories-requisitos.md', 'PRD.md', 'SPEC.md'],
-    fromPhase: 2,
-    wipeSprints: true,
-  },
-  4: {
-    files: ['PRD.md', 'SPEC.md'],
-    fromPhase: 4,
-    wipeSprints: true,
-  },
-  9: {
-    files: ['SPEC.md'],
-    fromPhase: 9,
-    wipeSprints: true,
-  },
-  11: {
-    files: [],
-    fromPhase: 11,
-    wipeSprints: true,
-  },
-  12: {
-    files: [],
-    fromPhase: 12,
-    wipeSprints: false,
-  },
-};
-
-/** Phase number -> human-readable name. */
-const PHASE_NAMES: Record<number, string> = {
-  1: 'Discovery',
-  2: 'PRD Generator (Modo 1)',
-  3: 'PRD Validator',
-  4: 'PRD Generator (Modo 2)',
-  5: 'Tech: Database',
-  6: 'Tech: Backend',
-  7: 'Tech: Frontend',
-  8: 'Tech: Security',
-  9: 'Spec Generation',
-  91: 'Spec Generation (Validator)',
-  10: 'Spec Enricher',
-  11: 'Planner',
-  12: 'Sprint Validator',
-  13: 'Coder',
-  14: 'Evaluator',
-};
-
-/** Phase number -> agent id used for that phase. */
-const PHASE_AGENT_IDS: Record<number, string> = {
-  1: DISCOVERY_AGENT_ID,
-  2: PRD_GENERATOR_ID,
-  3: PRD_VALIDATOR_ID,
-  4: PRD_GENERATOR_ID,
-  5: TECH_DATABASE_ID,
-  6: TECH_BACKEND_ID,
-  7: TECH_FRONTEND_ID,
-  8: TECH_SECURITY_ID,
-  9: SPEC_BUILDER_ID,
-  91: SPEC_VALIDATOR_ID,
-  10: SPEC_ENRICHER_ID,
-  11: 'harness-planner',
-  12: SPRINT_VALIDATOR_ID,
-  13: 'harness-coder',
-  14: 'harness-evaluator',
-};
+// Sprint 3 (SPEC v3 §4.2): getPhaseName / getPhaseNumberForAgent /
+// getPhaseAgentId / getPhaseArtifactMap / getMaxPhase and the dev-legacy
+// PHASE_ARTIFACT_MAP / PHASE_NAMES / PHASE_AGENT_IDS Records moved to ./registry.
+// getPhaseAgentId and getPhaseNumberForAgent stay re-exported from this module
+// (phase-helpers.ts re-exports them from './index'; T-1 / INV-17: both keep
+// their OBJECT-FIRST signatures). They are imported from ./registry at the top
+// of this file (used internally) and re-exported here for phase-helpers.ts.
+export { getPhaseAgentId, getPhaseNumberForAgent };
 
 /** Template for discovery-notes.md created at pipeline start. */
 const DISCOVERY_NOTES_TEMPLATE = `# Discovery Notes
@@ -815,13 +450,10 @@ interface PhaseState {
    * "pior" estado entre todos os rounds: se algum marcar `unknown`/`not_reported`,
    * a fase agregada herda o pior sinal (conservador).
    */
-  phaseMetricAccum: Map<number, SpawnAgentResult['metrics'] & {
-    model: string;
-    runtime: AgentConfig['runtime'];
-    provider?: string;
-    costEstimationKind?: 'subscription-equivalent-payg';
-    unknownRoundCount: number;
-  }>;
+  // 8C.2: tipo do accumulator movido para metrics.ts (AccumulatedMetrics).
+  // Estruturalmente identico ao shape inline anterior (SpawnAgentResult['metrics']
+  // & { model, runtime, provider?, costEstimationKind?, unknownRoundCount }).
+  phaseMetricAccum: Map<number, AccumulatedMetrics>;
   /** Phases 13-14: current sprint being executed (0-based index). */
   currentSprintIndex: number;
 }
@@ -900,60 +532,14 @@ interface SpawnAgentOptions {
 }
 
 // ---------------------------------------------------------------------------
-// Helper: direct SQL update for pipeline columns (not in updateHarnessProject)
+// Pipeline-column writes (INV-13 / BUG-21)
+//
+// The raw `UPDATE harness_projects SET ...` now lives in db.ts
+// (`updateHarnessProjectPipelineColumns`), so pipeline-engine carries ZERO
+// inline SQL. `updateProjectColumns` (below) is the single class entry point:
+// it calls that db.ts helper then emits `pipeline:project-updated` so the
+// renderer stays in sync. Engine code must never call the db helper directly.
 // ---------------------------------------------------------------------------
-
-function updateHarnessProjectPipelineColumns(
-  projectId: string,
-  columns: {
-    pipelineCurrentPhase?: number | null;
-    pipelineStartPhase?: number | null;
-    discoveryNotesPath?: string | null;
-    prdPath?: string | null;
-    status?: string;
-    pipelineSprintIndex?: number;
-    pipelineDiscoveryBlock?: number;
-  },
-): void {
-  const db = getDb();
-  const fields: string[] = [];
-  const values: unknown[] = [];
-
-  if (columns.pipelineCurrentPhase !== undefined) {
-    fields.push('pipeline_current_phase = ?');
-    values.push(columns.pipelineCurrentPhase);
-  }
-  if (columns.pipelineStartPhase !== undefined) {
-    fields.push('pipeline_start_phase = ?');
-    values.push(columns.pipelineStartPhase);
-  }
-  if (columns.discoveryNotesPath !== undefined) {
-    fields.push('discovery_notes_path = ?');
-    values.push(columns.discoveryNotesPath);
-  }
-  if (columns.prdPath !== undefined) {
-    fields.push('prd_path = ?');
-    values.push(columns.prdPath);
-  }
-  if (columns.status !== undefined) {
-    fields.push('status = ?');
-    values.push(columns.status);
-  }
-  if (columns.pipelineSprintIndex !== undefined) {
-    fields.push('pipeline_sprint_index = ?');
-    values.push(columns.pipelineSprintIndex);
-  }
-  if (columns.pipelineDiscoveryBlock !== undefined) {
-    fields.push('pipeline_discovery_block = ?');
-    values.push(columns.pipelineDiscoveryBlock);
-  }
-
-  if (fields.length > 0) {
-    fields.push(`updated_at = datetime('now')`);
-    values.push(projectId);
-    db.prepare(`UPDATE harness_projects SET ${fields.join(', ')} WHERE id = ?`).run(...values);
-  }
-}
 
 // ---------------------------------------------------------------------------
 // Concurrency: project lock per-project (S4.2 — Onda 4)
@@ -1068,21 +654,19 @@ export class PipelineEngine {
     phase: number,
     accumulatedRef: { text: string; completed: boolean },
   ): (chunk: string) => void {
-    return (chunk: string) => {
-      const combined = accumulatedRef.text + chunk;
-      accumulatedRef.text = combined;
-
-      if (!accumulatedRef.completed && combined.includes(this.PHASE_COMPLETE_MARKER)) {
-        accumulatedRef.completed = true;
+    // 8B: corpo movido para stream.ts (makeConversationOnText free fn). O metodo
+    // permanece na classe (exposto via ctx). O side-effect de conclusao
+    // (pipeline:agent-completed + log) e injetado para preservar comportamento.
+    return makeConversationOnText({
+      projectId,
+      phase,
+      accumulatedRef,
+      phaseCompleteMarker: this.PHASE_COMPLETE_MARKER,
+      onPhaseComplete: () => {
         emitIPC('pipeline:agent-completed', { projectId });
         logger.info({ projectId, phase }, 'Agent signaled PHASE_COMPLETE');
-      }
-
-      const cleaned = chunk.replace(this.PHASE_COMPLETE_MARKER, '');
-      if (cleaned.length > 0) {
-        emitIPC('pipeline:stream', { projectId, phase, type: 'text', content: cleaned });
-      }
-    };
+      },
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -1136,10 +720,78 @@ export class PipelineEngine {
   }
 
   private isConversationPhase(phase: number, project?: { pipelineType?: string }): boolean {
-    if (project) {
-      return !getAutoPhases(project).has(phase) && !getLoopPhases(project).has(phase);
+    // Sprint 4 (SPEC §4.6): derived from the message-router module. This is the
+    // PURE `!auto && !loop` predicate WITHOUT the conversation-over-auto
+    // overrides — it drives the `awaitingUser` flag of pipeline:phase-changed
+    // and the greeting auto-send, and must stay byte-identical to the old inline
+    // computation. The routing TABLE (resolveConversationDescriptor) separately
+    // includes the override phases (dev-9/feature-9/dev-v2-12) so a manual
+    // message on them routes; the two notions are intentionally distinct.
+    return isPureConversationPhase(phase, project);
+  }
+
+  /**
+   * Sprint 4 (SPEC §4.6, descriptor `resolveAgentId`): the EXACT tech-phase agent
+   * id the old sendMessage / handleDevV2Message dispatch used, kept here so the
+   * id mapping is provably identical to the original literals (not re-derived).
+   *  - dev/feature phases 5-8: isFeature ? FEAT_TECH_* : TECH_*
+   *  - dev-v2 phases 8-11: TECH_DATABASE_ID / TECH_BACKEND_ID /
+   *    PIPE2_TECH_FRONTEND_ID / TECH_SECURITY_ID
+   */
+  private resolveTechAgentIdForMessage(
+    project: { pipelineType?: string } | undefined,
+    phase: number,
+  ): string {
+    if (project?.pipelineType === 'development-v2') {
+      switch (phase) {
+        case 8: return TECH_DATABASE_ID;
+        case 9: return TECH_BACKEND_ID;
+        case 10: return PIPE2_TECH_FRONTEND_ID;
+        case 11: return TECH_SECURITY_ID;
+        default: return getPhaseAgentId(phase, project) ?? '';
+      }
     }
-    return !AUTO_PHASES.has(phase) && !LOOP_PHASES.has(phase);
+    const isFeature = project?.pipelineType === 'feature';
+    switch (phase) {
+      case 5: return isFeature ? FEAT_TECH_DATABASE_ID : TECH_DATABASE_ID;
+      case 6: return isFeature ? FEAT_TECH_BACKEND_ID : TECH_BACKEND_ID;
+      case 7: return isFeature ? FEAT_TECH_FRONTEND_ID : TECH_FRONTEND_ID;
+      case 8: return isFeature ? FEAT_TECH_SECURITY_ID : TECH_SECURITY_ID;
+      default: return getPhaseAgentId(phase, project ?? {}) ?? '';
+    }
+  }
+
+  /**
+   * Sprint 4 (SPEC §4.6 / INV-16 / RK-6): build the `MessageRouterEngine` view
+   * the router dispatches through. Each method is bound to `this` AT CALL TIME
+   * (this helper runs inside `sendMessage`, after any test has replaced an
+   * instance method), so late binding is preserved and spies on, e.g.,
+   * `handleDevV2Phase12SpecReview` are observed. The handlers stay methods of
+   * this class — the router never holds a free function nor a stale reference.
+   * Referencing each `this.handleX` here also keeps them "used" for the compiler.
+   */
+  private buildMessageRouterEngine(): MessageRouterEngine {
+    return {
+      handlePhase1Message: this.handlePhase1Message.bind(this),
+      handlePhase3Message: this.handlePhase3Message.bind(this),
+      handlePhase9Message: this.handlePhase9Message.bind(this),
+      handlePhase10Message: this.handlePhase10Message.bind(this),
+      handleTechPhaseMessage: this.handleTechPhaseMessage.bind(this),
+      handlePhase12Message: this.handlePhase12Message.bind(this),
+      handleSecurityPhase4Message: this.handleSecurityPhase4Message.bind(this),
+      handleSecurityPhase5Message: this.handleSecurityPhase5Message.bind(this),
+      handleSecurityPhase7Message: this.handleSecurityPhase7Message.bind(this),
+      handleSecurityPhase9Message: this.handleSecurityPhase9Message.bind(this),
+      handleArchitecturePhase2TriageMessage: this.handleArchitecturePhase2TriageMessage.bind(this),
+      handleArchitecturePhase4DecisionMessage: this.handleArchitecturePhase4DecisionMessage.bind(this),
+      handleArchitecturePhase6SpecValidationMessage: this.handleArchitecturePhase6SpecValidationMessage.bind(this),
+      handleArchitecturePhase7SpecEnricherMessage: this.handleArchitecturePhase7SpecEnricherMessage.bind(this),
+      handlePhase1MessageDevV2: this.handlePhase1MessageDevV2.bind(this),
+      handlePhase3MessageDevV2: this.handlePhase3MessageDevV2.bind(this),
+      handleDevV2Phase12SpecReview: this.handleDevV2Phase12SpecReview.bind(this),
+      handleDevV2Phase13SpecEnricher: this.handleDevV2Phase13SpecEnricher.bind(this),
+      buildDesignLockPathsBlock: this.buildDesignLockPathsBlock.bind(this),
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -1147,61 +799,8 @@ export class PipelineEngine {
   // -------------------------------------------------------------------------
 
   private recoverInterruptedPipelines(): void {
-    try {
-      const db = getDb();
-      const rows = db.prepare(
-        `SELECT id FROM harness_projects WHERE status = 'running' AND pipeline_current_phase IS NOT NULL`,
-      ).all() as { id: string }[];
-
-      for (const row of rows) {
-        logger.warn({ projectId: row.id }, 'Recovering interrupted pipeline — marking as interrupted');
-        // S4.2: libera lock orfao (RAM-only, mas em re-init da PipelineEngine
-        // dentro do mesmo process — se houver — e tambem por simetria com a
-        // semantica de recovery on boot do D4 da SPEC).
-        releaseProjectLock(row.id);
-        // S3 (Onda 3): pos-V48 the CHECK constraint accepts 'interrupted'.
-        // Pre-V48 we wrote 'paused' but emitted 'interrupted' over IPC — gambiarra.
-        // Now the persisted status equals the truth so DB and UI agree.
-        setProjectStatus(row.id, 'interrupted');
-        emitIPC('pipeline:phase-changed', {
-          projectId: row.id,
-          phase: null,
-          status: 'interrupted',
-          awaitingUser: true,
-        });
-      }
-
-      // Bug #33: metricas de fases AUTO ficavam com status='running' quando
-      // o app era interrompido no meio (ex: fase 6 PRD+, 11 Spec, 13 Planner).
-      // Resultado UI: card laranja "em andamento" eterno + clicar mostra
-      // "Aguardando mensagens..." porque a UI considera fase nao-concluida.
-      //
-      // Recovery: pra todo projeto que nao esta com status='running' AGORA
-      // (ja saneamos acima ou ja estava paused/interrupted), marcamos as
-      // metricas `running` orfas como `interrupted`. Se o artefato realmente
-      // foi escrito antes do crash, o engine ao re-rodar a fase vai
-      // sobrescrever a metrica pra `completed`. Sem o recovery, ficavam
-      // travadas indefinidamente.
-      const staleMetrics = db.prepare(`
-        SELECT m.id, m.project_id, m.phase_number
-        FROM pipeline_phase_metrics m
-        INNER JOIN harness_projects p ON p.id = m.project_id
-        WHERE m.status = 'running'
-          AND p.status != 'running'
-      `).all() as { id: number; project_id: string; phase_number: number }[];
-
-      for (const m of staleMetrics) {
-        db.prepare(
-          `UPDATE pipeline_phase_metrics SET status = 'interrupted', completed_at = datetime('now') WHERE id = ?`,
-        ).run(m.id);
-        logger.warn(
-          { projectId: m.project_id, phase: m.phase_number },
-          'Recovering stale running phase metric — marking as interrupted',
-        );
-      }
-    } catch (err) {
-      logger.error({ err }, 'Failed to recover interrupted pipelines');
-    }
+    // Sprint 7 (SPEC §4.5): boot recovery moved to lifecycle.ts (verbatim).
+    recoverInterruptedPipelinesModule();
   }
 
   // -------------------------------------------------------------------------
@@ -1299,7 +898,7 @@ export class PipelineEngine {
       // Auto-trigger the first AI message so the agent starts the conversation
       // (e.g. Discovery asks questions, Spec Validator starts analysis, etc.)
       const greetingMsg = this.getConversationGreeting(startPhase, project.name, project);
-      await this.sendMessage(projectId, greetingMsg);
+      await this.sendMessage(projectId, greetingMsg, undefined, { isGreeting: true });
     }
     // Loop phases require explicit advancePhase call in normal flow
   }
@@ -1309,194 +908,11 @@ export class PipelineEngine {
    * The agent will then respond with its questions / analysis.
    * Accepts an optional project to handle security pipeline phases.
    */
-  private getConversationGreeting(phase: number, projectName: string, project?: { pipelineType?: string }): string {
-    // Architecture-review pipeline conversation phases. Keep this branch before
-    // the legacy development fallback; otherwise phases 6/7 look like
-    // Backend/Frontend tech phases and ask for PRD.md/stories-requisitos.md.
-    if (project?.pipelineType === 'architecture-review') {
-      return getArchitectureReviewConversationGreeting(phase, projectName)!;
-    }
-
-    // Development-v2 pipeline conversation phases
-    if (project?.pipelineType === 'development-v2') {
-      switch (phase) {
-        case 1:
-          return (
-            `Estou iniciando o projeto "${projectName}" com o pipeline Development 2.0. ` +
-            `Se apresente de forma breve e amigavel, explique que voce vai conduzir o Discovery ` +
-            `fazendo perguntas sobre Visao, User Stories, Requisitos, referencias visuais e contexto, ` +
-            `e ja faca a primeira pergunta.`
-          );
-        case 3:
-          return (
-            `Projeto "${projectName}" (Development 2.0). Se apresente brevemente como o validador de user stories, ` +
-            `explique que vai analisar o documento em busca de gaps e inconsistencias, ` +
-            `e comece a analise.`
-          );
-        case 5:
-          // Fase 5 nao tem agente conversacional: a UI eh o Open Design Studio
-          // dedicado (Phase4Container -> SessionConfigView -> BootstrappingView ->
-          // StudioView). Essa string so existe como fallback defensivo — se for
-          // exibida na UI, eh sinal de bug (algum caller pediu greeting para
-          // fase que nao usa chat).
-          return (
-            `Projeto "${projectName}" (Development 2.0). Fase 5: Open Design Studio. ` +
-            `Esta fase usa a UI dedicada do Studio — bootstrap, design e travamento ocorrem fora do chat.`
-          );
-        case 8:
-          return (
-            `Projeto "${projectName}" (Development 2.0). Se apresente brevemente como o especialista em Database, ` +
-            `explique que vai conduzir as decisoes tecnicas de banco de dados considerando o design aprovado, ` +
-            `e comece a discussao. Quando o usuario confirmar com APROVAR, a fase esta concluida.`
-          );
-        case 9:
-          return (
-            `Projeto "${projectName}" (Development 2.0). Se apresente brevemente como o especialista em Backend, ` +
-            `explique que vai conduzir as decisoes tecnicas de backend considerando o design aprovado, ` +
-            `e comece a discussao. Quando o usuario confirmar com APROVAR, a fase esta concluida.`
-          );
-        case 10:
-          return (
-            `Projeto "${projectName}" (Development 2.0). Se apresente brevemente como o especialista em Frontend Tecnico, ` +
-            `explique que vai conduzir as decisoes tecnicas de frontend considerando o design lock aprovado, ` +
-            `e comece a discussao. Quando o usuario confirmar com APROVAR, a fase esta concluida.`
-          );
-        case 11:
-          return (
-            `Projeto "${projectName}" (Development 2.0). Se apresente brevemente como o especialista em Security, ` +
-            `explique que vai conduzir as decisoes tecnicas de seguranca considerando o design aprovado, ` +
-            `e comece a discussao. Quando o usuario confirmar com APROVAR, a fase esta concluida.`
-          );
-        case 13:
-          return (
-            `Projeto "${projectName}" (Development 2.0). Se apresente brevemente como o enriquecedor de SPEC, ` +
-            `explique que vai analisar a spec buscando gaps, edge cases e melhorias de acordo com o design lock, ` +
-            `e comece a analise.`
-          );
-        case 15:
-          return (
-            `Projeto "${projectName}" (Development 2.0). Se apresente brevemente como o validador de sprints, ` +
-            `explique que vai revisar o plano de sprints verificando coerencia, completude e alinhamento com o design lock, ` +
-            `e comece a revisao.`
-          );
-        default:
-          return `Inicie a fase ${phase} do projeto "${projectName}" (Development 2.0).`;
-      }
-    }
-
-    // Security pipeline conversation phases
-    if (project?.pipelineType === 'security') {
-      switch (phase) {
-        case 4:
-          // Skeptic Security: validates which findings are genuine security issues
-          return (
-            `Projeto "${projectName}". Se apresente brevemente como o Validador Cetico de Seguranca, ` +
-            `explique que vai revisar o relatorio com ceticismo focado em seguranca (falsos positivos, ` +
-            `priorizacao por impacto de negocio, quais corrigir ja vs deferir) e comece a analise. ` +
-            `Ao final, peca ao usuario confirmacao ou ajustes antes de avancar para o Skeptic Quality.`
-          );
-        case 5:
-          // Skeptic Quality: validates quality/coverage of the (already skeptic-security-reviewed) report
-          return (
-            `Projeto "${projectName}". Se apresente brevemente como o Validador Cetico de Qualidade, ` +
-            `explique que o Skeptic Security ja revisou os findings e voce agora foca em qualidade: ` +
-            `informacoes suficientes para implementar, gaps de cobertura, qualidade das solucoes. ` +
-            `Ao final, peca ao usuario confirmacao ou ajustes antes de avancar para geracao de SPEC.`
-          );
-        case 7:
-          return (
-            `Projeto "${projectName}". Se apresente brevemente como o enriquecedor de SPEC de seguranca, ` +
-            `explique que vai analisar a spec de correcoes buscando gaps, edge cases e melhorias, ` +
-            `e comece a analise.`
-          );
-        case 9:
-          return (
-            `Projeto "${projectName}". Se apresente brevemente como o validador de sprints, ` +
-            `explique que vai revisar o plano de sprints verificando coerencia e completude, ` +
-            `e comece a revisao.`
-          );
-        default:
-          return `Inicie a fase ${phase} do projeto "${projectName}".`;
-      }
-    }
-
-    // Feature pipeline conversation phases
-    if (project?.pipelineType === 'feature') {
-      if (phase === 1) {
-        return (
-          `Projeto "${projectName}" (feature em repositorio existente). ` +
-          `Se apresente de forma breve como o Feature Discovery Agent. ` +
-          `Antes de qualquer pergunta, faca a analise inicial obrigatoria do repositorio: ` +
-          `verifique se existe CLAUDE.md (gere se nao existir), identifique a stack e a estrutura, ` +
-          `e leia os arquivos chave para entender as convencoes do projeto. ` +
-          `Em seguida, conduza uma conversa exploratoria livre sobre a feature que o usuario quer construir, ` +
-          `aprofundando em escopo, integracao com o codigo existente, edge cases e impacto. ` +
-          `NAO use o roteiro de 11 perguntas do Discovery padrao (esse pipeline e para projetos do zero, nao para features). ` +
-          `Ao final, gere um feature-discovery-notes-{timestamp}.md com tudo o que foi conversado.`
-        );
-      }
-      // Other feature conversation phases (PRD Validator, Tech, etc) reuse the development greetings below.
-      // Phase 2 is auto for both dev and feature pipelines (no greeting).
-    }
-
-    // Development pipeline conversation phases (original behavior)
-    switch (phase) {
-      case 1:
-        return (
-          `Estou iniciando o projeto "${projectName}". ` +
-          `Se apresente de forma breve e amigavel, explique que voce vai conduzir o Discovery ` +
-          `fazendo 11 perguntas divididas em 5 blocos (Visao, Funcionalidades, Monetizacao, Tecnico e Contexto), ` +
-          `e ja faca a primeira pergunta (Q1).`
-        );
-      case 3:
-        return (
-          `Projeto "${projectName}". Se apresente brevemente como o validador de PRD, ` +
-          `explique que vai analisar o documento em busca de gaps e inconsistencias, ` +
-          `e comece a analise.`
-        );
-      case 5:
-        return (
-          `Projeto "${projectName}". Se apresente brevemente como o especialista em Database, ` +
-          `explique que vai conduzir as decisoes tecnicas de banco de dados para o projeto, ` +
-          `leia o stories-requisitos.md e o PRD.md, e comece a discussao sobre as escolhas de database. ` +
-          `Quando o usuario confirmar as decisoes com APROVAR, a fase esta concluida.`
-        );
-      case 6:
-        return (
-          `Projeto "${projectName}". Se apresente brevemente como o especialista em Backend, ` +
-          `explique que vai conduzir as decisoes tecnicas de backend para o projeto, ` +
-          `leia o stories-requisitos.md e o PRD.md, e comece a discussao sobre a arquitetura e stack de backend. ` +
-          `Quando o usuario confirmar as decisoes com APROVAR, a fase esta concluida.`
-        );
-      case 7:
-        return (
-          `Projeto "${projectName}". Se apresente brevemente como o especialista em Frontend, ` +
-          `explique que vai conduzir as decisoes tecnicas de frontend para o projeto, ` +
-          `leia o stories-requisitos.md e o PRD.md, e comece a discussao sobre a stack e abordagem de frontend. ` +
-          `Quando o usuario confirmar as decisoes com APROVAR, a fase esta concluida.`
-        );
-      case 8:
-        return (
-          `Projeto "${projectName}". Se apresente brevemente como o especialista em Security, ` +
-          `explique que vai conduzir as decisoes tecnicas de seguranca para o projeto, ` +
-          `leia o stories-requisitos.md e o PRD.md, e comece a discussao sobre requisitos e estrategias de seguranca. ` +
-          `Quando o usuario confirmar as decisoes com APROVAR, a fase esta concluida.`
-        );
-      case 10:
-        return (
-          `Projeto "${projectName}". Se apresente brevemente como o enriquecedor de SPEC, ` +
-          `explique que vai analisar a spec buscando gaps, edge cases e melhorias, ` +
-          `e comece a analise.`
-        );
-      case 12:
-        return (
-          `Projeto "${projectName}". Se apresente brevemente como o validador de sprints, ` +
-          `explique que vai revisar o plano de sprints verificando coerencia e completude, ` +
-          `e comece a revisao.`
-        );
-      default:
-        return `Inicie a fase ${phase} do projeto "${projectName}".`;
-    }
+  private getConversationGreeting(phase: number, projectName: string, project?: { pipelineType?: string; projectPath?: string; pipelineDocsId?: string | null }): string {
+    // Sub-phase 8C.1 (SPEC v3 §4.9): body moved verbatim to ./greetings. Stays a
+    // method (delegator) so internal callers, the lifecycle ctx bridge and any
+    // spies see the same surface (INV-16).
+    return getConversationGreetingModule(phase, projectName, project);
   }
 
   // -------------------------------------------------------------------------
@@ -1504,121 +920,10 @@ export class PipelineEngine {
   // -------------------------------------------------------------------------
 
   async advancePhase(projectId: string): Promise<void> {
-    const state = this.getState(projectId);
-
-    if (state.status === 'aborted') {
-      logger.warn({ projectId }, 'Cannot advance aborted pipeline');
-      return;
-    }
-
-    // Feature pipeline: quando a fase 1 eh aprovada, detecta o arquivo feature-discovery-notes
-    // gerado pelo agente feat-discovery e persiste o caminho para as fases seguintes localizarem.
-    const advancingProject = getHarnessProject(projectId);
-    if (advancingProject?.pipelineType === 'feature' && state.currentPhase === 1) {
-      try {
-        const projectPath = advancingProject.projectPath;
-        if (projectPath && fs.existsSync(projectPath)) {
-          const docsCtx = getPipelineDocsContext(projectPath, advancingProject.pipelineDocsId ?? null);
-          // Search in docsDir first (new path), then fall back to projectPath root (legacy)
-          const searchDir = docsCtx ? docsCtx.docsDir : projectPath;
-          const matches = fs.existsSync(searchDir)
-            ? fs
-                .readdirSync(searchDir)
-                .filter((f) => f.startsWith('feature-discovery-notes-') && f.endsWith('.md'))
-                .sort()
-                .reverse()
-            : [];
-          if (matches.length > 0) {
-            const notesPath = path.join(searchDir, matches[0]);
-            this.updateProjectColumns(projectId, { discoveryNotesPath: notesPath });
-            logger.info({ projectId, notesPath }, 'Detected feature-discovery-notes path');
-          } else {
-            // Also check docsCtx canonical path
-            if (docsCtx) {
-              const canonicalPath = docsCtx.resolveDocPath('discovery.md');
-              if (fs.existsSync(canonicalPath)) {
-                this.updateProjectColumns(projectId, { discoveryNotesPath: canonicalPath });
-                logger.info({ projectId, notesPath: canonicalPath }, 'Detected feature-discovery-notes path (canonical)');
-              } else {
-                logger.warn({ projectId, projectPath }, 'No feature-discovery-notes-*.md file found after phase 1');
-              }
-            } else {
-              logger.warn({ projectId, projectPath }, 'No feature-discovery-notes-*.md file found in projectPath after phase 1');
-            }
-          }
-        }
-      } catch (err) {
-        logger.warn({ err, projectId }, 'Failed to detect feature-discovery-notes path');
-      }
-    }
-
-    const project = getHarnessProject(projectId);
-    const maxPhase = project ? getMaxPhase(project) : 14;
-
-    const nextPhase = state.currentPhase + 1;
-    if (nextPhase > maxPhase) {
-      logger.info({ projectId }, 'Pipeline complete — no more phases');
-      // Pipeline finished successfully — kill all codex processes.
-      this.closeCodexSessions(state);
-      this.updateProjectColumns(projectId, {
-        status: 'done',
-        pipelineCurrentPhase: null,
-      });
-      // S4.2: terminal state (done) — libera lock per-projeto.
-      releaseProjectLock(projectId);
-      emitIPC('pipeline:phase-changed', {
-        projectId,
-        phase: null,
-        status: 'completed',
-        awaitingUser: false,
-      });
-      return;
-    }
-
-    logger.info({ projectId, nextPhase }, 'Advancing pipeline to next phase');
-
-    // Note: codex sessions are NOT killed on phase transition. Idle codex processes
-    // don't consume rate-limit, and keeping them alive avoids re-spawning between
-    // phases. Cleanup happens only when status becomes 'done' (pipeline complete)
-    // or 'aborted' (abortPipeline).
-
-    state.currentPhase = nextPhase;
-    this.updateProjectColumns(projectId, {
-      pipelineCurrentPhase: nextPhase,
-      status: 'running',
-    });
-
-    const isConversation = this.isConversationPhase(nextPhase, project ?? undefined);
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: nextPhase,
-      phaseName: (project ? getPhaseName(nextPhase, project) : PHASE_NAMES[nextPhase]) ?? `Phase ${nextPhase}`,
-      status: 'started',
-      awaitingUser: isConversation,
-      currentModel: project ? this.resolveCurrentModelForPhase(project, nextPhase) : null,
-    });
-
-    const autoPhases = project ? getAutoPhases(project) : AUTO_PHASES;
-    const loopPhases = project ? getLoopPhases(project) : LOOP_PHASES;
-
-    if (autoPhases.has(nextPhase)) {
-      await this.runAutoPhase(projectId, nextPhase);
-    } else if (loopPhases.has(nextPhase)) {
-      // S4.2: o lock ja foi adquirido em pipeline:start. ensureProjectLock e
-      // idempotente — no-op pra esse projeto. Pipelines de OUTROS projetos podem
-      // rodar loop phases em paralelo (cross-project livre per R7/D4).
-      ensureProjectLock(projectId, 'pipeline-engine');
-      // Loop phases are managed externally (HarnessEngine). Emit that we are ready.
-      emitIPC('pipeline:phase-changed', {
-        projectId,
-        phase: nextPhase,
-        phaseName: (project ? getPhaseName(nextPhase, project) : PHASE_NAMES[nextPhase]) ?? `Phase ${nextPhase}`,
-        status: 'loop-ready',
-        awaitingUser: false,
-        currentModel: project ? this.resolveCurrentModelForPhase(project, nextPhase) : null,
-      });
-    }
-    // Conversation phases: awaitingUser already emitted above
+    // Sprint 7 (SPEC §4.5): advance core moved to lifecycle.ts (verbatim; the
+    // terminal branch routes through completePipeline with 'completed'). Stays a
+    // delegator so callers/spies see the same method (AC-9).
+    return advancePhaseModule(this.buildLifecycleEngineContext(), projectId);
   }
 
   // -------------------------------------------------------------------------
@@ -1626,45 +931,8 @@ export class PipelineEngine {
   // -------------------------------------------------------------------------
 
   abortPipeline(projectId: string): void {
-    const state = this.getState(projectId);
-    logger.info({ projectId, currentPhase: state.currentPhase }, 'Aborting pipeline');
-
-    state.abortController.abort();
-    state.status = 'aborted';
-
-    // If in a loop phase, the HarnessEngine has its own AbortController inside
-    // runSingleSprint that is NOT signaled by aborting the pipeline controller.
-    // We must explicitly abort the harness engine to actually stop the Coder/Evaluator.
-    {
-      const abortProject = getHarnessProject(projectId);
-      const loopSet = abortProject ? getLoopPhases(abortProject) : LOOP_PHASES;
-      if (state.currentPhase !== null && loopSet.has(state.currentPhase)) {
-        try {
-          this.harnessEngine.abort(projectId);
-        } catch (err) {
-          logger.warn({ err, projectId }, 'harnessEngine.abort during abort failed (non-fatal)');
-        }
-      }
-    }
-
-    // S4.2: lock per-projeto liberado em transicao terminal (aborted).
-    releaseProjectLock(projectId);
-
-    // Close any live Codex sessions so processes are not leaked.
-    this.closeCodexSessions(state);
-
-    // S3 (Onda 3): persist the truth — user aborted intentionally, this is
-    // NOT a failure. Pre-V48 the CHECK rejected 'aborted' so we wrote 'failed'
-    // and emitted 'aborted' over IPC (gambiarra). Pos-V48 the CHECK accepts
-    // 'aborted' so DB and UI now agree.
-    setProjectStatus(projectId, 'aborted');
-
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: state.currentPhase,
-      status: 'aborted',
-      awaitingUser: false,
-    });
+    // Sprint 7 (SPEC §4.5): moved to lifecycle.ts (verbatim). Delegator (AC-9).
+    abortPipelineModule(this.buildLifecycleEngineContext(), projectId);
   }
 
   // -------------------------------------------------------------------------
@@ -1672,83 +940,8 @@ export class PipelineEngine {
   // -------------------------------------------------------------------------
 
   pausePipeline(projectId: string): void {
-    const state = this.getState(projectId);
-    logger.info({ projectId, currentPhase: state.currentPhase }, 'Pausing pipeline');
-
-    // Step 1: abort the running agent immediately
-    if (!state.abortController.signal.aborted) {
-      state.abortController.abort();
-    }
-
-    const phase = state.currentPhase;
-
-    // Step 1b: if in a loop phase (Coder/Evaluator), the HarnessEngine runs with its
-    // OWN AbortController created inside runSingleSprint. The pipeline controller has
-    // no effect there — we must explicitly abort the harness engine to actually stop
-    // the running Coder/Evaluator.
-    const pauseProject = getHarnessProject(projectId);
-    const pauseLoopSet = pauseProject ? getLoopPhases(pauseProject) : LOOP_PHASES;
-    const pauseAutoSet = pauseProject ? getAutoPhases(pauseProject) : AUTO_PHASES;
-
-    if (phase !== null && pauseLoopSet.has(phase)) {
-      try {
-        this.harnessEngine.abort(projectId);
-      } catch (err) {
-        logger.warn({ err, projectId }, 'harnessEngine.abort during pause failed (non-fatal)');
-      }
-    }
-
-    // Step 2: mark current auto-phase metrics as interrupted
-    if (phase !== null && pauseAutoSet.has(phase)) {
-      const phaseName = (pauseProject ? getPhaseName(phase, pauseProject) : PHASE_NAMES[phase]) ?? `Phase ${phase}`;
-      savePipelinePhaseMetrics({
-        projectId,
-        phaseNumber: phase,
-        phaseName,
-        status: 'interrupted',
-        completedAt: new Date().toISOString(),
-      });
-    }
-
-    // Step 3: mark current sprint round as interrupted for loop phases
-    if (phase !== null && pauseLoopSet.has(phase)) {
-      const sprintIndex = state.currentSprintIndex ?? 0;
-      const sprints = getHarnessSprints(projectId);
-      const sprint = sprints[sprintIndex];
-      if (sprint) {
-        const db = getDb();
-        // Mark the most recent in-progress round for this sprint as interrupted
-        // (no verdict = aborted mid-run)
-        const roundRow = db.prepare(
-          `SELECT id FROM harness_rounds
-           WHERE sprint_id = ?
-             AND (completed_at IS NULL OR completed_at = '')
-           ORDER BY round_number DESC
-           LIMIT 1`,
-        ).get(sprint.id) as { id: string } | undefined;
-        if (roundRow) {
-          persistHarnessRound.update(roundRow.id, {
-            completedAt: new Date().toISOString(),
-          });
-          logger.info({ projectId, sprintIndex, roundId: roundRow.id }, 'Marked in-progress round as interrupted');
-        }
-      }
-    }
-
-    // Step 4: set status in memory and DB
-    state.status = 'paused';
-    setProjectStatus(projectId, 'paused');
-
-    // Note: codex sessions are NOT killed on pause. The user may resume; idle codex
-    // processes are harmless. Cleanup happens only on status='done' or status='aborted'.
-
-    // Step 5: emit paused event — awaitingUser: false (paused is NOT waiting for input)
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase,
-      status: 'paused',
-      awaitingUser: false,
-    });
+    // Sprint 7 (SPEC §4.5): moved to lifecycle.ts (verbatim). Delegator (AC-9).
+    pausePipelineModule(this.buildLifecycleEngineContext(), projectId);
   }
 
   // -------------------------------------------------------------------------
@@ -1756,89 +949,8 @@ export class PipelineEngine {
   // -------------------------------------------------------------------------
 
   async resumePipeline(projectId: string): Promise<void> {
-    const state = this.getState(projectId);
-
-    if (state.status === 'aborted') {
-      logger.warn({ projectId }, 'Cannot resume aborted pipeline');
-      return;
-    }
-
-    if (state.status === 'running') {
-      logger.warn({ projectId }, 'Pipeline already running, ignoring duplicate resume');
-      return;
-    }
-
-    // Hydrate currentPhase and additional state fields from DB if state was lost (app restart)
-    if (state.currentPhase === 0) {
-      const project = getHarnessProject(projectId);
-      if (project?.pipelineCurrentPhase && project.pipelineCurrentPhase > 0) {
-        state.currentPhase = project.pipelineCurrentPhase;
-        state.currentSprintIndex = project.pipelineSprintIndex ?? 0;
-        state.discoveryBlock = project.pipelineDiscoveryBlock ?? 1;
-        logger.info(
-          {
-            projectId,
-            restoredPhase: state.currentPhase,
-            sprintIndex: state.currentSprintIndex,
-          },
-          'Restored pipeline state from DB after app restart',
-        );
-      } else {
-        logger.warn({ projectId }, 'Cannot resume pipeline: no phase found in DB');
-        return;
-      }
-    }
-
-    logger.info({ projectId, currentPhase: state.currentPhase }, 'Resuming pipeline');
-
-    const phase = state.currentPhase;
-    const resumeProject = getHarnessProject(projectId);
-    const isConversation = this.isConversationPhase(phase, resumeProject ?? undefined);
-
-    // BUG-20 fix: Conversation phases have no background work to resume.
-    // They are driven by user input (chat messages) and advance via approval.
-    // Flipping status to 'running' here made the pipeline appear active while
-    // nothing was actually happening, and subsequent clicks hit the
-    // 'already running' guard. Instead, stay in 'paused' and just re-emit the
-    // phase-changed event so the frontend can reidentar awaitingUser state.
-    if (isConversation) {
-      logger.info(
-        { projectId, phase },
-        'Resume no-op on conversation phase: awaiting user input (BUG-20)',
-      );
-      emitIPC('pipeline:phase-changed', {
-        projectId,
-        phase,
-        phaseName: (resumeProject ? getPhaseName(phase, resumeProject) : PHASE_NAMES[phase]) ?? `Phase ${phase}`,
-        status: 'awaiting-input',
-        awaitingUser: true,
-      });
-      return;
-    }
-
-    state.status = 'running';
-    state.abortController = new AbortController();
-    setProjectStatus(projectId, 'running');
-
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase,
-      phaseName: (resumeProject ? getPhaseName(phase, resumeProject) : PHASE_NAMES[phase]) ?? `Phase ${phase}`,
-      status: 'resumed',
-      awaitingUser: false,
-    });
-
-    const resumeAutoSet = resumeProject ? getAutoPhases(resumeProject) : AUTO_PHASES;
-    const resumeLoopSet = resumeProject ? getLoopPhases(resumeProject) : LOOP_PHASES;
-
-    if (resumeAutoSet.has(phase)) {
-      await this.runAutoPhase(projectId, phase);
-    } else if (resumeLoopSet.has(phase)) {
-      // Resume loop phase: restart from the current sprint index
-      const sprintIndex = state.currentSprintIndex ?? 0;
-      logger.info({ projectId, phase, sprintIndex }, 'Resuming loop phase via runSprint');
-      await this.runSprint(projectId, sprintIndex);
-    }
+    // Sprint 7 (SPEC §4.5): moved to lifecycle.ts (verbatim). Delegator (AC-9).
+    return resumePipelineModule(this.buildLifecycleEngineContext(), projectId);
   }
 
   // -------------------------------------------------------------------------
@@ -2016,34 +1128,11 @@ export class PipelineEngine {
   // and reset so sessions are never leaked across phase boundaries (D2).
   // -------------------------------------------------------------------------
 
+  // 8C.3: corpo movido para codex-sessions.ts (closeCodexSessions free fn). O
+  // metodo PERMANECE na classe como delegador fino — e espiado por
+  // codex-kill-on-approve.test.ts e consumido pelo ctx de lifecycle.ts (INV-16).
   private closeCodexSessions(state: PhaseState): void {
-    if (state.codexSessions.size === 0) {
-      // Even when no sessions are tracked in this state, force a pool reset
-      // on phase transitions so any leftover codex processes from previous
-      // runs get killed. SPEC D2: fresh state per phase.
-      // S4.3 (Onda 4): reset escopado pelo projeto pra nao matar slots de outros
-      // projetos rodando em paralelo (R7/D8).
-      resetCodexPool(state.projectId);
-      return;
-    }
-    logger.debug(
-      { projectId: state.projectId, count: state.codexSessions.size },
-      'Closing Codex sessions for phase transition',
-    );
-    for (const session of state.codexSessions.values()) {
-      try {
-        session.close();
-      } catch (err) {
-        logger.warn({ err, projectId: state.projectId }, 'Error closing CodexSession (non-fatal)');
-      }
-    }
-    state.codexSessions.clear();
-    // Belt-and-suspenders: ensure codex pool processes deste projeto sao mortos
-    // pra que a proxima fase sempre comece com filhos recem-spawned. session.close()
-    // ja mata o processo do slot quando ocioso, mas um reset forcado cobre edge
-    // cases (race conditions, estado acumulado).
-    // S4.3: escopado por projectId — nao afeta pipelines de outros projetos.
-    resetCodexPool(state.projectId);
+    closeCodexSessionsModule(state);
   }
 
   // -------------------------------------------------------------------------
@@ -2057,15 +1146,11 @@ export class PipelineEngine {
   // fase (ex.: spec-builder:9 e spec-validator:9 ambos contam para a fase 9).
   // -------------------------------------------------------------------------
 
+  // 8C.3: corpo movido para codex-sessions.ts (hasCodexSessionForPhase free fn).
+  // O metodo PERMANECE na classe como delegador fino — e espiado por
+  // codex-kill-on-approve.test.ts (INV-16).
   private hasCodexSessionForPhase(state: PhaseState, phase: number): boolean {
-    for (const key of state.codexSessions.keys()) {
-      const lastColon = key.lastIndexOf(':');
-      if (lastColon === -1) continue;
-      const suffix = key.slice(lastColon + 1);
-      // Number(...) trata sufixo nao-numerico como NaN, que nunca casa com phase.
-      if (Number(suffix) === phase) return true;
-    }
-    return false;
+    return hasCodexSessionForPhaseModule(state, phase);
   }
 
   // -------------------------------------------------------------------------
@@ -2077,37 +1162,21 @@ export class PipelineEngine {
   // fase deixada (SEM sweep project-wide).
   // -------------------------------------------------------------------------
 
+  // 8C.3: corpo movido para codex-sessions.ts (maybeKillIdleCodexOnGate free fn).
+  // O metodo PERMANECE na classe como delegador fino — e espiado por
+  // codex-kill-on-approve.test.ts (INV-16). O ctx liga `hasCodexSessionForPhase`
+  // a `this.hasCodexSessionForPhase` (late-bind) para preservar o contrato de
+  // metodo / spy do sinal (2) da REGRA MAXIMA.
   private maybeKillIdleCodexOnGate(
     projectId: string,
     state: PhaseState,
     project: { pipelineType?: string },
   ): void {
-    const phase = state.currentPhase;
-
-    // Condicao 1: a fase deixada NAO pode ser loop (Coder/Evaluator).
-    // Cobre o approve de "max-loops-paused", cujo currentPhase e uma fase LOOP.
-    if (getLoopPhases(project).has(phase)) return;
-
-    // Condicao 2 (REGRA MAXIMA): so mata se a fase deixada REALMENTE usou Codex.
-    // Uniao de dois sinais: (1) o agente da fase tem runtime 'codex'; (2) existe
-    // uma sessao Codex rastreada para a fase no estado (cobre loops auto internos
-    // que orfanaram sessoes na mesma fase). phaseAgentId === undefined trata o
-    // sinal (1) como false; o sinal (2) ainda pode cobrir.
-    const phaseAgentId = getPhaseAgentId(phase, project);
-    const usouCodex =
-      (phaseAgentId !== undefined && getAgent(phaseAgentId)?.runtime === 'codex') ||
-      this.hasCodexSessionForPhase(state, phase);
-    if (!usouCodex) return;
-
-    // Condicao 3 (guarda anti-no-op): so chama resetCodexPool se ha de fato um
-    // slot Codex vivo deste projeto para matar, evitando log ruidoso.
-    if (!hasAliveCodexSlotForProject(projectId)) return;
-
-    // Acao: kill cirurgico, escopado por projectId e ownerKind === 'pipeline'.
-    resetCodexPool(projectId);
-    logger.info(
-      { projectId, phase, phaseAgentId },
-      'maybeKillIdleCodexOnGate: pool Codex resetado no gate (fase deixada usou Codex)',
+    maybeKillIdleCodexOnGateModule(
+      { hasCodexSessionForPhase: (s, p) => this.hasCodexSessionForPhase(s as PhaseState, p) },
+      projectId,
+      state,
+      project,
     );
   }
 
@@ -2115,6 +1184,9 @@ export class PipelineEngine {
   // Private: collectMetrics — save phase metrics to DB
   // -------------------------------------------------------------------------
 
+  // 8C.2: corpo movido para metrics.ts (collectMetrics free fn). O metodo
+  // permanece na classe (exposto via ctx aos handlers/*). Emite pipeline:metrics
+  // + persiste via savePipelinePhaseMetrics dentro da free fn (D6: sem calculateCost).
   private collectMetrics(
     projectId: string,
     phaseNumber: number,
@@ -2123,58 +1195,7 @@ export class PipelineEngine {
     status: 'completed' | 'failed',
     projectCtx?: { pipelineType?: string },
   ): void {
-    const phaseNameStr = (projectCtx ? getPhaseName(phaseNumber, projectCtx) : PHASE_NAMES[phaseNumber]) ?? `Phase ${phaseNumber}`;
-
-    // SPEC-005 §11 + Sprint 2.2.6: build metadata with provider + cost/token status fields.
-    // savePipelinePhaseMetrics merges this with any pre-existing metadata (no clobber).
-    const metadataFields: Record<string, unknown> = {
-      provider: result.provider,
-    };
-    if (result.metrics.tokenStatus !== undefined) {
-      metadataFields.tokenStatus = result.metrics.tokenStatus;
-    }
-    if (result.metrics.costStatus !== undefined) {
-      metadataFields.costStatus = result.metrics.costStatus;
-    }
-    if (result.metrics.costUnknownReason !== undefined) {
-      metadataFields.costUnknownReason = result.metrics.costUnknownReason;
-    }
-    // SPEC-006 Sprint 2: propagar costEstimationKind para fases nao-agregadas.
-    // Sem isso, fases conversacionais MiniMax TP (Discovery, PRD, Tech, etc)
-    // gravam metadata.provider mas perdem o rotulo 'subscription-equivalent-payg',
-    // e a UI nao distingue se aquela fase e PAYG ou nao (bug silencioso).
-    if (result.metadata?.costEstimationKind !== undefined) {
-      metadataFields.costEstimationKind = result.metadata.costEstimationKind;
-    }
-
-    savePipelinePhaseMetrics({
-      projectId,
-      phaseNumber,
-      phaseName: phaseNameStr,
-      agentId,
-      status,
-      inputTokens: result.metrics.inputTokens,
-      outputTokens: result.metrics.outputTokens,
-      cacheReadTokens: result.metrics.cacheReadTokens,
-      cacheCreationTokens: result.metrics.cacheCreationTokens,
-      costUsd: result.metrics.costUsd,
-      durationMs: result.metrics.durationMs,
-      toolUses: result.metrics.toolUses,
-      apiRequests: result.metrics.apiRequests,
-      model: result.model,
-      runtime: result.runtime,
-      completedAt: new Date().toISOString(),
-      metadata: metadataFields,
-      unknownCostCount: result.metrics.costStatus === 'unknown' ? 1 : 0,
-    });
-
-    emitIPC('pipeline:metrics', {
-      projectId,
-      phaseNumber,
-      metrics: result.metrics,
-      model: result.model,
-      runtime: result.runtime,
-    });
+    collectMetricsFn(projectId, phaseNumber, agentId, result, status, projectCtx);
   }
 
   // -------------------------------------------------------------------------
@@ -2296,7 +1317,7 @@ export class PipelineEngine {
           { projectId, phaseNumber, attempt: codexAttempt + 1, message: (err as Error).message },
           'Auto phase codex stalled — auto-retrying once with a fresh codex process',
         );
-        emitIPC('pipeline:stream', {
+        emitPipelineStream({
           projectId,
           phase: phaseNumber,
           type: 'text',
@@ -2352,16 +1373,17 @@ export class PipelineEngine {
         completedAt: new Date().toISOString(),
       });
 
-      setProjectStatus(projectId, 'paused');
-      state.status = 'paused';
-
-      emitIPC('pipeline:error', { projectId, phase: phaseNumber, error: errorMsg });
-      emitIPC('pipeline:phase-changed', {
-        projectId,
+      // Sprint 7 (SPEC §4.5 / LC-1): FAIL-site #1 (runAutoPhase). Pure-paused +
+      // error + phase-changed:failed; no stream done; sets state.status.
+      this.failPhase(projectId, state, {
         phase: phaseNumber,
         phaseName,
-        status: 'failed',
-        awaitingUser: true,
+        errorMessage: errorMsg,
+        statusUpdate: 'pure-paused',
+        emitError: true,
+        emitPhaseChanged: true,
+        emitStreamDone: false,
+        setStateStatusPaused: true,
       });
       return;
     }
@@ -2377,68 +1399,7 @@ export class PipelineEngine {
     projectPath: string,
     state: PhaseState,
   ): Promise<void> {
-    const project2 = getHarnessProject(projectId);
-    const docsCtx = getPipelineDocsContext(projectPath, project2?.pipelineDocsId ?? null);
-    const discoveryNotesPath = docsCtx
-      ? docsCtx.resolveDocPath('discovery.md')
-      : path.join(projectPath, 'discovery-notes.md');
-    const storiesPath = docsCtx
-      ? docsCtx.resolveDocPath('stories-requisitos.md')
-      : path.join(projectPath, 'stories-requisitos.md');
-
-    if (!fs.existsSync(discoveryNotesPath)) {
-      throw new Error(`discovery-notes.md not found at ${discoveryNotesPath}`);
-    }
-
-    const prompt =
-      `Leia ${discoveryNotesPath}. ` +
-      `Gere user stories, requisitos funcionais (RF) e requisitos nao-funcionais (RNF) detalhados a partir das notas de discovery. ` +
-      `Salve o resultado em ${storiesPath}.`;
-
-    let phase2Output = '';
-    const result = await this.spawnAgent(PRD_GENERATOR_ID, prompt, {
-      projectId,
-      phaseNumber: 2,
-      cwd: projectPath,
-      abortController: state.abortController,
-      docsDir: docsCtx?.docsDir,
-      onText: (chunk) => {
-        phase2Output += chunk;
-        emitIPC('pipeline:stream', { projectId, phase: 2, type: 'text', content: chunk });
-      },
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 2, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    // Save complete assistant message (not per-chunk)
-    if (phase2Output) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber: 2 }, 'assistant', phase2Output);
-    }
-
-    this.collectMetrics(projectId, 2, PRD_GENERATOR_ID, result, 'completed');
-
-    logger.info({ projectId, storiesPath }, 'Phase 2 completed — stories-requisitos.md generated');
-
-    if (fs.existsSync(storiesPath)) {
-      emitIPC('pipeline:document-updated', {
-        projectId,
-        path: storiesPath,
-        content: fs.readFileSync(storiesPath, 'utf-8'),
-      });
-    }
-
-    emitIPC('pipeline:stream', { projectId, phase: 2, type: 'done' });
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: 2,
-      phaseName: PHASE_NAMES[2],
-      status: 'completed',
-      awaitingUser: false,
-    });
-
-    // Auto-advance to phase 3 (conversation)
-    await this.advanceToNextPhase(projectId, state);
+    await runPhase2Module(this.buildPipelineEngineContext(), projectId, projectPath, state);
   }
 
   // -------------------------------------------------------------------------
@@ -2450,75 +1411,7 @@ export class PipelineEngine {
     projectPath: string,
     state: PhaseState,
   ): Promise<void> {
-    const project4 = getHarnessProject(projectId);
-    const docsCtx = getPipelineDocsContext(projectPath, project4?.pipelineDocsId ?? null);
-    const discoveryNotesPath = docsCtx
-      ? docsCtx.resolveDocPath('discovery.md')
-      : path.join(projectPath, 'discovery-notes.md');
-    const storiesPath = docsCtx
-      ? docsCtx.resolveDocPath('stories-requisitos.md')
-      : path.join(projectPath, 'stories-requisitos.md');
-    const prdPath = docsCtx
-      ? docsCtx.resolveDocPath('PRD.md')
-      : path.join(projectPath, 'PRD.md');
-
-    if (!fs.existsSync(discoveryNotesPath)) {
-      throw new Error(`discovery-notes.md not found at ${discoveryNotesPath}`);
-    }
-
-    const prompt =
-      `Leia ${discoveryNotesPath} para contexto do discovery e ${storiesPath} para as user stories e requisitos aprovados. ` +
-      `Gere o documento PRD completo com resumo executivo, personas, user stories, requisitos funcionais, ` +
-      `requisitos nao-funcionais, metricas de sucesso, escopo negativo e dependencias/riscos. ` +
-      `Salve em ${prdPath}.`;
-
-    let phase4Output = '';
-    const result = await this.spawnAgent(PRD_GENERATOR_ID, prompt, {
-      projectId,
-      phaseNumber: 4,
-      cwd: projectPath,
-      abortController: state.abortController,
-      docsDir: docsCtx?.docsDir,
-      onText: (chunk) => {
-        phase4Output += chunk;
-        emitIPC('pipeline:stream', { projectId, phase: 4, type: 'text', content: chunk });
-      },
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 4, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    // Save complete assistant message (not per-chunk)
-    if (phase4Output) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber: 4 }, 'assistant', phase4Output);
-    }
-
-    this.collectMetrics(projectId, 4, PRD_GENERATOR_ID, result, 'completed');
-
-    // Persist PRD path in DB
-    this.updateProjectColumns(projectId, { prdPath });
-
-    logger.info({ projectId, prdPath }, 'Phase 4 completed — PRD.md generated');
-
-    if (fs.existsSync(prdPath)) {
-      emitIPC('pipeline:document-updated', {
-        projectId,
-        path: prdPath,
-        content: fs.readFileSync(prdPath, 'utf-8'),
-      });
-    }
-
-    emitIPC('pipeline:stream', { projectId, phase: 4, type: 'done' });
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: 4,
-      phaseName: PHASE_NAMES[4],
-      status: 'completed',
-      awaitingUser: false,
-    });
-
-    // Auto-advance to phase 5 (conversation)
-    await this.advanceToNextPhase(projectId, state);
+    await runPhase4Module(this.buildPipelineEngineContext(), projectId, projectPath, state);
   }
 
   // -------------------------------------------------------------------------
@@ -2534,74 +1427,9 @@ export class PipelineEngine {
     projectPath: string,
     state: PhaseState,
   ): Promise<void> {
-    const project = getHarnessProject(projectId);
-    const docsCtxF2 = getPipelineDocsContext(projectPath, project?.pipelineDocsId ?? null);
-    const notesPath = (project?.discoveryNotesPath || (docsCtxF2
-      ? docsCtxF2.resolveDocPath('discovery.md')
-      : path.join(projectPath, 'discovery-notes.md')));
-    const storiesPath = docsCtxF2
-      ? docsCtxF2.resolveDocPath('stories-requisitos.md')
-      : path.join(projectPath, 'stories-requisitos.md');
-
-    if (!fs.existsSync(notesPath)) {
-      throw new Error(`Feature notes not found at ${notesPath}`);
-    }
-
-    const prompt =
-      `Leia ${notesPath}. ` +
-      `Analise o codigo existente do projeto (cwd: ${projectPath}) usando Glob, Grep e Read para entender ` +
-      `componentes, modulos e patterns relevantes para a feature. ` +
-      `Gere user stories, requisitos funcionais (RF) e requisitos nao-funcionais (RNF) detalhados, ` +
-      `referenciando arquivos e modulos existentes quando aplicavel. ` +
-      `Salve o resultado em ${storiesPath}.`;
-
-    let phase2Output = '';
-    const result = await this.spawnAgent(FEAT_PRD_GENERATOR_ID, prompt, {
-      projectId,
-      phaseNumber: 2,
-      cwd: projectPath,
-      abortController: state.abortController,
-      docsDir: docsCtxF2?.docsDir,
-      onText: (chunk) => {
-        phase2Output += chunk;
-        emitIPC('pipeline:stream', { projectId, phase: 2, type: 'text', content: chunk });
-      },
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 2, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    if (phase2Output || (result.toolCalls && result.toolCalls.length > 0)) {
-      persistMessage(
-        { kind: 'pipeline', projectId, phaseNumber: 2 },
-        'assistant',
-        phase2Output,
-        { toolCalls: result.toolCalls },
-      );
-    }
-
-    this.collectMetrics(projectId, 2, FEAT_PRD_GENERATOR_ID, result, 'completed');
-
-    logger.info({ projectId, storiesPath }, 'Phase 2 (feature) completed — stories-requisitos.md generated');
-
-    if (fs.existsSync(storiesPath)) {
-      emitIPC('pipeline:document-updated', {
-        projectId,
-        path: storiesPath,
-        content: fs.readFileSync(storiesPath, 'utf-8'),
-      });
-    }
-
-    emitIPC('pipeline:stream', { projectId, phase: 2, type: 'done' });
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: 2,
-      phaseName: getPhaseName(2, project ?? undefined) ?? 'PRD Generator',
-      status: 'completed',
-      awaitingUser: false,
-    });
-
-    await this.advanceToNextPhase(projectId, state);
+    // Sprint 8A.5: body moved to handlers/dev-feature.ts (feature variant of phase 2).
+    // Thin late-bound delegator.
+    await runPhase2FeatureModule(this.buildPipelineEngineContext(), projectId, projectPath, state);
   }
 
   // -------------------------------------------------------------------------
@@ -2617,77 +1445,9 @@ export class PipelineEngine {
     projectPath: string,
     state: PhaseState,
   ): Promise<void> {
-    const project = getHarnessProject(projectId);
-    const docsCtxF4 = getPipelineDocsContext(projectPath, project?.pipelineDocsId ?? null);
-    const notesPath = (project?.discoveryNotesPath || (docsCtxF4
-      ? docsCtxF4.resolveDocPath('discovery.md')
-      : path.join(projectPath, 'discovery-notes.md')));
-    const storiesPath = docsCtxF4
-      ? docsCtxF4.resolveDocPath('stories-requisitos.md')
-      : path.join(projectPath, 'stories-requisitos.md');
-    const prdPath = docsCtxF4
-      ? docsCtxF4.resolveDocPath('PRD.md')
-      : path.join(projectPath, 'PRD.md');
-
-    if (!fs.existsSync(notesPath)) {
-      throw new Error(`Feature notes not found at ${notesPath}`);
-    }
-
-    const prompt =
-      `Leia ${notesPath} para contexto da feature e ${storiesPath} para as user stories e requisitos aprovados. ` +
-      `Gere o documento PRD completo da feature com resumo executivo, integracao com codigo existente, ` +
-      `user stories, requisitos funcionais, requisitos nao-funcionais, metricas de sucesso, escopo negativo, ` +
-      `dependencias e riscos. Salve em ${prdPath}.`;
-
-    let phase4Output = '';
-    const result = await this.spawnAgent(FEAT_PRD_COMPLETO_ID, prompt, {
-      projectId,
-      phaseNumber: 4,
-      cwd: projectPath,
-      abortController: state.abortController,
-      docsDir: docsCtxF4?.docsDir,
-      onText: (chunk) => {
-        phase4Output += chunk;
-        emitIPC('pipeline:stream', { projectId, phase: 4, type: 'text', content: chunk });
-      },
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 4, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    if (phase4Output || (result.toolCalls && result.toolCalls.length > 0)) {
-      persistMessage(
-        { kind: 'pipeline', projectId, phaseNumber: 4 },
-        'assistant',
-        phase4Output,
-        { toolCalls: result.toolCalls },
-      );
-    }
-
-    this.collectMetrics(projectId, 4, FEAT_PRD_COMPLETO_ID, result, 'completed');
-
-    this.updateProjectColumns(projectId, { prdPath });
-
-    logger.info({ projectId, prdPath }, 'Phase 4 (feature) completed — PRD.md generated');
-
-    if (fs.existsSync(prdPath)) {
-      emitIPC('pipeline:document-updated', {
-        projectId,
-        path: prdPath,
-        content: fs.readFileSync(prdPath, 'utf-8'),
-      });
-    }
-
-    emitIPC('pipeline:stream', { projectId, phase: 4, type: 'done' });
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: 4,
-      phaseName: getPhaseName(4, project ?? undefined) ?? 'PRD Completo',
-      status: 'completed',
-      awaitingUser: false,
-    });
-
-    await this.advanceToNextPhase(projectId, state);
+    // Sprint 8A.5: body moved to handlers/dev-feature.ts (feature variant of phase 4).
+    // Thin late-bound delegator.
+    await runPhase4FeatureModule(this.buildPipelineEngineContext(), projectId, projectPath, state);
   }
 
   // -------------------------------------------------------------------------
@@ -2712,140 +1472,7 @@ export class PipelineEngine {
     state: PhaseState,
     briefingPrefix?: string,
   ): Promise<void> {
-    const startedAt = Date.now();
-
-    // Fallback: patch empty agent IDs on existing projects created before the fix
-    const projectBeforePlan = getHarnessProject(projectId);
-    if (projectBeforePlan) {
-      const cfg = projectBeforePlan.config;
-      let needsPatch = false;
-      if (!cfg.plannerAgentId) {
-        cfg.plannerAgentId = 'harness-planner';
-        needsPatch = true;
-      }
-      if (!cfg.evaluatorAgentId) {
-        cfg.evaluatorAgentId = 'harness-evaluator';
-        needsPatch = true;
-      }
-      if (needsPatch) {
-        logger.warn({ projectId }, 'Patching empty planner/evaluator agent IDs on existing project');
-        updateHarnessProject(projectId, { config: cfg });
-      }
-    }
-
-    // Bridge: use HarnessEngine's stream bridge API to forward events as pipeline:stream.
-    // Phase number resolved via PIPELINE_PHASES (security=8, dev/feature=11) — nao hardcodar.
-    const bridgeProject = getHarnessProject(projectId);
-    const bridgePhase = (bridgeProject ? getPhaseNumberForAgent(bridgeProject, 'harness-planner') : undefined) ?? 11;
-    this.harnessEngine.setStreamBridge((channel, data) => {
-      if (channel === 'harness:agent-stream') {
-        const d = data as { projectId?: string; event?: { type?: string; content?: string; tool?: string } };
-        if (d.projectId !== projectId || !d.event?.type) return;
-        if (d.event.type === 'text' && d.event.content) {
-          emitIPC('pipeline:stream', { projectId, phase: bridgePhase, type: 'text', content: d.event.content });
-        } else if ((d.event.type === 'tool_use' || d.event.type === 'tool_call') && d.event.tool) {
-          emitIPC('pipeline:stream', { projectId, phase: bridgePhase, type: 'tool_call', tool: d.event.tool });
-        } else if (d.event.type === 'thinking') {
-          emitIPC('pipeline:stream', { projectId, phase: bridgePhase, type: 'thinking' });
-        }
-      }
-    });
-
-    await this.harnessEngine.plan(projectId, briefingPrefix);
-
-    // Clear bridge
-    this.harnessEngine.clearStreamBridge();
-
-    if (state.abortController.signal.aborted) {
-      return;
-    }
-
-    const durationMs = Date.now() - startedAt;
-
-    // Collect basic metrics for Planner phase (works for both dev phase 11 and security phase 8)
-    const project = getHarnessProject(projectId);
-    const plannerPhaseNumber = (project ? getPhaseNumberForAgent(project, 'harness-planner') : undefined) ?? 11;
-    const plannerPhaseName = (project ? getPhaseName(plannerPhaseNumber, project) : PHASE_NAMES[11]) ?? `Phase ${plannerPhaseNumber}`;
-    const plannerMetrics = {
-      inputTokens: project?.plannerInputTokens ?? 0,
-      outputTokens: project?.plannerOutputTokens ?? 0,
-      cacheReadTokens: 0,
-      cacheCreationTokens: 0,
-      toolUses: 0,
-      apiRequests: 1,
-      costUsd: project?.plannerCostUsd ?? 0,
-      durationMs: project?.plannerDurationMs ?? durationMs,
-    };
-
-    const plannerAgentId = (project ? getPhaseAgentId(plannerPhaseNumber, project) : PHASE_AGENT_IDS[11]) ?? 'harness-planner';
-    const plannerAgentRecord = getAgent(plannerAgentId);
-    savePipelinePhaseMetrics({
-      projectId,
-      phaseNumber: plannerPhaseNumber,
-      phaseName: plannerPhaseName,
-      agentId: plannerAgentId,
-      status: 'completed',
-      inputTokens: plannerMetrics.inputTokens,
-      outputTokens: plannerMetrics.outputTokens,
-      cacheReadTokens: plannerMetrics.cacheReadTokens,
-      cacheCreationTokens: plannerMetrics.cacheCreationTokens,
-      costUsd: plannerMetrics.costUsd,
-      durationMs: plannerMetrics.durationMs,
-      toolUses: plannerMetrics.toolUses,
-      apiRequests: plannerMetrics.apiRequests,
-      model: plannerAgentRecord?.model ?? undefined,
-      runtime: plannerAgentRecord?.runtime ?? 'cloud',
-      completedAt: new Date().toISOString(),
-      // SPEC-005: propagate planner unknown-cost count from project record.
-      unknownCostCount: project?.plannerUnknownCostCount ?? 0,
-    });
-
-    emitIPC('pipeline:metrics', {
-      projectId,
-      phaseNumber: plannerPhaseNumber,
-      metrics: plannerMetrics,
-    });
-
-    logger.info({ projectId, plannerPhaseNumber }, 'Planner phase completed');
-
-    // Emit sprints data so UI can populate the sprint list when entering the Sprint Validator phase
-    const sprintsAfterPlan = getHarnessSprints(projectId);
-    emitIPC('pipeline:sprints-loaded', {
-      projectId,
-      sprints: sprintsAfterPlan.map((s, i) => ({
-        index: i,
-        name: s.name,
-        status: s.status,
-        coderAgentId: s.coderAgentId,
-        evaluatorAgentId: s.evaluatorAgentId,
-        sprintJsonId: s.sprintJsonId,
-        sprintId: s.id,
-      })),
-    });
-
-    const projectAfterPlan = getHarnessProject(projectId);
-    if (projectAfterPlan) {
-      const sprintsJsonPath = findHarnessSprintsReadPath(projectAfterPlan);
-      if (sprintsJsonPath) {
-        emitIPC('pipeline:document-updated', {
-          projectId,
-          path: sprintsJsonPath,
-          content: fs.readFileSync(sprintsJsonPath, 'utf-8'),
-        });
-      }
-    }
-
-    emitIPC('pipeline:stream', { projectId, phase: plannerPhaseNumber, type: 'done' });
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: plannerPhaseNumber,
-      phaseName: plannerPhaseName,
-      status: 'completed',
-      awaitingUser: false,
-    });
-
-    // Auto-advance to next phase (Sprint Validator conversation)
-    await this.advanceToNextPhase(projectId, state);
+    await runPhase11Module(this.buildPipelineEngineContext(), projectId, state, briefingPrefix);
   }
 
   // -------------------------------------------------------------------------
@@ -2853,90 +1480,11 @@ export class PipelineEngine {
   // -------------------------------------------------------------------------
 
   private async advanceToNextPhase(projectId: string, state: PhaseState): Promise<void> {
-    if (state.abortController.signal.aborted || state.status === 'aborted') {
-      return;
-    }
-
-    const advProject = getHarnessProject(projectId);
-    const maxPhase = advProject ? getMaxPhase(advProject) : 14;
-
-    const nextPhase = state.currentPhase + 1;
-    if (nextPhase > maxPhase) {
-      this.closeCodexSessions(state);
-      this.updateProjectColumns(projectId, { status: 'done', pipelineCurrentPhase: null });
-      // S4.2: terminal state (done) — libera lock per-projeto.
-      releaseProjectLock(projectId);
-      emitIPC('pipeline:phase-changed', {
-        projectId,
-        phase: null,
-        status: 'pipeline-completed',
-        awaitingUser: false,
-      });
-      return;
-    }
-
-    // Note: codex sessions are NOT killed on phase transition. Idle processes
-    // don't consume rate-limit. Cleanup happens only at status='done' / 'aborted'.
-
-    state.currentPhase = nextPhase;
-    state.status = 'running';
-    // BUG-20 fix: advanceToNextPhase must sanitize project.status in the DB.
-    // Previously it only updated pipelineCurrentPhase, so a stale 'paused'
-    // (e.g. from recoverInterruptedPipelines after an app restart) would
-    // remain in the DB. That left the frontend with isPaused=true and a
-    // locked chat input even though the pipeline had just started a fresh
-    // conversation phase and the agent was actively awaiting input.
-    this.updateProjectColumns(projectId, {
-      pipelineCurrentPhase: nextPhase,
-      status: 'running',
-    });
-
-    const isConversation = this.isConversationPhase(nextPhase, advProject ?? undefined);
-    const nextPhaseName = (advProject ? getPhaseName(nextPhase, advProject) : PHASE_NAMES[nextPhase]) ?? `Phase ${nextPhase}`;
-
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: nextPhase,
-      phaseName: nextPhaseName,
-      status: 'started',
-      awaitingUser: isConversation,
-      // Bug #32: sem este campo, o badge "Model atual" ficava preservando o
-      // valor da fase anterior (ou null) quando o pipeline avancava via
-      // advanceToNextPhase. As fases tech do dev-v2 (7-10) ficavam sem badge
-      // porque chegam SEMPRE por este caminho.
-      currentModel: advProject
-        ? this.resolveCurrentModelForPhase(advProject, nextPhase, state.currentSprintIndex)
-        : null,
-    });
-
-    const advAutoSet = advProject ? getAutoPhases(advProject) : AUTO_PHASES;
-    const advLoopSet = advProject ? getLoopPhases(advProject) : LOOP_PHASES;
-
-    if (advAutoSet.has(nextPhase)) {
-      // Consecutive auto phases chain automatically
-      await this.runAutoPhase(projectId, nextPhase);
-    } else if (advLoopSet.has(nextPhase)) {
-      // Loop phases: auto-start the sprint from the current sprint index
-      const sprintIndex = state.currentSprintIndex ?? 0;
-      logger.info({ projectId, nextPhase, sprintIndex }, 'Auto-starting loop phase via runSprint');
-      await this.runSprint(projectId, sprintIndex);
-    } else if (isConversation) {
-      // Fase 5 do `development-v2` (Open Design Studio) eh marcada como
-      // conversation no set para que o engine pause aguardando aprovacao do
-      // usuario via `pipeline:approve { action: 'lock-and-continue' }`. Mas
-      // ela NAO tem agente conversacional — toda interacao acontece na UI
-      // dedicada do Studio. Disparar greeting + sendMessage aqui resultaria
-      // em persistir a mensagem fallback no chat (visivel quando o usuario
-      // olha o historico). Skip.
-      const isDevV2OpenDesignPhase = advProject?.pipelineType === 'development-v2' && nextPhase === 5;
-      if (isDevV2OpenDesignPhase) {
-        logger.info({ projectId, nextPhase }, 'advanceToNextPhase: skipping greeting for dev-v2 phase 5 (UI dedicada)');
-      } else {
-        // Auto-trigger the first AI message so the agent starts the conversation
-        const greetingMsg = this.getConversationGreeting(nextPhase, advProject?.name ?? projectId, advProject ?? undefined);
-        await this.sendMessage(projectId, greetingMsg);
-      }
-    }
+    // Sprint 7 (SPEC §4.5): advance core moved to lifecycle.ts (verbatim; the
+    // terminal branch routes through completePipeline with 'pipeline-completed').
+    // Stays a class method (AC-9: dev-v2-phases / lifecycle-characterization spy
+    // and the 8 internal auto-phase call-sites invoke this.advanceToNextPhase).
+    return advanceToNextPhaseModule(this.buildLifecycleEngineContext(), projectId, state);
   }
 
   // -------------------------------------------------------------------------
@@ -2947,6 +1495,7 @@ export class PipelineEngine {
     projectId: string,
     message: string,
     attachments?: Array<{ id: string; type: string; filename: string; mimeType: string; data: string; size: number }>,
+    opts?: { isGreeting?: boolean },
   ): Promise<{ error: string } | void> {
     const state = this.getState(projectId);
 
@@ -3009,18 +1558,17 @@ export class PipelineEngine {
     const isSecurity = msgProject?.pipelineType === 'security';
 
     // Validate that the current phase accepts manual messages (reject auto-phases).
+    // Sprint 5 (SPEC v3 §4.4): the 4-branch alias chain collapses to the single
+    // canonical conversationPhasesOf(type). Byte-identical: each deleted alias
+    // WAS conversationPhasesOf(type), and the dev/feature fallback maps to
+    // conversationPhasesOf('development') === conversationPhasesOf('feature')
+    // (feature-9 override, R-1). The override phases (dev/feature-9, dev-v2-12)
+    // are accepted here, matching the routing table (INV-8).
     if (phase !== null) {
-      const conversationPhases =
-        msgProject?.pipelineType === 'architecture-review'
-          ? ARCHITECTURE_CONVERSATION_PHASES
-          : isSecurity
-            ? SECURITY_CONVERSATION_PHASES
-            : msgProject?.pipelineType === 'development-v2'
-              ? DEV_V2_CONVERSATION_PHASES
-              : DEV_CONVERSATION_PHASES;
+      const conversationPhases = conversationPhasesOf(msgProject?.pipelineType);
       if (!conversationPhases.has(phase)) {
         logger.warn({ projectId, phase }, 'sendMessage: rejected — auto-phase');
-        emitIPC('pipeline:stream', {
+        emitPipelineStream({
           projectId,
           phase,
           type: 'error',
@@ -3030,89 +1578,63 @@ export class PipelineEngine {
       }
     }
 
-    // Save user message (original text, not the path-enriched version)
-    persistMessage({ kind: 'pipeline', projectId, phaseNumber: phase }, 'user', message);
+    // Save user message (original text, not the path-enriched version).
+    // Auto-sent greetings (the briefing that kicks off a conversation phase) get a
+    // sentinel agent_id so the renderer read (getPipelinePhaseMessages) filters them
+    // out — they must never render as a user bubble. The agent still sees them in
+    // priorMessages (getPipelinePhaseMessagesAsChatHistory, which does NOT filter).
+    persistMessage(
+      {
+        kind: 'pipeline',
+        projectId,
+        phaseNumber: phase,
+        agentId: opts?.isGreeting ? PIPELINE_GREETING_AGENT_ID : undefined,
+      },
+      'user',
+      message,
+    );
 
     // Emit thinking indicator immediately so the UI shows processing state
-    emitIPC('pipeline:stream', { projectId, phase, type: 'thinking' });
+    emitPipelineStream({ projectId, phase, type: 'thinking' });
 
     try {
-      const isArchitectureReviewMsg = msgProject?.pipelineType === 'architecture-review';
-      if (isArchitectureReviewMsg) {
-        // Architecture-review pipeline conversation phase routing
-        switch (phase) {
-          case 2:
-            await this.handleArchitecturePhase2TriageMessage(projectId, finalMessage, state, msgProject!);
-            break;
-          case 4:
-            await this.handleArchitecturePhase4DecisionMessage(projectId, finalMessage, state, msgProject!);
-            break;
-          case 6:
-            await this.handleArchitecturePhase6SpecValidationMessage(projectId, finalMessage, state, msgProject!);
-            break;
-          case 7:
-            await this.handleArchitecturePhase7SpecEnricherMessage(projectId, finalMessage, state, msgProject!);
-            break;
-          case 9:
-            await this.handlePhase12Message(projectId, finalMessage, state, 9); // Sprint Validator shared, phaseNumber=9 in architecture-review
-            break;
-          default:
-            logger.warn({ projectId, phase }, 'sendMessage: no architecture-review handler for this phase');
-        }
-      } else if (isSecurity) {
-        // Security pipeline conversation phase routing
-        switch (phase) {
-          case 4:
-            await this.handleSecurityPhase4Message(projectId, finalMessage, state, msgProject!);
-            break;
-          case 5:
-            await this.handleSecurityPhase5Message(projectId, finalMessage, state, msgProject!);
-            break;
-          case 7:
-            await this.handleSecurityPhase7Message(projectId, finalMessage, state, msgProject!);
-            break;
-          case 9:
-            await this.handleSecurityPhase9Message(projectId, finalMessage, state, msgProject!);
-            break;
-          default:
-            logger.warn({ projectId, phase }, 'sendMessage: no security handler for this phase');
-        }
-      } else if (msgProject?.pipelineType === 'development-v2') {
-        await this.handleDevV2Message(projectId, finalMessage, state, phase, msgProject);
-      } else {
-        const isFeature = msgProject?.pipelineType === 'feature';
-        // Development / Feature pipeline conversation phase routing.
-        // Feature pipeline reuses the same handlers but with feat-* agent IDs.
-        switch (phase) {
-          case 1:
-            await this.handlePhase1Message(projectId, finalMessage, state);
-            break;
-          case 3:
-            await this.handlePhase3Message(projectId, finalMessage, state);
-            break;
-          case 5:
-            await this.handleTechPhaseMessage(projectId, finalMessage, state, 5, isFeature ? FEAT_TECH_DATABASE_ID : TECH_DATABASE_ID);
-            break;
-          case 6:
-            await this.handleTechPhaseMessage(projectId, finalMessage, state, 6, isFeature ? FEAT_TECH_BACKEND_ID : TECH_BACKEND_ID);
-            break;
-          case 7:
-            await this.handleTechPhaseMessage(projectId, finalMessage, state, 7, isFeature ? FEAT_TECH_FRONTEND_ID : TECH_FRONTEND_ID);
-            break;
-          case 8:
-            await this.handleTechPhaseMessage(projectId, finalMessage, state, 8, isFeature ? FEAT_TECH_SECURITY_ID : TECH_SECURITY_ID);
-            break;
-          case 9:
-            await this.handlePhase9Message(projectId, finalMessage, state);
-            break;
-          case 10:
-            await this.handlePhase10Message(projectId, finalMessage, state);
-            break;
-          case 12:
-            await this.handlePhase12Message(projectId, finalMessage, state);
-            break;
-          default:
-            logger.warn({ projectId, phase }, 'sendMessage: no handler for this phase');
+      // Sprint 4 (SPEC §4.6): declarative dispatch via the message-router. The
+      // table replaces the 4-branch if(pipelineType) + per-branch switch(phase)
+      // AND the handleDevV2Message if-chain. Handlers stay methods (late-bound
+      // through `this`), so spies survive (INV-16 / RK-6). dev-v2 phase 5 is in
+      // the conversation Set but refuses chat (refuseChat) -> silent `done`.
+      // `phase` is non-null here (the auto-phase rejection above only runs when
+      // phase !== null; conversation phases always carry a number).
+      if (phase !== null) {
+        const outcome = await dispatchConversationMessage(
+          {
+            engine: this.buildMessageRouterEngine(),
+            projectId,
+            message: finalMessage,
+            state,
+            project: msgProject!,
+            resolveTechAgentId: (techPhase) => this.resolveTechAgentIdForMessage(msgProject, techPhase),
+          },
+          phase,
+        );
+        if (outcome === 'refused') {
+          // dev-v2 phase 5: UI antiga / sessao residual mandou chat. Ignora sem
+          // persistir placeholder; fecha o stream pra UI destravar.
+          logger.warn(
+            { projectId, phase },
+            '[development-v2] phase 5 nao aceita chat — use a UI do Studio (botao Travar Design e Continuar)',
+          );
+          emitPipelineStream({ projectId, phase, type: 'done' });
+        } else if (outcome === 'none') {
+          const noHandlerMsg =
+            msgProject?.pipelineType === 'architecture-review'
+              ? 'sendMessage: no architecture-review handler for this phase'
+              : isSecurity
+                ? 'sendMessage: no security handler for this phase'
+                : msgProject?.pipelineType === 'development-v2'
+                  ? '[development-v2] sendMessage: no handler for this phase'
+                  : 'sendMessage: no handler for this phase';
+          logger.warn({ projectId, phase }, noHandlerMsg);
         }
       }
     } catch (err) {
@@ -3123,18 +1645,18 @@ export class PipelineEngine {
           { projectId, phase, reason: err.reason },
           'sendMessage: PipelinePausedError — short-circuiting',
         );
-        emitIPC('pipeline:stream', { projectId, phase, type: 'done' });
+        emitPipelineStream({ projectId, phase, type: 'done' });
         return;
       }
       if ((err as Error).name === 'AbortError' || state.abortController.signal.aborted) {
         // Always emit 'done' on abort so the frontend unlocks isStreaming.
         // Previously we returned silently, leaving the UI stuck on "Processando".
-        emitIPC('pipeline:stream', { projectId, phase, type: 'done' });
+        emitPipelineStream({ projectId, phase, type: 'done' });
         return;
       }
       logger.error({ err, projectId, phase }, 'sendMessage: error');
       emitIPC('pipeline:error', { projectId, phase, error: (err as Error).message });
-      emitIPC('pipeline:stream', { projectId, phase, type: 'done' });
+      emitPipelineStream({ projectId, phase, type: 'done' });
     }
   }
 
@@ -3409,96 +1931,7 @@ export class PipelineEngine {
     message: string,
     state: PhaseState,
   ): Promise<void> {
-    const project = getHarnessProject(projectId);
-    if (!project) throw new Error(`Project not found: ${projectId}`);
-
-    const sessionKey = 'phase1';
-    let sessionEntry = state.continueSessions.get(sessionKey);
-    if (!sessionEntry) {
-      sessionEntry = { alive: false };
-      state.continueSessions.set(sessionKey, sessionEntry);
-    }
-
-    const docsCtxP1 = getPipelineDocsContext(project.projectPath, project.pipelineDocsId ?? null);
-    const notesPath = (project.discoveryNotesPath || (docsCtxP1
-      ? docsCtxP1.resolveDocPath('discovery.md')
-      : path.join(project.projectPath, 'discovery-notes.md')));
-    const isFirstTurn = !sessionEntry.alive;
-
-    // On first turn, include the notes path context
-    const prompt = isFirstTurn
-      ? `Arquivo de notas do discovery: ${notesPath}\n\nMensagem do usuario: ${message}`
-      : message;
-
-    const previousNotesContent = fs.existsSync(notesPath)
-      ? fs.readFileSync(notesPath, 'utf-8')
-      : '';
-
-    const phase1Acc = { text: '', completed: false };
-    const phase1AgentId = project.pipelineType === 'feature' ? FEAT_DISCOVERY_ID : DISCOVERY_AGENT_ID;
-    // External runtime is stateless HTTP: pass prior turns (OpenAI multi-turn format
-    // with tool_calls and tool results) so the agent does not re-invoke tools it already
-    // executed. Cloud SDK uses continueSession instead and ignores priorMessages.
-    const phase1Prior = sessionEntry.alive
-      ? getPipelinePhaseMessagesAsChatHistory(projectId, 1).map((m) => ({
-          ...m,
-          tool_calls: m.tool_calls?.map((tc) => ({
-            id: tc.id,
-            function: {
-              name: tc.function.name,
-              // OllamaChatMessage espera arguments como objeto; o DB persiste como string JSON.
-              arguments: (() => {
-                try { return JSON.parse(tc.function.arguments) as Record<string, unknown>; }
-                catch { return {}; }
-              })(),
-            },
-          })),
-        }))
-      : undefined;
-    const result = await this.spawnAgent(phase1AgentId, prompt, {
-      projectId,
-      phaseNumber: 1,
-      cwd: project.projectPath,
-      abortController: state.abortController,
-      continueSession: sessionEntry.alive,
-      priorMessages: phase1Prior,
-      docsDir: docsCtxP1?.docsDir,
-      onText: this.makeConversationOnText(projectId, 1, phase1Acc),
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 1, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    sessionEntry.alive = true;
-
-    // Accumulate metrics
-    this.accumulateMetrics(state, 1, result);
-
-    // Check if notes were updated
-    if (fs.existsSync(notesPath)) {
-      const currentNotesContent = fs.readFileSync(notesPath, 'utf-8');
-      if (currentNotesContent !== previousNotesContent) {
-        emitIPC('pipeline:notes-updated', {
-          projectId,
-          path: notesPath,
-          content: currentNotesContent,
-        });
-      }
-    }
-
-    // Save complete assistant message (not per-chunk)
-    const phase1CleanedText = phase1Acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-    const phase1ToolCalls = result.toolCalls;
-    if (phase1CleanedText || (phase1ToolCalls && phase1ToolCalls.length > 0)) {
-      persistMessage(
-        { kind: 'pipeline', projectId, phaseNumber: 1 },
-        'assistant',
-        phase1CleanedText,
-        { toolCalls: phase1ToolCalls },
-      );
-    }
-
-    emitIPC('pipeline:stream', { projectId, phase: 1, type: 'done' });
+    await handlePhase1MessageModule(this.buildPipelineEngineContext(), projectId, message, state);
   }
 
   // -------------------------------------------------------------------------
@@ -3510,88 +1943,7 @@ export class PipelineEngine {
     message: string,
     state: PhaseState,
   ): Promise<void> {
-    const project = getHarnessProject(projectId);
-    if (!project) throw new Error(`Project not found: ${projectId}`);
-
-    const sessionKey = 'phase3';
-    let sessionEntry = state.continueSessions.get(sessionKey);
-    if (!sessionEntry) {
-      sessionEntry = { alive: false };
-      state.continueSessions.set(sessionKey, sessionEntry);
-    }
-
-    const projectPath = project.projectPath;
-    const docsCtxP3 = getPipelineDocsContext(projectPath, project.pipelineDocsId ?? null);
-    const discoveryNotesPath = docsCtxP3
-      ? docsCtxP3.resolveDocPath('discovery.md')
-      : path.join(projectPath, 'discovery-notes.md');
-    const storiesPath = docsCtxP3
-      ? docsCtxP3.resolveDocPath('stories-requisitos.md')
-      : path.join(projectPath, 'stories-requisitos.md');
-    const reportPath = docsCtxP3
-      ? docsCtxP3.resolveDocPath('prd-validation.md')
-      : path.join(projectPath, '.prd-validation-report.md');
-
-    const isFirstTurn = !sessionEntry.alive;
-
-    const previousStoriesContent = fs.existsSync(storiesPath)
-      ? fs.readFileSync(storiesPath, 'utf-8')
-      : '';
-
-    let prompt: string;
-    if (isFirstTurn) {
-      // First turn: full analysis with instruction to edit stories-requisitos.md directly
-      const prdPath = (project ? resolvePrdPath(project) : null);
-      prompt =
-        `## Arquivo de relatorio persistente\nCaminho: ${reportPath}\n\n` +
-        `## Discovery Notes\nCaminho: ${discoveryNotesPath}\n\n` +
-        `## User Stories e Requisitos\nCaminho: ${storiesPath}\n\n` +
-        (prdPath && fs.existsSync(prdPath) ? `## PRD\nCaminho: ${prdPath}\n\n` : '') +
-        `## Instrucao importante\n` +
-        `Apos identificar problemas e discutir com o usuario, edite ${storiesPath} diretamente ` +
-        `usando Write ou Edit quando o usuario aprovar uma correcao. Nao peca permissao para editar: edite imediatamente apos o usuario concordar.\n\n` +
-        `## Mensagem do usuario\n${message}`;
-    } else {
-      // Follow-up turns: just the user message (agent already has full context from the session)
-      prompt = message;
-    }
-
-    const phase3Acc = { text: '', completed: false };
-    const phase3AgentId = project.pipelineType === 'feature' ? FEAT_PRD_VALIDATOR_ID : PRD_VALIDATOR_ID;
-    const result = await this.spawnAgent(phase3AgentId, prompt, {
-      projectId,
-      phaseNumber: 3,
-      cwd: projectPath,
-      abortController: state.abortController,
-      continueSession: sessionEntry.alive,
-      docsDir: docsCtxP3?.docsDir,
-      onText: this.makeConversationOnText(projectId, 3, phase3Acc),
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 3, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    sessionEntry.alive = true;
-    this.accumulateMetrics(state, 3, result);
-
-    if (fs.existsSync(storiesPath)) {
-      const currentStoriesContent = fs.readFileSync(storiesPath, 'utf-8');
-      if (currentStoriesContent !== previousStoriesContent) {
-        emitIPC('pipeline:document-updated', {
-          projectId,
-          path: storiesPath,
-          content: currentStoriesContent,
-        });
-      }
-    }
-
-    // Save complete assistant message (not per-chunk)
-    const phase3CleanedText = phase3Acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-    if (phase3CleanedText) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber: 3 }, 'assistant', phase3CleanedText);
-    }
-
-    emitIPC('pipeline:stream', { projectId, phase: 3, type: 'done' });
+    await handlePhase3MessageModule(this.buildPipelineEngineContext(), projectId, message, state);
   }
 
   // -------------------------------------------------------------------------
@@ -3606,74 +1958,7 @@ export class PipelineEngine {
     phaseNumber: number,
     agentId: string,
   ): Promise<void> {
-    const project = getHarnessProject(projectId);
-    if (!project) throw new Error(`Project not found: ${projectId}`);
-
-    const sessionKey = `phase${phaseNumber}`;
-    let sessionEntry = state.continueSessions.get(sessionKey);
-    if (!sessionEntry) {
-      sessionEntry = { alive: false };
-      state.continueSessions.set(sessionKey, sessionEntry);
-    }
-
-    const projectPath = project.projectPath;
-    const docsCtxTech = getPipelineDocsContext(projectPath, project.pipelineDocsId ?? null);
-    const notesPath = (project.discoveryNotesPath || (docsCtxTech
-      ? docsCtxTech.resolveDocPath('discovery.md')
-      : path.join(projectPath, 'discovery-notes.md')));
-    const prdPath = ((project ? resolvePrdPath(project) : null) || (docsCtxTech
-      ? docsCtxTech.resolveDocPath('PRD.md')
-      : path.join(projectPath, 'PRD.md')));
-    const isFirstTurn = !sessionEntry.alive;
-
-    const prompt = isFirstTurn
-      ? `Discovery Notes: ${notesPath}\n` +
-        `PRD: ${prdPath}\n\n` +
-        `Leia os documentos acima para entender o contexto do projeto antes de iniciar a discussao. ` +
-        `Conduza a discussao tecnica com o usuario, proponha abordagens e registre as decisoes aprovadas no PRD.md. ` +
-        `IMPORTANTE: NAO altere o discovery-notes.md em hipotese alguma, ele e somente leitura para contexto.\n\n` +
-        `Mensagem do usuario: ${message}`
-      : message;
-
-    const previousPrdContent = fs.existsSync(prdPath)
-      ? fs.readFileSync(prdPath, 'utf-8')
-      : '';
-
-    const techAcc = { text: '', completed: false };
-    const result = await this.spawnAgent(agentId, prompt, {
-      projectId,
-      phaseNumber,
-      cwd: projectPath,
-      abortController: state.abortController,
-      continueSession: sessionEntry.alive,
-      docsDir: docsCtxTech?.docsDir,
-      onText: this.makeConversationOnText(projectId, phaseNumber, techAcc),
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: phaseNumber, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    sessionEntry.alive = true;
-    this.accumulateMetrics(state, phaseNumber, result);
-
-    if (fs.existsSync(prdPath)) {
-      const currentPrdContent = fs.readFileSync(prdPath, 'utf-8');
-      if (currentPrdContent !== previousPrdContent) {
-        emitIPC('pipeline:document-updated', {
-          projectId,
-          path: prdPath,
-          content: currentPrdContent,
-        });
-      }
-    }
-
-    // Save complete assistant message (not per-chunk)
-    const techCleanedText = techAcc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-    if (techCleanedText) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber }, 'assistant', techCleanedText);
-    }
-
-    emitIPC('pipeline:stream', { projectId, phase: phaseNumber, type: 'done' });
+    await handleTechPhaseMessageModule(this.buildPipelineEngineContext(), projectId, message, state, phaseNumber, agentId);
   }
 
   // -------------------------------------------------------------------------
@@ -3685,88 +1970,7 @@ export class PipelineEngine {
     message: string,
     state: PhaseState,
   ): Promise<void> {
-    const project = getHarnessProject(projectId);
-    if (!project) throw new Error(`Project not found: ${projectId}`);
-
-    const sessionKey = 'phase10';
-    let sessionEntry = state.continueSessions.get(sessionKey);
-    if (!sessionEntry) {
-      sessionEntry = { alive: false };
-      state.continueSessions.set(sessionKey, sessionEntry);
-    }
-
-    const projectPath = project.projectPath;
-    const docsCtxP10 = getPipelineDocsContext(projectPath, project.pipelineDocsId ?? null);
-    const specPath = (project.specPath || (docsCtxP10
-      ? docsCtxP10.resolveDocPath('SPEC.md')
-      : path.join(projectPath, 'SPEC.md')));
-    const prdPath = ((project ? resolvePrdPath(project) : null) || (docsCtxP10
-      ? docsCtxP10.resolveDocPath('PRD.md')
-      : path.join(projectPath, 'PRD.md')));
-    const storiesPath = docsCtxP10
-      ? docsCtxP10.resolveDocPath('stories-requisitos.md')
-      : path.join(projectPath, 'stories-requisitos.md');
-    const suggestionsPath = docsCtxP10
-      ? docsCtxP10.resolveDocPath('enrich-suggestions.md')
-      : path.join(projectPath, '.spec-enricher-suggestions.md');
-
-    const isFirstTurn = !sessionEntry.alive;
-
-    const previousSpecContent = fs.existsSync(specPath)
-      ? fs.readFileSync(specPath, 'utf-8')
-      : '';
-
-    let prompt: string;
-    if (isFirstTurn) {
-      prompt =
-        `## Arquivo da SPEC\nCaminho: ${specPath}\n\n` +
-        `## PRD de referencia\nCaminho: ${prdPath}\n\n` +
-        (fs.existsSync(storiesPath) ? `## User Stories de referencia\nCaminho: ${storiesPath}\n\n` : '') +
-        `## Arquivo de sugestoes persistente\nCaminho: ${suggestionsPath}\n\n` +
-        `## Instrucao importante\n` +
-        `Compare a SPEC.md contra o PRD.md. Identifique lacunas, inconsistencias e oportunidades de enriquecimento. ` +
-        `Apresente suas sugestoes, discuta com o usuario e edite ${specPath} diretamente usando Write ou Edit apos aprovacao.\n\n` +
-        `## Mensagem do usuario\n${message}`;
-    } else {
-      // Follow-up turns: just the user message (agent has full context from session)
-      prompt = message;
-    }
-
-    const phase10Acc = { text: '', completed: false };
-    const result = await this.spawnAgent(SPEC_ENRICHER_ID, prompt, {
-      projectId,
-      phaseNumber: 10,
-      cwd: projectPath,
-      abortController: state.abortController,
-      continueSession: sessionEntry.alive,
-      docsDir: docsCtxP10?.docsDir,
-      onText: this.makeConversationOnText(projectId, 10, phase10Acc),
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 10, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    sessionEntry.alive = true;
-    this.accumulateMetrics(state, 10, result);
-
-    if (fs.existsSync(specPath)) {
-      const currentSpecContent = fs.readFileSync(specPath, 'utf-8');
-      if (currentSpecContent !== previousSpecContent) {
-        emitIPC('pipeline:document-updated', {
-          projectId,
-          path: specPath,
-          content: currentSpecContent,
-        });
-      }
-    }
-
-    // Save complete assistant message (not per-chunk)
-    const phase10CleanedText = phase10Acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-    if (phase10CleanedText) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber: 10 }, 'assistant', phase10CleanedText);
-    }
-
-    emitIPC('pipeline:stream', { projectId, phase: 10, type: 'done' });
+    await handlePhase10MessageModule(this.buildPipelineEngineContext(), projectId, message, state);
   }
 
   // -------------------------------------------------------------------------
@@ -3786,83 +1990,7 @@ export class PipelineEngine {
     //   - development-v2 pipeline on phase 14 (with optional briefing)
     // The phaseNumber parameter is propagated to spawnAgent / persistMessage /
     // emit IPC so the UI sees messages on the correct channel.
-    const project = getHarnessProject(projectId);
-    if (!project) throw new Error(`Project not found: ${projectId}`);
-
-    const sessionKey = `sprint-validator-phase${phaseNumber}`;
-    let sessionEntry = state.continueSessions.get(sessionKey);
-    if (!sessionEntry) {
-      sessionEntry = { alive: false };
-      state.continueSessions.set(sessionKey, sessionEntry);
-    }
-
-    const projectPath = project.projectPath;
-    const docsCtxP12 = getPipelineDocsContext(projectPath, project.pipelineDocsId ?? null);
-    const specPath = (project.specPath || (docsCtxP12
-      ? docsCtxP12.resolveDocPath('SPEC.md')
-      : path.join(projectPath, 'SPEC.md')));
-    const sprintsPath = findHarnessSprintsReadPath(project) ?? resolveHarnessSprintsPath(project);
-    const reportPath = docsCtxP12
-      ? docsCtxP12.resolveDocPath('sprint-validation.md')
-      : path.join(projectPath, '.sprint-validation-report.md');
-
-    const isFirstTurn = !sessionEntry.alive;
-
-    const previousSprintsContent = fs.existsSync(sprintsPath)
-      ? fs.readFileSync(sprintsPath, 'utf-8')
-      : '';
-
-    let prompt: string;
-    if (isFirstTurn) {
-      const baseTurnPrompt =
-        `## Arquivo de relatorio persistente\nCaminho: ${reportPath}\n\n` +
-        `## SPEC\nCaminho: ${specPath}\n\n` +
-        `## Plano de Sprints\nCaminho: ${sprintsPath}\n\n` +
-        `## Instrucao principal\n` +
-        `Compare a SPEC.md com as sprints geradas. Identifique features da SPEC nao cobertas nas sprints. ` +
-        `Sugira ajustes. Apos concordancia com o usuario, edite o arquivo de sprints diretamente em ${sprintsPath}.\n\n` +
-        `## Mensagem do usuario\n${message}`;
-      prompt = briefing ? `${briefing}\n\n${baseTurnPrompt}` : baseTurnPrompt;
-    } else {
-      // Follow-up turns: just the user message (agent has full context from session)
-      prompt = message;
-    }
-
-    const phase12Acc = { text: '', completed: false };
-    const result = await this.spawnAgent(SPRINT_VALIDATOR_ID, prompt, {
-      projectId,
-      phaseNumber,
-      cwd: projectPath,
-      abortController: state.abortController,
-      continueSession: sessionEntry.alive,
-      docsDir: docsCtxP12?.docsDir,
-      onText: this.makeConversationOnText(projectId, phaseNumber, phase12Acc),
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: phaseNumber, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    sessionEntry.alive = true;
-    this.accumulateMetrics(state, phaseNumber, result);
-
-    if (fs.existsSync(sprintsPath)) {
-      const currentSprintsContent = fs.readFileSync(sprintsPath, 'utf-8');
-      if (currentSprintsContent !== previousSprintsContent) {
-        emitIPC('pipeline:document-updated', {
-          projectId,
-          path: sprintsPath,
-          content: currentSprintsContent,
-        });
-      }
-    }
-
-    // Save complete assistant message (not per-chunk)
-    const phase12CleanedText = phase12Acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-    if (phase12CleanedText) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber }, 'assistant', phase12CleanedText);
-    }
-
-    emitIPC('pipeline:stream', { projectId, phase: phaseNumber, type: 'done' });
+    await handlePhase12MessageModule(this.buildPipelineEngineContext(), projectId, message, state, phaseNumber, briefing);
   }
 
   // =========================================================================
@@ -3878,57 +2006,7 @@ export class PipelineEngine {
     projectPath: string,
     state: PhaseState,
   ): Promise<void> {
-    logger.info({ projectId, projectPath }, 'Security Phase 1: Repo Profiler starting');
-
-    const startedAt = Date.now();
-
-    const callbacks: PhaseCallbacks = {
-      onText: (chunk) => {
-        emitIPC('pipeline:stream', { projectId, phase: 1, type: 'text', content: chunk });
-      },
-      onDone: () => {
-        emitIPC('pipeline:stream', { projectId, phase: 1, type: 'done' });
-      },
-    };
-
-    const manifest = await runRepoProfiler(projectPath, callbacks);
-
-    logger.info(
-      { projectId, totalFiles: manifest.totalFiles, classifiedFiles: manifest.classifiedFiles },
-      'Security Phase 1: Repo Profiler completed',
-    );
-
-    // Persist completion metrics so the UI stops showing phase 1 as "running".
-    // runAutoPhase created a 'running' row at entry; this call upserts it to 'completed'.
-    savePipelinePhaseMetrics({
-      projectId,
-      phaseNumber: 1,
-      phaseName: SECURITY_PHASE_NAMES[1] ?? 'Repo Profiler',
-      agentId: 'repo-profiler',
-      status: 'completed',
-      durationMs: Date.now() - startedAt,
-      runtime: 'local',
-      completedAt: new Date().toISOString(),
-      metadata: {
-        totalFiles: manifest.totalFiles,
-        classifiedFiles: manifest.classifiedFiles,
-        language: manifest.language,
-        framework: manifest.framework,
-      },
-    });
-
-    emitIPC('pipeline:manifest', { projectId, manifest });
-
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: 1,
-      phaseName: SECURITY_PHASE_NAMES[1],
-      status: 'completed',
-      awaitingUser: false,
-    });
-
-    // Auto-advance to Phase 2 (Security Audit)
-    await this.advanceToNextPhase(projectId, state);
+    await runSecurityPhase1Module(this.buildPipelineEngineContext(), projectId, projectPath, state);
   }
 
   // -------------------------------------------------------------------------
@@ -3940,71 +2018,7 @@ export class PipelineEngine {
     project: ReturnType<typeof getHarnessProject> & object,
     state: PhaseState,
   ): Promise<void> {
-    logger.info({ projectId }, 'Security Phase 2: Security Audit starting');
-
-    const startedAt = Date.now();
-    const runner = new SecurityAuditRunner(this);
-
-    const callbacks: PhaseCallbacks = {
-      onText: (chunk) => {
-        emitIPC('pipeline:stream', { projectId, phase: 2, type: 'text', content: chunk });
-      },
-      onDone: () => {
-        emitIPC('pipeline:stream', { projectId, phase: 2, type: 'done' });
-      },
-    };
-
-    const consolidatedPath = await runner.run(
-      // HarnessProject e superset de PipelineProject pros campos usados pelo runner.
-      // Cast via unknown porque os types tem signatures de sobreposicao parcial.
-      project as unknown as Parameters<SecurityAuditRunner['run']>[0],
-      state.abortController,
-      callbacks,
-      (project as { pipelineDocsId?: string | null }).pipelineDocsId ?? null,
-    );
-
-    // Bug #12: emit document-updated with the raw consolidated report from phase 2
-    if (consolidatedPath && fs.existsSync(consolidatedPath)) {
-      try {
-        const content = fs.readFileSync(consolidatedPath, 'utf-8');
-        emitIPC('pipeline:document-updated', {
-          projectId,
-          path: consolidatedPath,
-          content,
-        });
-      } catch (err) {
-        logger.warn({ err, consolidatedPath }, 'Failed to emit consolidated document for phase 2');
-      }
-    }
-
-    if (state.abortController.signal.aborted) return;
-
-    logger.info({ projectId }, 'Security Phase 2: Security Audit completed');
-
-    // Mark the phase-level metrics row (sprint_index=-1) as completed. The runner
-    // writes per-agent rows (sprint_index=1..7); without this upsert the phase
-    // aggregate stays stuck on 'running' from runAutoPhase's initial insert.
-    savePipelinePhaseMetrics({
-      projectId,
-      phaseNumber: 2,
-      phaseName: SECURITY_PHASE_NAMES[2] ?? 'Security Audit',
-      agentId: 'multi-agent',
-      status: 'completed',
-      durationMs: Date.now() - startedAt,
-      runtime: 'cloud',
-      completedAt: new Date().toISOString(),
-    });
-
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: 2,
-      phaseName: SECURITY_PHASE_NAMES[2],
-      status: 'completed',
-      awaitingUser: false,
-    });
-
-    // Auto-advance to Phase 3 (Deduplicador)
-    await this.advanceToNextPhase(projectId, state);
+    await runSecurityPhase2Module(this.buildPipelineEngineContext(), projectId, project, state);
   }
 
   // -------------------------------------------------------------------------
@@ -4016,87 +2030,7 @@ export class PipelineEngine {
     projectPath: string,
     state: PhaseState,
   ): Promise<void> {
-    logger.info({ projectId }, 'Security Phase 3: Deduplicador starting');
-
-    // Resolve consolidated security report path via canonical helper.
-    const project3 = getHarnessProject(projectId);
-    const consolidatedPath = findConsolidatedSecurityReport(
-      projectPath,
-      project3?.pipelineDocsId ?? null,
-    );
-    const securityDir = path.join(projectPath, '.lionclaw', 'Security');
-
-    const prompt = consolidatedPath
-      ? `Leia o relatorio de seguranca consolidado em: ${consolidatedPath}\n` +
-        `Deduplique os findings: remova entradas identicas ou muito similares, mantendo a mais detalhada.\n` +
-        `Renumere os findings deduplicados sequencialmente por severidade.\n` +
-        `Salve o resultado deduplicado sobrescrevendo o arquivo: ${consolidatedPath}`
-      : `Nao foi encontrado relatorio de seguranca consolidado em ${securityDir}. Por favor verifique a execucao da fase anterior.`;
-
-    let phase3Output = '';
-    const result = await this.spawnAgent('security-deduplicator', prompt, {
-      projectId,
-      phaseNumber: 3,
-      cwd: projectPath,
-      abortController: state.abortController,
-      onText: (chunk) => {
-        phase3Output += chunk;
-        emitIPC('pipeline:stream', { projectId, phase: 3, type: 'text', content: chunk });
-      },
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 3, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    if (phase3Output) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber: 3 }, 'assistant', phase3Output);
-    }
-
-    this.collectMetrics(projectId, 3, 'security-deduplicator', result, 'completed', { pipelineType: 'security' });
-
-    logger.info({ projectId }, 'Security Phase 3: Deduplicador completed');
-
-    // Write Site 1: populate totalFindings + bySeverity after deduplication.
-    if (consolidatedPath) {
-      try {
-        const parsed = parseSecurityFindings(consolidatedPath);
-        patchSecuritySummaryJson(projectId, {
-          totalFindings: parsed.total,
-          bySeverity: parsed.bySeverity,
-        });
-        logger.info({ projectId, total: parsed.total }, 'SecuritySummary: totalFindings written after phase 3');
-      } catch (err) {
-        logger.warn({ err, projectId }, 'SecuritySummary: failed to parse findings after phase 3, skipping');
-      }
-    }
-
-    emitIPC('pipeline:stream', { projectId, phase: 3, type: 'done' });
-
-    // Bug #12: emit document-updated with the dedup output so the viewer
-    // reflects the post-deduplication state immediately.
-    if (consolidatedPath && fs.existsSync(consolidatedPath)) {
-      try {
-        const content = fs.readFileSync(consolidatedPath, 'utf-8');
-        emitIPC('pipeline:document-updated', {
-          projectId,
-          path: consolidatedPath,
-          content,
-        });
-      } catch (err) {
-        logger.warn({ err, consolidatedPath }, 'Failed to emit dedup document for phase 3');
-      }
-    }
-
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: 3,
-      phaseName: SECURITY_PHASE_NAMES[3],
-      status: 'completed',
-      awaitingUser: false,
-    });
-
-    // Auto-advance to Phase 4 (Validador Cetico — conversation)
-    await this.advanceToNextPhase(projectId, state);
+    await runSecurityPhase3Module(this.buildPipelineEngineContext(), projectId, projectPath, state);
   }
 
   // -------------------------------------------------------------------------
@@ -4108,84 +2042,7 @@ export class PipelineEngine {
     project: ReturnType<typeof getHarnessProject> & object,
     state: PhaseState,
   ): Promise<void> {
-    const projectPath = (project as { projectPath: string }).projectPath;
-    logger.info({ projectId }, 'Security Phase 6: SPEC Generator starting');
-
-    // Find consolidated Security report via canonical helper
-    const securityDir = path.join(projectPath, '.lionclaw', 'Security');
-    const securityReportPath = findConsolidatedSecurityReport(
-      projectPath,
-      (project as unknown as { pipelineDocsId?: string | null }).pipelineDocsId ?? null,
-    );
-
-    // Derive scan ID from the file name for the SPEC output path (legacy basename pattern only)
-    const scanIdMatch = securityReportPath
-      ? path.basename(securityReportPath).match(/Security[-_]?(\d{8}[-_]\d{4,6})\.md/)
-      : null;
-    const scanId = scanIdMatch ? scanIdMatch[1] : 'unknown';
-    const specOutputPath = path.join(securityDir, `SPECsecurity-${scanId}.md`);
-
-    const securityContextPrompt = securityReportPath
-      ? `\n\nINFORMACAO IMPORTANTE: Este projeto e um security audit pipeline.\n` +
-        `O INPUT para voce NAO e um PRD, mas um relatorio de auditoria de seguranca consolidado.\n` +
-        `Leia o relatorio em: ${securityReportPath}\n` +
-        `Gere um SPEC tecnico que descreva como corrigir cada finding listado no relatorio.\n` +
-        `Cada finding deve se tornar uma feature na SPEC com criterios de aceite claros e passos de implementacao.\n` +
-        `Salve o SPEC em: ${specOutputPath}`
-      : `\n\nINFORMACAO IMPORTANTE: Este projeto e um security audit pipeline.\n` +
-        `Nenhum relatorio de seguranca foi encontrado em ${securityDir}. Verifique a fase anterior.\n` +
-        `Salve o SPEC em: ${specOutputPath}`;
-
-    const prompt =
-      `Gere um SPEC completo a partir do relatorio de auditoria de seguranca.${securityContextPrompt}`;
-
-    let phase6Output = '';
-    const result = await this.spawnAgent(SPEC_BUILDER_ID, prompt, {
-      projectId,
-      phaseNumber: 6,
-      cwd: projectPath,
-      abortController: state.abortController,
-      onText: (chunk) => {
-        phase6Output += chunk;
-        emitIPC('pipeline:stream', { projectId, phase: 6, type: 'text', content: chunk });
-      },
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 6, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    if (phase6Output) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber: 6 }, 'assistant', phase6Output);
-    }
-
-    this.collectMetrics(projectId, 6, SPEC_BUILDER_ID, result, 'completed', { pipelineType: 'security' });
-
-    // Update project's specPath to point to the security SPEC
-    if (fs.existsSync(specOutputPath)) {
-      const db = getDb();
-      db.prepare(`UPDATE harness_projects SET spec_path = ?, updated_at = datetime('now') WHERE id = ?`)
-        .run(specOutputPath, projectId);
-
-      emitIPC('pipeline:document-updated', {
-        projectId,
-        path: specOutputPath,
-        content: fs.readFileSync(specOutputPath, 'utf-8'),
-      });
-    }
-
-    logger.info({ projectId, specOutputPath }, 'Security Phase 6: SPEC Generator completed');
-
-    emitIPC('pipeline:stream', { projectId, phase: 6, type: 'done' });
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: 6,
-      phaseName: SECURITY_PHASE_NAMES[6],
-      status: 'completed',
-      awaitingUser: false,
-    });
-
-    // Auto-advance to Phase 7 (SPEC Enricher — conversation)
-    await this.advanceToNextPhase(projectId, state);
+    await runSecurityPhase6Module(this.buildPipelineEngineContext(), projectId, project, state);
   }
 
   // =========================================================================
@@ -4204,111 +2061,7 @@ export class PipelineEngine {
     state: PhaseState,
     project: ReturnType<typeof getHarnessProject> & object,
   ): Promise<void> {
-    const projectPath = (project as { projectPath: string }).projectPath;
-    const sessionKey = 'security-phase4';
-    let sessionEntry = state.continueSessions.get(sessionKey);
-
-    if (!sessionEntry) {
-      sessionEntry = { alive: false };
-      state.continueSessions.set(sessionKey, sessionEntry);
-    }
-
-    // First message (greeting): run security skeptic once, then wait for user.
-    if (!sessionEntry.alive) {
-      const securityDir = path.join(projectPath, '.lionclaw', 'Security');
-      const securityReportPath = findConsolidatedSecurityReport(
-        projectPath,
-        (project as unknown as { pipelineDocsId?: string | null }).pipelineDocsId ?? null,
-      );
-
-      const reportContext = securityReportPath
-        ? `Relatorio de seguranca consolidado: ${securityReportPath}`
-        : `Nenhum relatorio consolidado encontrado em ${securityDir}.`;
-
-      if (securityReportPath && fs.existsSync(securityReportPath)) {
-        emitIPC('pipeline:document-updated', {
-          projectId,
-          path: securityReportPath,
-          content: fs.readFileSync(securityReportPath, 'utf-8'),
-        });
-      } else {
-        logger.warn({ projectId, securityDir }, 'Security Phase 4: consolidated report not found, skipping document-updated emit');
-      }
-
-      logger.info({ projectId }, 'Security Phase 4: running security-skeptic-security');
-      const secPrompt = `Voce e o Validador Cetico de Seguranca nesta fase de VALIDACAO.\n\n` +
-        `## Entrada\n` +
-        `${reportContext}\n\n` +
-        `## Seu escopo\n` +
-        `- Para cada finding das secoes 01 (Secrets), 02 (Auth), 03 (Isolation), 07 (OWASP):\n` +
-        `  marcar como CONFIRMADO, REMOVIDO ou REBAIXADO (com justificativa curta).\n` +
-        `- Atualizar o proprio Security-*.md removendo falsos positivos das suas secoes\n` +
-        `  e adicionando "Validacao Cetica de Seguranca - Sumario Parcial" ao final.\n\n` +
-        `## Fora do escopo (NAO faca)\n` +
-        `- Nao discuta geracao de SPEC. Outro agente cuida disso em fase posterior.\n` +
-        `- Nao enriqueca solucoes sugeridas. Nao proponha estrategias de implementacao.\n` +
-        `- Nao decida prioridades de negocio, timing ("imediato vs deferido") nem roadmap.\n` +
-        `- Nao pergunte "prefere X ou Y" sobre proximas fases.\n\n` +
-        `## Como terminar\n` +
-        `Quando concluir a validacao, apresente:\n` +
-        `1. Totais: X confirmados, Y removidos, Z rebaixados\n` +
-        `2. Resumo curto das mudancas feitas no Security-*.md\n` +
-        `3. UMA UNICA mensagem final ao usuario: "Se quiser ajustar algum finding especifico, me diga. Senao, clique em APROVAR para passar ao Skeptic Quality."\n\n` +
-        `Se o usuario pedir ajustes em findings especificos, faca as alteracoes e atualize o sumario. ` +
-        `Nunca abra discussao sobre SPEC, implementacao, priorizacao de negocio ou proximas fases.\n\n` +
-        `Mensagem do usuario: ${message}`;
-
-      let secOutput = '';
-      const secResult = await this.spawnAgent('security-skeptic-security', secPrompt, {
-        projectId,
-        phaseNumber: 4,
-        cwd: projectPath,
-        abortController: state.abortController,
-        onText: (chunk) => {
-          secOutput += chunk;
-          emitIPC('pipeline:stream', { projectId, phase: 4, type: 'text', content: chunk });
-        },
-        onToolUse: (toolName) => {
-          emitIPC('pipeline:stream', { projectId, phase: 4, type: 'tool_call', tool: toolName });
-        },
-      });
-
-      if (secOutput) {
-        persistMessage({ kind: 'pipeline', projectId, phaseNumber: 4 }, 'assistant', secOutput);
-      }
-      this.accumulateMetrics(state, 4, secResult);
-
-      sessionEntry.alive = true;
-
-      logger.info({ projectId }, 'Security Phase 4: skeptic-security done, entering human chat');
-
-      // agent-completed signals the UI to surface the Aprovar button
-      emitIPC('pipeline:agent-completed', { projectId });
-      emitIPC('pipeline:stream', { projectId, phase: 4, type: 'done' });
-    } else {
-      // Follow-up turns: continue conversation with skeptic-security
-      const phase4Acc = { text: '', completed: false };
-      const followupResult = await this.spawnAgent('security-skeptic-security', message, {
-        projectId,
-        phaseNumber: 4,
-        cwd: projectPath,
-        abortController: state.abortController,
-        continueSession: true,
-        onText: this.makeConversationOnText(projectId, 4, phase4Acc),
-        onToolUse: (toolName) => {
-          emitIPC('pipeline:stream', { projectId, phase: 4, type: 'tool_call', tool: toolName });
-        },
-      });
-
-      this.accumulateMetrics(state, 4, followupResult);
-
-      const cleanedText = phase4Acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-      if (cleanedText) {
-        persistMessage({ kind: 'pipeline', projectId, phaseNumber: 4 }, 'assistant', cleanedText);
-      }
-      emitIPC('pipeline:agent-completed', { projectId });
-      emitIPC('pipeline:stream', { projectId, phase: 4, type: 'done' });
-    }
+    await handleSecurityPhase4MessageModule(this.buildPipelineEngineContext(), projectId, message, state, project);
   }
 
   // -------------------------------------------------------------------------
@@ -4322,106 +2075,7 @@ export class PipelineEngine {
     state: PhaseState,
     project: ReturnType<typeof getHarnessProject> & object,
   ): Promise<void> {
-    const projectPath = (project as { projectPath: string }).projectPath;
-    const sessionKey = 'security-phase5';
-    let sessionEntry = state.continueSessions.get(sessionKey);
-
-    if (!sessionEntry) {
-      sessionEntry = { alive: false };
-      state.continueSessions.set(sessionKey, sessionEntry);
-    }
-
-    if (!sessionEntry.alive) {
-      const securityDir = path.join(projectPath, '.lionclaw', 'Security');
-      const securityReportPath = findConsolidatedSecurityReport(
-        projectPath,
-        (project as unknown as { pipelineDocsId?: string | null }).pipelineDocsId ?? null,
-      );
-
-      const reportContext = securityReportPath
-        ? `Relatorio de seguranca consolidado (ja revisado pelo Skeptic Security): ${securityReportPath}`
-        : `Nenhum relatorio consolidado encontrado em ${securityDir}.`;
-
-      if (securityReportPath && fs.existsSync(securityReportPath)) {
-        emitIPC('pipeline:document-updated', {
-          projectId,
-          path: securityReportPath,
-          content: fs.readFileSync(securityReportPath, 'utf-8'),
-        });
-      }
-
-      logger.info({ projectId }, 'Security Phase 5: running security-skeptic-quality');
-      const qualPrompt = `Voce e o Validador Cetico de Qualidade nesta fase de VALIDACAO. O Skeptic Security ja revisou as secoes 01, 02, 03, 07; voce agora valida as secoes de QUALIDADE.\n\n` +
-        `## Entrada\n` +
-        `${reportContext}\n\n` +
-        `## Seu escopo\n` +
-        `- Para cada finding das secoes 04 (Duplication), 05 (Logic), 06 (Standards):\n` +
-        `  marcar como CONFIRMADO, REMOVIDO ou REBAIXADO (com justificativa curta).\n` +
-        `- Atualizar o proprio Security-*.md removendo falsos positivos das suas secoes\n` +
-        `  e adicionando "Validacao Cetica de Qualidade - Sumario Parcial" ao final.\n\n` +
-        `## Fora do escopo (NAO faca)\n` +
-        `- Nao discuta geracao de SPEC. Outro agente cuida disso em fase posterior.\n` +
-        `- Nao enriqueca solucoes sugeridas. Nao proponha estrategias de implementacao.\n` +
-        `- Nao inclua gaps de cobertura como novos findings. Apenas registre observacoes no sumario se for relevante.\n` +
-        `- Nao pergunte "prefere X ou Y" sobre proximas fases nem sobre como implementar.\n\n` +
-        `## Como terminar\n` +
-        `Quando concluir a validacao, apresente:\n` +
-        `1. Totais: X confirmados, Y removidos, Z rebaixados\n` +
-        `2. Resumo curto das mudancas feitas no Security-*.md\n` +
-        `3. UMA UNICA mensagem final ao usuario: "Se quiser ajustar algum finding especifico, me diga. Senao, clique em APROVAR para o gerador de SPEC continuar."\n\n` +
-        `Se o usuario pedir ajustes em findings especificos, faca as alteracoes e atualize o sumario. ` +
-        `Nunca abra discussao sobre SPEC, implementacao, decisoes tecnicas ou proximas fases.\n\n` +
-        `Mensagem do usuario: ${message}`;
-
-      let qualOutput = '';
-      const qualResult = await this.spawnAgent('security-skeptic-quality', qualPrompt, {
-        projectId,
-        phaseNumber: 5,
-        cwd: projectPath,
-        abortController: state.abortController,
-        onText: (chunk) => {
-          qualOutput += chunk;
-          emitIPC('pipeline:stream', { projectId, phase: 5, type: 'text', content: chunk });
-        },
-        onToolUse: (toolName) => {
-          emitIPC('pipeline:stream', { projectId, phase: 5, type: 'tool_call', tool: toolName });
-        },
-      });
-
-      if (qualOutput) {
-        persistMessage({ kind: 'pipeline', projectId, phaseNumber: 5 }, 'assistant', qualOutput);
-      }
-      this.accumulateMetrics(state, 5, qualResult);
-
-      sessionEntry.alive = true;
-
-      logger.info({ projectId }, 'Security Phase 5: skeptic-quality done, entering human chat');
-
-      emitIPC('pipeline:agent-completed', { projectId });
-      emitIPC('pipeline:stream', { projectId, phase: 5, type: 'done' });
-    } else {
-      const phase5Acc = { text: '', completed: false };
-      const followupResult = await this.spawnAgent('security-skeptic-quality', message, {
-        projectId,
-        phaseNumber: 5,
-        cwd: projectPath,
-        abortController: state.abortController,
-        continueSession: true,
-        onText: this.makeConversationOnText(projectId, 5, phase5Acc),
-        onToolUse: (toolName) => {
-          emitIPC('pipeline:stream', { projectId, phase: 5, type: 'tool_call', tool: toolName });
-        },
-      });
-
-      this.accumulateMetrics(state, 5, followupResult);
-
-      const cleanedText = phase5Acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-      if (cleanedText) {
-        persistMessage({ kind: 'pipeline', projectId, phaseNumber: 5 }, 'assistant', cleanedText);
-      }
-      emitIPC('pipeline:agent-completed', { projectId });
-      emitIPC('pipeline:stream', { projectId, phase: 5, type: 'done' });
-    }
+    await handleSecurityPhase5MessageModule(this.buildPipelineEngineContext(), projectId, message, state, project);
   }
 
   // -------------------------------------------------------------------------
@@ -4434,63 +2088,7 @@ export class PipelineEngine {
     state: PhaseState,
     project: ReturnType<typeof getHarnessProject> & object,
   ): Promise<void> {
-    const projectPath = (project as { projectPath: string }).projectPath;
-    const sessionKey = 'security-phase7';
-    let sessionEntry = state.continueSessions.get(sessionKey);
-    if (!sessionEntry) {
-      sessionEntry = { alive: false };
-      state.continueSessions.set(sessionKey, sessionEntry);
-    }
-
-    const docsCtxSec7 = getPipelineDocsContext(projectPath, (project as { pipelineDocsId?: string | null }).pipelineDocsId ?? null);
-
-    // Resolve specPath (the SPECsecurity-*.md generated in Phase 5)
-    const specPath = (project as { specPath?: string }).specPath
-      || (docsCtxSec7 ? docsCtxSec7.resolveDocPath('SPEC.md') : path.join(projectPath, '.lionclaw', 'Security', 'SPECsecurity-unknown.md'));
-
-    const isFirstTurn = !sessionEntry.alive;
-    const previousSpecContent = fs.existsSync(specPath) ? fs.readFileSync(specPath, 'utf-8') : '';
-
-    const prompt = isFirstTurn
-      ? `## Arquivo da SPEC de seguranca\nCaminho: ${specPath}\n\n` +
-        `## Instrucao importante\n` +
-        `Compare a SPEC de correcoes de seguranca. Identifique lacunas, inconsistencias e oportunidades de enriquecimento. ` +
-        `Verifique se cada finding tem criterios de aceite claros e implementaveis. ` +
-        `Apresente sugestoes, discuta com o usuario e edite ${specPath} diretamente usando Write ou Edit apos aprovacao.\n\n` +
-        `## Mensagem do usuario\n${message}`
-      : message;
-
-    const phase7Acc = { text: '', completed: false };
-    const result = await this.spawnAgent(SPEC_ENRICHER_ID, prompt, {
-      projectId,
-      phaseNumber: 7,
-      cwd: projectPath,
-      docsDir: docsCtxSec7?.docsDir,
-      abortController: state.abortController,
-      continueSession: sessionEntry.alive,
-      onText: this.makeConversationOnText(projectId, 7, phase7Acc),
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 7, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    sessionEntry.alive = true;
-    this.accumulateMetrics(state, 7, result);
-
-    if (fs.existsSync(specPath)) {
-      const currentContent = fs.readFileSync(specPath, 'utf-8');
-      if (currentContent !== previousSpecContent) {
-        emitIPC('pipeline:document-updated', { projectId, path: specPath, content: currentContent });
-      }
-    }
-
-    const cleanedText = phase7Acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-    if (cleanedText) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber: 7 }, 'assistant', cleanedText);
-    }
-
-    emitIPC('pipeline:agent-completed', { projectId });
-    emitIPC('pipeline:stream', { projectId, phase: 7, type: 'done' });
+    await handleSecurityPhase7MessageModule(this.buildPipelineEngineContext(), projectId, message, state, project);
   }
 
   // -------------------------------------------------------------------------
@@ -4503,76 +2101,7 @@ export class PipelineEngine {
     state: PhaseState,
     project: ReturnType<typeof getHarnessProject> & object,
   ): Promise<void> {
-    const projectPath = (project as { projectPath: string }).projectPath;
-    const sessionKey = 'security-phase9';
-    let sessionEntry = state.continueSessions.get(sessionKey);
-    if (!sessionEntry) {
-      sessionEntry = { alive: false };
-      state.continueSessions.set(sessionKey, sessionEntry);
-    }
-
-    const docsCtxSec9 = getPipelineDocsContext(projectPath, (project as { pipelineDocsId?: string | null }).pipelineDocsId ?? null);
-    const specPath = (project as { specPath?: string }).specPath || (docsCtxSec9
-      ? docsCtxSec9.resolveDocPath('SPEC.md')
-      : path.join(projectPath, 'SPEC.md'));
-    const sprintsPath = findHarnessSprintsReadPath({
-      id: (project as { id: string }).id,
-      projectPath,
-      pipelineDocsId: (project as { pipelineDocsId?: string | null }).pipelineDocsId ?? null,
-      sprintsJsonPath: (project as { sprintsJsonPath?: string }).sprintsJsonPath,
-    }) ?? resolveHarnessSprintsPath({
-      id: (project as { id: string }).id,
-      projectPath,
-      pipelineDocsId: (project as { pipelineDocsId?: string | null }).pipelineDocsId ?? null,
-    });
-    const reportPath = docsCtxSec9
-      ? docsCtxSec9.resolveDocPath('sprint-validation.md')
-      : path.join(projectPath, '.sprint-validation-report.md');
-
-    const isFirstTurn = !sessionEntry.alive;
-    const previousSprintsContent = fs.existsSync(sprintsPath) ? fs.readFileSync(sprintsPath, 'utf-8') : '';
-
-    const prompt = isFirstTurn
-      ? `## Arquivo de relatorio persistente\nCaminho: ${reportPath}\n\n` +
-        `## SPEC de correcoes de seguranca\nCaminho: ${specPath}\n\n` +
-        `## Plano de Sprints\nCaminho: ${sprintsPath}\n\n` +
-        `## Instrucao principal\n` +
-        `Compare a SPEC com as sprints geradas. Verifique se cada finding de seguranca esta coberto por ao menos uma sprint. ` +
-        `Sugira ajustes. Apos concordancia com o usuario, edite o arquivo de sprints diretamente em ${sprintsPath}.\n\n` +
-        `## Mensagem do usuario\n${message}`
-      : message;
-
-    const phase9Acc = { text: '', completed: false };
-    const result = await this.spawnAgent(SPRINT_VALIDATOR_ID, prompt, {
-      projectId,
-      phaseNumber: 9,
-      cwd: projectPath,
-      abortController: state.abortController,
-      continueSession: sessionEntry.alive,
-      docsDir: docsCtxSec9?.docsDir,
-      onText: this.makeConversationOnText(projectId, 9, phase9Acc),
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 9, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    sessionEntry.alive = true;
-    this.accumulateMetrics(state, 9, result);
-
-    if (fs.existsSync(sprintsPath)) {
-      const currentContent = fs.readFileSync(sprintsPath, 'utf-8');
-      if (currentContent !== previousSprintsContent) {
-        emitIPC('pipeline:document-updated', { projectId, path: sprintsPath, content: currentContent });
-      }
-    }
-
-    const cleanedText = phase9Acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-    if (cleanedText) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber: 9 }, 'assistant', cleanedText);
-    }
-
-    emitIPC('pipeline:agent-completed', { projectId });
-    emitIPC('pipeline:stream', { projectId, phase: 9, type: 'done' });
+    await handleSecurityPhase9MessageModule(this.buildPipelineEngineContext(), projectId, message, state, project);
   }
 
   // =========================================================================
@@ -4583,120 +2112,9 @@ export class PipelineEngine {
     projectId: string,
     project: ReturnType<typeof getHarnessProject> & object,
   ): Promise<void> {
-    const projectPath = (project as { projectPath: string }).projectPath;
-    logger.info({ projectId }, 'Resolution Tracker: starting post-pipeline scan');
-
-    // Find the original Security-*.md consolidated report
-    const securityDir = path.join(projectPath, '.lionclaw', 'Security');
-    const consolidatedFiles = fs.existsSync(securityDir)
-      ? fs.readdirSync(securityDir).filter((f) => /^Security-\d{8}-\d{4}\.md$/.test(f)).sort()
-      : [];
-    const securityReportPath = consolidatedFiles.length > 0
-      ? path.join(securityDir, consolidatedFiles[consolidatedFiles.length - 1]!)
-      : null;
-
-    if (!securityReportPath) {
-      logger.warn({ projectId }, 'Resolution Tracker: no Security report found — skipping');
-      return;
-    }
-
-    const scanIdMatch = securityReportPath.match(/Security-(\d{8}-\d{4})\.md$/);
-    const scanId = scanIdMatch ? scanIdMatch[1] : 'unknown';
-    const outputPath = path.join(securityDir, `SecurityScan-${scanId}.json`);
-
-    const prompt =
-      `Voce e o Resolution Tracker de seguranca. Seu trabalho e verificar se os findings do relatorio de seguranca foram corrigidos.\n\n` +
-      `Relatorio original: ${securityReportPath}\n` +
-      `Diretorio do projeto: ${projectPath}\n\n` +
-      `Para cada finding no relatorio:\n` +
-      `1. Leia o(s) arquivo(s) mencionados no finding\n` +
-      `2. Verifique se o problema foi corrigido\n` +
-      `3. Classifique como: resolved, partially_resolved, ou unresolved\n\n` +
-      `Gere um arquivo JSON em: ${outputPath}\n` +
-      `Formato do JSON:\n` +
-      `{\n` +
-      `  "id": "${scanId}",\n` +
-      `  "project": "${projectPath}",\n` +
-      `  "date": "<ISO timestamp>",\n` +
-      `  "totalFindings": <number>,\n` +
-      `  "resolved": <number>,\n` +
-      `  "partiallyResolved": <number>,\n` +
-      `  "unresolved": <number>,\n` +
-      `  "findings": [\n` +
-      `    { "findingId": "CRITICO-001", "title": "...", "severity": "CRITICO", "files": ["..."], "status": "resolved", "resolution": "..." },\n` +
-      `    ...\n` +
-      `  ]\n` +
-      `}`;
-
-    const trackerAbort = new AbortController();
-    let trackerOutput = '';
-
-    try {
-      await this.spawnAgent(RESOLUTION_TRACKER_ID, prompt, {
-        projectId,
-        phaseNumber: 0, // Not a formal phase
-        cwd: projectPath,
-        abortController: trackerAbort,
-        onText: (chunk) => {
-          trackerOutput += chunk;
-        },
-      });
-    } catch (err) {
-      logger.error({ err, projectId }, 'Resolution Tracker: agent failed');
-      emitIPC('pipeline:resolution-tracker-complete', {
-        projectId,
-        success: false,
-        error: (err as Error).message,
-      });
-      return;
-    }
-
-    // Parse summary from generated JSON
-    let summary: { resolved: number; partiallyResolved: number; unresolved: number } = {
-      resolved: 0,
-      partiallyResolved: 0,
-      unresolved: 0,
-    };
-
-    try {
-      if (fs.existsSync(outputPath)) {
-        const jsonContent = JSON.parse(fs.readFileSync(outputPath, 'utf-8')) as {
-          resolved?: number;
-          partiallyResolved?: number;
-          unresolved?: number;
-        };
-        summary = {
-          resolved: jsonContent.resolved ?? 0,
-          partiallyResolved: jsonContent.partiallyResolved ?? 0,
-          unresolved: jsonContent.unresolved ?? 0,
-        };
-      }
-    } catch {
-      logger.warn({ projectId, outputPath }, 'Resolution Tracker: failed to parse JSON output');
-    }
-
-    // Write Site 3: persist resolved / partiallyResolved / unresolved in metadata.
-    try {
-      patchSecuritySummaryJson(projectId, {
-        resolved: summary.resolved,
-        partiallyResolved: summary.partiallyResolved,
-        unresolved: summary.unresolved,
-      });
-      logger.info({ projectId, summary }, 'SecuritySummary: resolution fields written after tracker');
-    } catch (err) {
-      logger.warn({ err, projectId }, 'SecuritySummary: failed to write resolution fields, skipping');
-    }
-
-    // The authoritative record is the SecurityScan-{id}.json on disk.
-    // Emit the summary in the IPC event so the frontend can update its store.
-    logger.info({ projectId, summary, outputPath }, 'Resolution Tracker: completed');
-
-    emitIPC('pipeline:resolution-tracker-complete', {
-      projectId,
-      success: true,
-      outputPath,
-      summary,
-    });
+    // Sprint 8A.5: body moved to handlers/security.ts (security post-pipeline tracker).
+    // Thin late-bound delegator.
+    await runResolutionTrackerModule(this.buildPipelineEngineContext(), projectId, project);
   }
 
   // -------------------------------------------------------------------------
@@ -4704,290 +2122,7 @@ export class PipelineEngine {
   // -------------------------------------------------------------------------
 
   async runPhase9(projectId: string): Promise<void> {
-    const project = getHarnessProject(projectId);
-    if (!project) throw new Error(`Project not found: ${projectId}`);
-
-    const state = this.getState(projectId);
-    const projectPath = project.projectPath;
-    const docsCtxP9 = getPipelineDocsContext(projectPath, project.pipelineDocsId ?? null);
-    const prdPath = ((project ? resolvePrdPath(project) : null) || (docsCtxP9
-      ? docsCtxP9.resolveDocPath('PRD.md')
-      : path.join(projectPath, 'PRD.md')));
-    const storiesPath = docsCtxP9
-      ? docsCtxP9.resolveDocPath('stories-requisitos.md')
-      : path.join(projectPath, 'stories-requisitos.md');
-    const specPath = (project.specPath || (docsCtxP9
-      ? docsCtxP9.resolveDocPath('SPEC.md')
-      : path.join(projectPath, 'SPEC.md')));
-    const validationReportPath = docsCtxP9
-      ? docsCtxP9.resolveDocPath('spec-validation.md')
-      : path.join(projectPath, '.spec-validation-report.md');
-
-    const phaseName = PHASE_NAMES[9];
-
-    logger.info({ projectId, prdPath, storiesPath, specPath }, 'Phase 9: Spec Generation starting');
-
-    savePipelinePhaseMetrics({
-      projectId,
-      phaseNumber: 9,
-      phaseName,
-      agentId: SPEC_BUILDER_ID,
-      status: 'running',
-      startedAt: new Date().toISOString(),
-    });
-
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: 9,
-      phaseName,
-      status: 'running',
-      awaitingUser: false,
-    });
-
-    const MAX_ROUNDS = 3;
-    let passed = false;
-    let lastError: string | undefined;
-
-    // Aggregate metrics separately for builder and validator across rounds
-    const builderAgg = this.createEmptyMetrics();
-    const validatorAgg = this.createEmptyMetrics();
-    let builderModel = SPEC_BUILDER_ID;
-    let builderRuntime: AgentConfig['runtime'] = 'cloud';
-    let validatorModel = SPEC_VALIDATOR_ID;
-    let validatorRuntime: AgentConfig['runtime'] = 'cloud';
-    const startedAt = Date.now();
-
-    try {
-      for (let round = 1; round <= MAX_ROUNDS; round++) {
-        if (state.abortController.signal.aborted) break;
-
-        emitIPC('pipeline:phase-changed', {
-          projectId,
-          phase: 9,
-          phaseName,
-          status: 'spec-builder-running',
-          awaitingUser: false,
-          metadata: { round, maxRounds: MAX_ROUNDS },
-        });
-
-        // --- Spec Builder ---
-        let builderPrompt: string;
-        if (round === 1) {
-          builderPrompt =
-            `Gere o SPEC.md completo a partir do PRD.md e stories-requisitos.md.\n\n` +
-            `PRD: ${prdPath}\n` +
-            `User Stories: ${storiesPath}\n` +
-            `Salve em: ${specPath}`;
-        } else {
-          const validationContent = fs.existsSync(validationReportPath)
-            ? fs.readFileSync(validationReportPath, 'utf-8')
-            : '';
-          builderPrompt =
-            `Corrija o SPEC.md com base no relatorio de validacao abaixo.\n\n` +
-            `Salve o resultado corrigido em: ${specPath}\n\n` +
-            `SPEC atual: ${specPath}\n` +
-            `Validation Report:\n${validationContent}`;
-        }
-
-        let builderOutput = '';
-        const builderResult = await this.spawnAgent(SPEC_BUILDER_ID, builderPrompt, {
-          projectId,
-          phaseNumber: 9,
-          cwd: projectPath,
-          abortController: state.abortController,
-          docsDir: docsCtxP9?.docsDir,
-          onText: (chunk) => {
-            builderOutput += chunk;
-            emitIPC('pipeline:stream', {
-              projectId, phase: 9, type: 'text', content: chunk, metadata: { agent: 'spec-builder', round },
-            });
-          },
-          onToolUse: (toolName) => {
-            emitIPC('pipeline:stream', { projectId, phase: 9, type: 'tool_call', tool: toolName });
-          },
-        });
-
-        // Save complete builder message (not per-chunk)
-        if (builderOutput) {
-          persistMessage({ kind: 'pipeline', projectId, phaseNumber: 9 }, 'assistant', builderOutput);
-        }
-
-        this.mergeMetrics(builderAgg, builderResult.metrics);
-        builderModel = builderResult.model;
-        builderRuntime = builderResult.runtime;
-
-        if (fs.existsSync(specPath)) {
-          emitIPC('pipeline:document-updated', {
-            projectId,
-            path: specPath,
-            content: fs.readFileSync(specPath, 'utf-8'),
-          });
-        }
-
-        if (state.abortController.signal.aborted) break;
-
-        // --- Spec Validator ---
-        emitIPC('pipeline:phase-changed', {
-          projectId,
-          phase: 9,
-          phaseName,
-          status: 'spec-validator-running',
-          awaitingUser: false,
-          metadata: { round, maxRounds: MAX_ROUNDS },
-        });
-
-        const validatorPrompt =
-          `Valide o SPEC.md contra o PRD.md e stories-requisitos.md.\n\n` +
-          `SPEC: ${specPath}\n` +
-          `PRD: ${prdPath}\n` +
-          `User Stories: ${storiesPath}\n` +
-          `Salve o relatorio de validacao em: ${validationReportPath}`;
-
-        let validatorOutput = '';
-        const validatorResult = await this.spawnAgent(SPEC_VALIDATOR_ID, validatorPrompt, {
-          projectId,
-          phaseNumber: 9,
-          cwd: projectPath,
-          abortController: state.abortController,
-          docsDir: docsCtxP9?.docsDir,
-          onText: (chunk) => {
-            validatorOutput += chunk;
-            emitIPC('pipeline:stream', {
-              projectId, phase: 9, type: 'text', content: chunk, metadata: { agent: 'spec-validator', round },
-            });
-          },
-          onToolUse: (toolName) => {
-            emitIPC('pipeline:stream', { projectId, phase: 9, type: 'tool_call', tool: toolName });
-          },
-        });
-
-        // Save complete validator message (not per-chunk)
-        if (validatorOutput) {
-          persistMessage({ kind: 'pipeline', projectId, phaseNumber: 9 }, 'assistant', validatorOutput);
-        }
-
-        this.mergeMetrics(validatorAgg, validatorResult.metrics);
-        validatorModel = validatorResult.model;
-        validatorRuntime = validatorResult.runtime;
-
-        // Check validation result
-        const validationReport = fs.existsSync(validationReportPath)
-          ? fs.readFileSync(validationReportPath, 'utf-8')
-          : '';
-
-        if (validationReport.includes('## Status: PASS')) {
-          passed = true;
-          logger.info({ projectId, round }, 'Phase 9: Spec validation PASSED');
-          break;
-        }
-
-        logger.info({ projectId, round }, 'Phase 9: Spec validation FAILED — continuing');
-      }
-    } catch (err) {
-      if ((err as Error).name === 'AbortError' || state.abortController.signal.aborted) {
-        logger.info({ projectId }, 'Phase 9 aborted');
-        return;
-      }
-      lastError = (err as Error).message;
-      logger.error({ err, projectId }, 'Phase 9 error');
-    }
-
-    const durationMs = Date.now() - startedAt;
-
-    // Save 2 aggregated metric rows: builder + validator
-    savePipelinePhaseMetrics({
-      projectId,
-      phaseNumber: 9,
-      phaseName: `${phaseName} (Builder)`,
-      agentId: SPEC_BUILDER_ID,
-      status: lastError ? 'failed' : 'completed',
-      inputTokens: builderAgg.inputTokens,
-      outputTokens: builderAgg.outputTokens,
-      cacheReadTokens: builderAgg.cacheReadTokens,
-      cacheCreationTokens: builderAgg.cacheCreationTokens,
-      costUsd: builderAgg.costUsd,
-      durationMs,
-      toolUses: builderAgg.toolUses,
-      apiRequests: builderAgg.apiRequests,
-      model: builderModel,
-      runtime: builderRuntime,
-      completedAt: new Date().toISOString(),
-    });
-
-    savePipelinePhaseMetrics({
-      projectId,
-      phaseNumber: 91, // sub-row for validator within phase 9
-      phaseName: `${phaseName} (Validator)`,
-      agentId: SPEC_VALIDATOR_ID,
-      status: lastError ? 'failed' : 'completed',
-      inputTokens: validatorAgg.inputTokens,
-      outputTokens: validatorAgg.outputTokens,
-      cacheReadTokens: validatorAgg.cacheReadTokens,
-      cacheCreationTokens: validatorAgg.cacheCreationTokens,
-      costUsd: validatorAgg.costUsd,
-      durationMs,
-      toolUses: validatorAgg.toolUses,
-      apiRequests: validatorAgg.apiRequests,
-      model: validatorModel,
-      runtime: validatorRuntime,
-      completedAt: new Date().toISOString(),
-    });
-
-    emitIPC('pipeline:metrics', {
-      projectId,
-      phaseNumber: 9,
-      metrics: { builder: builderAgg, validator: validatorAgg },
-      passed,
-    });
-
-    if (lastError) {
-      logger.error({ projectId, error: lastError }, 'Phase 9 failed — marking pipeline as failed');
-      setProjectStatus(projectId, 'paused');
-      state.status = 'paused';
-      emitIPC('pipeline:error', { projectId, phase: 9, error: lastError });
-      emitIPC('pipeline:phase-changed', {
-        projectId,
-        phase: 9,
-        phaseName,
-        status: 'failed',
-        awaitingUser: true,
-      });
-      return;
-    }
-
-    // Persist specPath in DB now that the builder has written it.
-    // Use updateHarnessProject directly because updateProjectColumns is scoped to
-    // pipeline_* columns; specPath lives in the base harness_projects schema.
-    updateHarnessProject(projectId, { specPath });
-
-    emitIPC('pipeline:stream', { projectId, phase: 9, type: 'done' });
-
-    // After the auto loop, enter a conversational review state with the Spec Validator.
-    // The user can discuss the SPEC.md with the validator and only DECIDIDO advances to phase 10.
-    logger.info({ projectId, passed }, 'Phase 9 auto loop complete — entering spec review conversation');
-
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: 9,
-      phaseName,
-      status: 'awaiting-spec-review',
-      awaitingUser: true,
-      metadata: { passed },
-    });
-
-    // Auto-trigger the Spec Validator greeting so it presents its analysis
-    const greetingProject = getHarnessProject(projectId);
-    const greetingMsg =
-      `Projeto "${greetingProject?.name ?? projectId}". ` +
-      `O loop de geracao automatica foi concluido${passed ? ' e a SPEC passou na validacao automatica' : ' (com alertas de validacao)'}. ` +
-      `Apresente um resumo da SPEC.md gerada, destaque pontos fortes e eventuais ressalvas, e pergunte ao usuario se deseja ajustes antes de avancar.`;
-
-    try {
-      await this.handlePhase9Message(projectId, greetingMsg, state);
-    } catch (greetErr) {
-      logger.error({ err: greetErr, projectId }, 'Phase 9: failed to start spec review conversation');
-      // Non-fatal: the conversational state is already emitted; user can still type
-    }
+    await runPhase9Module(this.buildPipelineEngineContext(), projectId);
   }
 
   // =========================================================================
@@ -5008,116 +2143,20 @@ export class PipelineEngine {
   // -------------------------------------------------------------------------
   // Architecture Review Phase 1: Mapeamento Arquitetural (auto)
   // -------------------------------------------------------------------------
+  //
+  // Sprint 8A.1 (SPEC §4): the 7 architecture-review bodies moved VERBATIM to
+  // handlers/architecture-review.ts and are reparameterized from `this.X` to an
+  // injected PipelineEngineContext (buildPipelineEngineContext, late-bound). Each
+  // method below stays on the class as a thin delegator so the existing dispatch
+  // (sendMessage -> message-router -> this.handleArchitectureX; runAutoPhase ->
+  // this.runArchitectureX) is unchanged.
 
   private async runArchitecturePhase1Map(
     projectId: string,
     project: ReturnType<typeof getHarnessProject> & object,
     state: PhaseState,
   ): Promise<void> {
-    const projectPath = (project as { projectPath: string }).projectPath;
-
-    // Ensure run context exists (create runId + dir + manifest if missing).
-    // Idempotent — safe to re-run on phase 1 reset.
-    const { context: ctx, runIdGenerated } = ensureArchitectureReviewContext(project);
-
-    // Persist runId in DB so subsequent phases (and reboots) can resolve the
-    // same run. Without this, getArchitectureReviewContext returns null on the
-    // next call. Critical: this is the gating write — without it the rest of
-    // the pipeline cannot find the run dir.
-    if (runIdGenerated) {
-      updateHarnessProject(projectId, {
-        config: {
-          ...project.config,
-          architectureReview: {
-            ...(project.config.architectureReview ?? {}),
-            runId: ctx.runId,
-          },
-        },
-      });
-      logger.info(
-        { projectId, runId: ctx.runId, runDir: ctx.runDir },
-        'Architecture Phase 1: runId persisted in DB',
-      );
-    }
-
-    const prompt =
-      `Mapeie a arquitetura top-level do projeto em: ${projectPath}\n\n` +
-      `Voce e o Architecture Mapper do pipeline architecture-review.\n` +
-      `INFORMACAO IMPORTANTE: NAO modifique nenhum arquivo do projeto-alvo. ` +
-      `Voce DEVE escrever EXCLUSIVAMENTE dentro de:\n` +
-      `  ${ctx.runDir}\n\n` +
-      `Outputs obrigatorios (escreva ambos):\n` +
-      `  - Markdown: ${ctx.mapMdPath}\n` +
-      `  - JSON:     ${ctx.mapJsonPath}\n\n` +
-      `Use Read/Glob/Grep/Bash para inspecionar a codebase. NAO use Write/Edit ` +
-      `em nenhum path fora do diretorio acima.\n\n` +
-      `Siga o processo descrito no seu systemPrompt: reconhecimento inicial, ` +
-      `mapeamento top-level, hotspots e honestidade sobre o que nao foi mapeado.`;
-
-    // Snapshot runId in-memory; if spawnAgent fails before it returns, the next
-    // run (after user reset/retry) will read the persisted runId and reuse the
-    // same dir — no orphan run dirs accumulate.
-
-    let phase1Output = '';
-    const result = await this.spawnAgent(ARCHITECTURE_MAPPER_ID, prompt, {
-      projectId,
-      phaseNumber: 1,
-      cwd: projectPath,
-      abortController: state.abortController,
-      onText: (chunk) => {
-        phase1Output += chunk;
-        emitIPC('pipeline:stream', { projectId, phase: 1, type: 'text', content: chunk });
-      },
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 1, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    if (phase1Output) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber: 1 }, 'assistant', phase1Output);
-    }
-
-    this.collectMetrics(projectId, 1, ARCHITECTURE_MAPPER_ID, result, 'completed', {
-      pipelineType: 'architecture-review',
-    });
-
-    // Hard-fail: agente DEVE ter escrito ambos MD e JSON. Sem isso, fase 2 cai
-    // em "Architecture Map not found" — erro tardio confuso para o user.
-    if (!fs.existsSync(ctx.mapMdPath) || !fs.existsSync(ctx.mapJsonPath)) {
-      throw new Error(
-        `architecture-mapper did not produce required artefacts. ` +
-        `Expected both:\n  - ${ctx.mapMdPath}\n  - ${ctx.mapJsonPath}\n` +
-        `Reset phase 1 and try again.`,
-      );
-    }
-    // Validate JSON is parseable (catches LLM emitting malformed JSON early).
-    try {
-      JSON.parse(fs.readFileSync(ctx.mapJsonPath, 'utf-8'));
-    } catch (err) {
-      throw new Error(
-        `architecture-mapper produced invalid JSON at ${ctx.mapJsonPath}: ${(err as Error).message}`,
-      );
-    }
-
-    emitIPC('pipeline:document-updated', {
-      projectId,
-      path: ctx.mapMdPath,
-      content: fs.readFileSync(ctx.mapMdPath, 'utf-8'),
-    });
-
-    emitIPC('pipeline:stream', { projectId, phase: 1, type: 'done' });
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: 1,
-      phaseName: ARCHITECTURE_PHASE_NAMES[1],
-      status: 'completed',
-      awaitingUser: false,
-    });
-
-    logger.info({ projectId, runId: ctx.runId }, 'Architecture Phase 1 (Map) completed');
-
-    // Auto-advance to phase 2 (Triage conversation).
-    await this.advanceToNextPhase(projectId, state);
+    await runArchitecturePhase1MapModule(this.buildPipelineEngineContext(), projectId, project, state);
   }
 
   // -------------------------------------------------------------------------
@@ -5130,131 +2169,8 @@ export class PipelineEngine {
     state: PhaseState,
     project: ReturnType<typeof getHarnessProject> & object,
   ): Promise<void> {
-    const projectPath = (project as { projectPath: string }).projectPath;
-    const sessionKey = 'architecture-phase2';
-    let sessionEntry = state.continueSessions.get(sessionKey);
-
-    if (!sessionEntry) {
-      sessionEntry = { alive: false };
-      state.continueSessions.set(sessionKey, sessionEntry);
-    }
-
-    const ctx = getArchitectureReviewContext(project);
-    if (!ctx) {
-      throw new Error(
-        'architecture-review run context not found — phase 1 must have generated runId in config.architectureReview.runId before phase 2 starts',
-      );
-    }
-    if (!fs.existsSync(ctx.mapMdPath)) {
-      throw new Error(`Architecture Map not found at ${ctx.mapMdPath} — phase 1 must complete first`);
-    }
-
-    if (!sessionEntry.alive) {
-      // First turn: build candidates from the map.
-      const triagePrompt =
-        `Voce e o Architecture Target Triage do pipeline architecture-review.\n` +
-        `INFORMACAO IMPORTANTE: NAO modifique codigo do projeto-alvo. ` +
-        `Voce DEVE escrever EXCLUSIVAMENTE dentro de:\n` +
-        `  ${ctx.runDir}\n\n` +
-        `## Entrada\n` +
-        `- Architecture Map: ${ctx.mapMdPath}\n` +
-        `- Project root: ${projectPath}\n\n` +
-        `## Outputs obrigatorios (escreva ambos)\n` +
-        `- Markdown: ${ctx.candidatesMdPath}\n` +
-        `- JSON:     ${ctx.candidatesJsonPath}\n\n` +
-        `## Glossario arquitetural canonico (use esses termos exatamente)\n` +
-        `- Module: qualquer coisa com interface + implementacao\n` +
-        `- Interface: tudo que o chamador precisa saber (tipos, invariantes, ordenacao, modos de erro)\n` +
-        `- Implementation: corpo interno do module\n` +
-        `- Depth: leverage por unidade de interface; deep = muito comportamento atras de interface pequena\n` +
-        `- Seam: lugar onde a interface existe e o comportamento pode mudar sem editar in-place\n` +
-        `- Adapter: coisa concreta que satisfaz uma interface em um seam\n` +
-        `- Leverage: ganho dos chamadores quando um module e deep\n` +
-        `- Locality: ganho dos mantenedores; bugs/mudancas concentrados num lugar\n` +
-        `- Deletion test: deletar este module concentra a complexidade ou apenas a move?\n\n` +
-        `## Tarefa\n` +
-        `1. Le o Map.\n` +
-        `2. Reexplora areas relevantes do projeto via Read/Glob/Grep.\n` +
-        `3. Aplica deletion test e produz lista numerada de 3-7 candidatos de aprofundamento.\n` +
-        `4. Recomenda 1 candidato (maior payoff/risco) com justificativa de 2-3 frases.\n` +
-        `5. Escreve MD + JSON na estrutura definida no seu systemPrompt. IDs no JSON DEVEM ser strings (ex: "C1", "C2").\n\n` +
-        `## Restricoes\n` +
-        `- NAO proponha interface final ainda.\n` +
-        `- NAO invente candidatos sem evidencia em files reais.\n\n` +
-        `## Mensagem do usuario\n${message}`;
-
-      let triageOutput = '';
-      const triageResult = await this.spawnAgent(ARCHITECTURE_TARGET_TRIAGE_ID, triagePrompt, {
-        projectId,
-        phaseNumber: 2,
-        cwd: projectPath,
-        abortController: state.abortController,
-        onText: (chunk) => {
-          triageOutput += chunk;
-          emitIPC('pipeline:stream', { projectId, phase: 2, type: 'text', content: chunk });
-        },
-        onToolUse: (toolName) => {
-          emitIPC('pipeline:stream', { projectId, phase: 2, type: 'tool_call', tool: toolName });
-        },
-      });
-
-      if (triageOutput) {
-        persistMessage({ kind: 'pipeline', projectId, phaseNumber: 2 }, 'assistant', triageOutput);
-      }
-      this.accumulateMetrics(state, 2, triageResult);
-      sessionEntry.alive = true;
-
-      if (fs.existsSync(ctx.candidatesMdPath)) {
-        emitIPC('pipeline:document-updated', {
-          projectId,
-          path: ctx.candidatesMdPath,
-          content: fs.readFileSync(ctx.candidatesMdPath, 'utf-8'),
-        });
-      }
-
-      emitIPC('pipeline:agent-completed', { projectId });
-      emitIPC('pipeline:stream', { projectId, phase: 2, type: 'done' });
-    } else {
-      // Follow-up: continue conversation. The agent may re-explore code or
-      // refine candidates; on each turn we re-emit the candidates document if
-      // it changed (heuristic: re-emit always — frontend de-dupes).
-      const phase2Acc = { text: '', completed: false };
-      const followupResult = await this.spawnAgent(ARCHITECTURE_TARGET_TRIAGE_ID, message, {
-        projectId,
-        phaseNumber: 2,
-        cwd: projectPath,
-        abortController: state.abortController,
-        continueSession: true,
-        priorMessages: this.buildPriorMessagesForPhase(projectId, 2),
-        onText: this.makeConversationOnText(projectId, 2, phase2Acc),
-        onToolUse: (toolName) => {
-          emitIPC('pipeline:stream', { projectId, phase: 2, type: 'tool_call', tool: toolName });
-        },
-      });
-
-      this.accumulateMetrics(state, 2, followupResult);
-
-      const cleanedText = phase2Acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-      if (cleanedText) {
-        persistMessage({ kind: 'pipeline', projectId, phaseNumber: 2 }, 'assistant', cleanedText);
-      }
-
-      if (fs.existsSync(ctx.candidatesMdPath)) {
-        emitIPC('pipeline:document-updated', {
-          projectId,
-          path: ctx.candidatesMdPath,
-          content: fs.readFileSync(ctx.candidatesMdPath, 'utf-8'),
-        });
-      }
-
-      emitIPC('pipeline:agent-completed', { projectId });
-      emitIPC('pipeline:stream', { projectId, phase: 2, type: 'done' });
-    }
+    await handleArchitecturePhase2TriageMessageModule(this.buildPipelineEngineContext(), projectId, message, state, project);
   }
-
-  // -------------------------------------------------------------------------
-  // Architecture Review Phases 3-7: stubs implemented in Sprints 5-6
-  // -------------------------------------------------------------------------
 
   // -------------------------------------------------------------------------
   // Architecture Review Phase 3: Diagnostico Arquitetural (auto)
@@ -5265,116 +2181,7 @@ export class PipelineEngine {
     project: ReturnType<typeof getHarnessProject> & object,
     state: PhaseState,
   ): Promise<void> {
-    const projectPath = (project as { projectPath: string }).projectPath;
-    const ctx = getArchitectureReviewContext(project);
-    if (!ctx) {
-      throw new Error(
-        'architecture-review run context not found — phase 1 must have generated runId before phase 3 starts',
-      );
-    }
-
-    const selectedCandidateId = project.config.architectureReview?.selectedCandidateId;
-    if (!selectedCandidateId) {
-      throw new Error(
-        'no selectedCandidateId in config.architectureReview — phase 2 must be approved with { selectedCandidateId } before phase 3 starts',
-      );
-    }
-    if (!fs.existsSync(ctx.mapMdPath) || !fs.existsSync(ctx.candidatesMdPath)) {
-      throw new Error(
-        `Architecture Map or Candidates MD missing at ${ctx.runDir} — phases 1 and 2 must complete first`,
-      );
-    }
-
-    const prompt =
-      `Voce e o Architecture Diagnostician do pipeline architecture-review.\n` +
-      `INFORMACAO IMPORTANTE: NAO modifique codigo do projeto-alvo. ` +
-      `Voce DEVE escrever EXCLUSIVAMENTE dentro de:\n` +
-      `  ${ctx.runDir}\n\n` +
-      `## Candidato escolhido pelo usuario\n` +
-      `selectedCandidateId: ${selectedCandidateId}\n\n` +
-      `## Entradas\n` +
-      `- Map:        ${ctx.mapMdPath}\n` +
-      `- Candidates: ${ctx.candidatesMdPath}\n` +
-      `- Project root: ${projectPath}\n\n` +
-      `## Outputs obrigatorios (escreva ambos)\n` +
-      `- Markdown: ${ctx.diagnosisMdPath}\n` +
-      `- JSON:     ${ctx.diagnosisJsonPath}\n\n` +
-      `## Tarefa\n` +
-      `1. Leia Map e Candidates. Localize a entrada do candidato escolhido.\n` +
-      `2. Reexplore arquivos citados do candidato (Read).\n` +
-      `3. PROVE a friccao com evidencias concretas: arquivo:linhas + finding + impact.\n` +
-      `4. Identifique a causa raiz arquitetural em 1-3 frases.\n` +
-      `5. Liste seams atuais e seams ausentes.\n` +
-      `6. Classifique dependencias (in-process / local-substitutable / remote-owned / external).\n` +
-      `7. Indique impacto em testabilidade/manutencao/performance e riscos do nao-fazer.\n` +
-      `8. Escreva MD + JSON na estrutura definida no seu systemPrompt. ` +
-      `O campo \`candidateId\` no JSON DEVE ser exatamente "${selectedCandidateId}".\n\n` +
-      `## Restricoes\n` +
-      `- NAO invente evidencias. Cada evidencia deve citar path:lines real.\n` +
-      `- Esta fase NAO corrige bugs — apenas diagnostica friccao arquitetural.`;
-
-    let phase3Output = '';
-    const result = await this.spawnAgent(ARCHITECTURE_DIAGNOSTICIAN_ID, prompt, {
-      projectId,
-      phaseNumber: 3,
-      cwd: projectPath,
-      abortController: state.abortController,
-      onText: (chunk) => {
-        phase3Output += chunk;
-        emitIPC('pipeline:stream', { projectId, phase: 3, type: 'text', content: chunk });
-      },
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 3, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    if (phase3Output) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber: 3 }, 'assistant', phase3Output);
-    }
-
-    this.collectMetrics(projectId, 3, ARCHITECTURE_DIAGNOSTICIAN_ID, result, 'completed', {
-      pipelineType: 'architecture-review',
-    });
-
-    // Hard-fail: agente DEVE ter escrito ambos MD e JSON. Fase 4/5 dependem
-    // do diagnosis; sem ele o erro vira tardio e confuso.
-    if (!fs.existsSync(ctx.diagnosisMdPath) || !fs.existsSync(ctx.diagnosisJsonPath)) {
-      throw new Error(
-        `architecture-diagnostician did not produce required artefacts. ` +
-        `Expected both:\n  - ${ctx.diagnosisMdPath}\n  - ${ctx.diagnosisJsonPath}\n` +
-        `Reset phase 3 and try again.`,
-      );
-    }
-    try {
-      JSON.parse(fs.readFileSync(ctx.diagnosisJsonPath, 'utf-8'));
-    } catch (err) {
-      throw new Error(
-        `architecture-diagnostician produced invalid JSON at ${ctx.diagnosisJsonPath}: ${(err as Error).message}`,
-      );
-    }
-
-    emitIPC('pipeline:document-updated', {
-      projectId,
-      path: ctx.diagnosisMdPath,
-      content: fs.readFileSync(ctx.diagnosisMdPath, 'utf-8'),
-    });
-
-    // Bump manifest updatedAt so UI sees fresh activity timestamp.
-    patchArchitectureReviewManifest(project, {});
-
-    emitIPC('pipeline:stream', { projectId, phase: 3, type: 'done' });
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: 3,
-      phaseName: ARCHITECTURE_PHASE_NAMES[3],
-      status: 'completed',
-      awaitingUser: false,
-    });
-
-    logger.info({ projectId, runId: ctx.runId, selectedCandidateId }, 'Architecture Phase 3 (Diagnosis) completed');
-
-    // Auto-advance to phase 4 (Decision Interview conversation).
-    await this.advanceToNextPhase(projectId, state);
+    await runArchitecturePhase3DiagnosisModule(this.buildPipelineEngineContext(), projectId, project, state);
   }
 
   // -------------------------------------------------------------------------
@@ -5387,156 +2194,11 @@ export class PipelineEngine {
     state: PhaseState,
     project: ReturnType<typeof getHarnessProject> & object,
   ): Promise<void> {
-    const projectPath = (project as { projectPath: string }).projectPath;
-    const sessionKey = 'architecture-phase4';
-    let sessionEntry = state.continueSessions.get(sessionKey);
-
-    if (!sessionEntry) {
-      sessionEntry = { alive: false };
-      state.continueSessions.set(sessionKey, sessionEntry);
-    }
-
-    const ctx = getArchitectureReviewContext(project);
-    if (!ctx) {
-      throw new Error('architecture-review run context not found — phases 1-3 must complete first');
-    }
-
-    const selectedCandidateId = project.config.architectureReview?.selectedCandidateId;
-    if (!selectedCandidateId) {
-      throw new Error('no selectedCandidateId in config — phase 2 approval missing');
-    }
-
-    if (!sessionEntry.alive) {
-      // First turn: ENGINE bootstrap the decision file header (if not exists).
-      // The agent NEVER writes the header — engine owns it. Agent only APPENDS ## DN.
-      if (!fs.existsSync(ctx.decisionsMdPath)) {
-        const header =
-          `# Architecture Decisions: ${path.basename(projectPath)}/${ctx.runId}\n\n` +
-          `## Context\n` +
-          `- **Selected candidate:** ${selectedCandidateId}\n` +
-          `- **Source files:**\n` +
-          `  - ${ctx.mapMdPath}\n` +
-          `  - ${ctx.candidatesMdPath}\n` +
-          `  - ${ctx.diagnosisMdPath}\n\n` +
-          `---\n\n`;
-        fs.writeFileSync(ctx.decisionsMdPath, header, 'utf-8');
-        logger.info({ projectId, decisionsMdPath: ctx.decisionsMdPath }, 'Architecture Phase 4: created decisions.md header');
-      }
-
-      // Compute next decision number from current file (monotonic, anti-duplicate).
-      const decisionsContent = fs.readFileSync(ctx.decisionsMdPath, 'utf-8');
-      const decisionMatches = decisionsContent.match(/^##\s*D(\d+)/gm) ?? [];
-      const nextDecisionN = decisionMatches.length + 1;
-
-      const interviewPrompt =
-        `Voce e o Architecture Decision Interviewer do pipeline architecture-review.\n` +
-        `INFORMACAO IMPORTANTE: NAO modifique codigo do projeto-alvo. ` +
-        `Escreva EXCLUSIVAMENTE em ${ctx.decisionsMdPath} via Edit (append-only).\n\n` +
-        `## Contexto da entrevista\n` +
-        `- selectedCandidateId: ${selectedCandidateId}\n` +
-        `- Map:        ${ctx.mapMdPath}\n` +
-        `- Candidates: ${ctx.candidatesMdPath}\n` +
-        `- Diagnosis:  ${ctx.diagnosisMdPath}\n` +
-        `- Decisions:  ${ctx.decisionsMdPath}  (fonte de verdade — releia a CADA turno)\n\n` +
-        `## Estado do arquivo de decisoes\n` +
-        `- Cabecalho: JA CRIADO pelo engine. NAO escreva cabecalho novamente.\n` +
-        `- Decisoes ja apendadas: ${decisionMatches.length}\n` +
-        `- Proxima decisao DEVE ser: D${nextDecisionN}\n\n` +
-        `## Regra de continuidade\n` +
-        `Antes de fazer qualquer pergunta, LEIA o arquivo de decisions atual via Read. ` +
-        `Decisoes nao persistidas ali nao existem para a SPEC.\n\n` +
-        `## Tarefa neste turno\n` +
-        `1. Leia o decisions.md (Read).\n` +
-        `2. Leia Map+Candidates+Diagnosis se ainda nao houver ## DN no decisions.\n` +
-        `3. Faca UMA pergunta arquitetural ao usuario sobre o candidato, com SUA recomendacao.\n` +
-        `4. Quando o usuario fechar uma decisao, APENDE \`## D${nextDecisionN} — <titulo>\` no decisions.md ` +
-        `via Edit (formato: Pergunta / Opcoes consideradas / Decisao / Razao / Implica / Timestamp). ` +
-        `Sequencial. NUNCA renumere ou duplique decisoes anteriores.\n\n` +
-        `## Quando sugerir fechar\n` +
-        `Se ja ha 3+ decisoes apendadas e a ultima resposta nao gerou nova pergunta substantiva, ` +
-        `SUGIRA (sem forcar): "Acho que cobrimos os pontos principais. Quer fechar e gerar a SPEC?". ` +
-        `O fechamento de fase eh por botao na UI — voce so sugere.\n\n` +
-        `## Mensagem do usuario\n${message}`;
-
-      const phase4Acc = { text: '', completed: false };
-      const interviewResult = await this.spawnAgent(ARCHITECTURE_DECISION_INTERVIEWER_ID, interviewPrompt, {
-        projectId,
-        phaseNumber: 4,
-        cwd: projectPath,
-        abortController: state.abortController,
-        onText: this.makeConversationOnText(projectId, 4, phase4Acc),
-        onToolUse: (toolName) => {
-          emitIPC('pipeline:stream', { projectId, phase: 4, type: 'tool_call', tool: toolName });
-        },
-      });
-
-      const cleanedText = phase4Acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-      if (cleanedText) {
-        persistMessage({ kind: 'pipeline', projectId, phaseNumber: 4 }, 'assistant', cleanedText);
-      }
-      this.accumulateMetrics(state, 4, interviewResult);
-      sessionEntry.alive = true;
-
-      if (fs.existsSync(ctx.decisionsMdPath)) {
-        emitIPC('pipeline:document-updated', {
-          projectId,
-          path: ctx.decisionsMdPath,
-          content: fs.readFileSync(ctx.decisionsMdPath, 'utf-8'),
-        });
-      }
-
-      emitIPC('pipeline:agent-completed', { projectId });
-      emitIPC('pipeline:stream', { projectId, phase: 4, type: 'done' });
-    } else {
-      // Follow-up turn: continueSession. Agent must re-read decisions.md per the
-      // continuity rule (it sees the system prompt + this user message).
-      const phase4Acc = { text: '', completed: false };
-      const followupResult = await this.spawnAgent(ARCHITECTURE_DECISION_INTERVIEWER_ID, message, {
-        projectId,
-        phaseNumber: 4,
-        cwd: projectPath,
-        abortController: state.abortController,
-        continueSession: true,
-        priorMessages: this.buildPriorMessagesForPhase(projectId, 4),
-        onText: this.makeConversationOnText(projectId, 4, phase4Acc),
-        onToolUse: (toolName) => {
-          emitIPC('pipeline:stream', { projectId, phase: 4, type: 'tool_call', tool: toolName });
-        },
-      });
-
-      this.accumulateMetrics(state, 4, followupResult);
-
-      const cleanedText = phase4Acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-      if (cleanedText) {
-        persistMessage({ kind: 'pipeline', projectId, phaseNumber: 4 }, 'assistant', cleanedText);
-      }
-
-      if (fs.existsSync(ctx.decisionsMdPath)) {
-        emitIPC('pipeline:document-updated', {
-          projectId,
-          path: ctx.decisionsMdPath,
-          content: fs.readFileSync(ctx.decisionsMdPath, 'utf-8'),
-        });
-      }
-
-      emitIPC('pipeline:agent-completed', { projectId });
-      emitIPC('pipeline:stream', { projectId, phase: 4, type: 'done' });
-    }
+    await handleArchitecturePhase4DecisionMessageModule(this.buildPipelineEngineContext(), projectId, message, state, project);
   }
 
   // -------------------------------------------------------------------------
   // Architecture Review Phase 5: Spec Generation (auto LOOP builder ↔ validator)
-  //
-  // Pattern espelhado de runPhase9 (dev/feature):
-  // - Loop ate MAX_ROUNDS=3 alternando spec-builder e spec-validator.
-  // - Round 1: builder gera SPEC do zero a partir dos 4 artefatos arquiteturais.
-  // - Round 2-3: builder corrige a SPEC baseado no `validation-report.md` do round anterior.
-  // - Validator sempre escreve `## Status: PASS` ou `## Status: FAIL` no relatorio.
-  // - Se PASS, sai do loop. Se FAIL no ultimo round, avanca mesmo assim — fase 6
-  //   (conversation) e o gate humano onde o usuario aprova ou pede mais ajustes.
-  //
-  // R6 ADR: spec-builder e spec-validator sao COMPARTILHADOS entre pipelines.
-  // O contexto arquitetural vive no user message do handler, nao em fork de agente.
   // -------------------------------------------------------------------------
 
   private async runArchitecturePhase5Spec(
@@ -5544,226 +2206,7 @@ export class PipelineEngine {
     project: ReturnType<typeof getHarnessProject> & object,
     state: PhaseState,
   ): Promise<void> {
-    const projectPath = (project as { projectPath: string }).projectPath;
-    const ctx = getArchitectureReviewContext(project);
-    if (!ctx) {
-      throw new Error('architecture-review run context not found — phases 1-4 must complete first');
-    }
-
-    for (const [label, p] of [
-      ['Map', ctx.mapMdPath],
-      ['Candidates', ctx.candidatesMdPath],
-      ['Diagnosis', ctx.diagnosisMdPath],
-      ['Decisions', ctx.decisionsMdPath],
-    ] as const) {
-      if (!fs.existsSync(p)) {
-        throw new Error(`Architecture ${label} MD missing at ${p} — phases 1-4 must complete first`);
-      }
-    }
-
-    // Validation report path lives inside the run dir (canonical area).
-    const validationReportPath = path.join(ctx.runDir, `spec-validation-${ctx.runId}.md`);
-
-    const phaseName = ARCHITECTURE_PHASE_NAMES[5] ?? 'Spec Generation';
-    const MAX_ROUNDS = 3;
-    let passed = false;
-
-    try {
-      for (let round = 1; round <= MAX_ROUNDS; round++) {
-        if (state.abortController.signal.aborted) break;
-
-        emitIPC('pipeline:phase-changed', {
-          projectId,
-          phase: 5,
-          phaseName,
-          status: 'spec-builder-running',
-          awaitingUser: false,
-          metadata: { round, maxRounds: MAX_ROUNDS },
-        });
-
-        // ---- Spec Builder ----
-        let builderPrompt: string;
-        if (round === 1) {
-          builderPrompt =
-            `Gere o SPEC implementavel para o pipeline architecture-review.\n\n` +
-            `INFORMACAO IMPORTANTE: Este projeto e um architecture review pipeline.\n` +
-            `O INPUT para voce NAO e um PRD. Suas fontes sao quatro artefatos arquiteturais:\n\n` +
-            `- Map:        ${ctx.mapMdPath}\n` +
-            `- Candidates: ${ctx.candidatesMdPath}\n` +
-            `- Diagnosis:  ${ctx.diagnosisMdPath}\n` +
-            `- Decisions:  ${ctx.decisionsMdPath}  (FONTE PRIMARIA — nao invente decisoes ausentes)\n\n` +
-            `## Regras\n` +
-            `- Use Decisions como fonte primaria. Nao invente decisoes ausentes.\n` +
-            `- Use Diagnosis como fonte de evidencias.\n` +
-            `- Reexplore a codebase em ${projectPath} para confirmar paths e assinaturas atuais.\n` +
-            `- Se houver drift relevante, registre no topo da SPEC.\n` +
-            `- Se algo nao foi decidido, registre em "Open Questions" (NAO chute).\n` +
-            `- Inclua TODAS as secoes: Goal, Context, Decisions (tabela), Module Map, ` +
-            `Interface Changes, File-Level Changes (executavel), Migration Strategy, ` +
-            `Tests, Rollback, **Riscos**, Acceptance Criteria, Open Questions.\n\n` +
-            `## Output\n` +
-            `Salve o SPEC em: ${ctx.specPath}`;
-        } else {
-          const validationContent = fs.existsSync(validationReportPath)
-            ? fs.readFileSync(validationReportPath, 'utf-8')
-            : '';
-          builderPrompt =
-            `Corrija o SPEC com base no relatorio de validacao abaixo.\n\n` +
-            `Salve o resultado corrigido em: ${ctx.specPath}\n\n` +
-            `SPEC atual: ${ctx.specPath}\n` +
-            `Fontes arquiteturais (consulte se precisar):\n` +
-            `- Map:        ${ctx.mapMdPath}\n` +
-            `- Candidates: ${ctx.candidatesMdPath}\n` +
-            `- Diagnosis:  ${ctx.diagnosisMdPath}\n` +
-            `- Decisions:  ${ctx.decisionsMdPath}\n\n` +
-            `Validation Report:\n${validationContent}\n\n` +
-            `Use Edit para mudancas cirurgicas, nao reescreva o doc inteiro.`;
-        }
-
-        let builderOutput = '';
-        const builderResult = await this.spawnAgent(SPEC_BUILDER_ID, builderPrompt, {
-          projectId,
-          phaseNumber: 5,
-          cwd: projectPath,
-          abortController: state.abortController,
-          onText: (chunk) => {
-            builderOutput += chunk;
-            emitIPC('pipeline:stream', {
-              projectId, phase: 5, type: 'text', content: chunk, metadata: { agent: 'spec-builder', round },
-            });
-          },
-          onToolUse: (toolName) => {
-            emitIPC('pipeline:stream', { projectId, phase: 5, type: 'tool_call', tool: toolName });
-          },
-        });
-
-        if (builderOutput) {
-          persistMessage({ kind: 'pipeline', projectId, phaseNumber: 5 }, 'assistant', builderOutput);
-        }
-        // 'completed' (nao 'running'): cada round do builder e uma execucao
-        // de agente que terminou. O UPSERT em (projectId, phase, sprint=-1)
-        // sobrescreve a row a cada chamada — a ultima call dentro do loop
-        // (validator do round que passou ou ultimo round) define o status
-        // visivel na ProgressBar. Isso evita o bug visual de fase 5 ficando
-        // "running" pra sempre mesmo apos a fase 6/7 terem rodado.
-        this.collectMetrics(projectId, 5, SPEC_BUILDER_ID, builderResult, 'completed', {
-          pipelineType: 'architecture-review',
-        });
-
-        if (!fs.existsSync(ctx.specPath)) {
-          throw new Error(
-            `spec-builder did not write SPEC at expected path ${ctx.specPath} ` +
-            `(round ${round}). Reset phase 5 and try again.`,
-          );
-        }
-
-        emitIPC('pipeline:document-updated', {
-          projectId,
-          path: ctx.specPath,
-          content: fs.readFileSync(ctx.specPath, 'utf-8'),
-        });
-
-        if (state.abortController.signal.aborted) break;
-
-        // ---- Spec Validator ----
-        emitIPC('pipeline:phase-changed', {
-          projectId,
-          phase: 5,
-          phaseName,
-          status: 'spec-validator-running',
-          awaitingUser: false,
-          metadata: { round, maxRounds: MAX_ROUNDS },
-        });
-
-        const validatorPrompt =
-          `Valide a SPEC contra os 4 artefatos arquiteturais.\n\n` +
-          `INFORMACAO IMPORTANTE: O INPUT NAO e PRD/discovery. Sao 4 artefatos arquiteturais.\n\n` +
-          `## Documentos\n` +
-          `- SPEC:       ${ctx.specPath}\n` +
-          `- Map:        ${ctx.mapMdPath}\n` +
-          `- Candidates: ${ctx.candidatesMdPath}\n` +
-          `- Diagnosis:  ${ctx.diagnosisMdPath}\n` +
-          `- Decisions:  ${ctx.decisionsMdPath}  (fonte primaria — toda decisao DEVE aparecer na SPEC)\n\n` +
-          `## Validacoes obrigatorias\n` +
-          `- Cada decisao do decisions.md aparece na SPEC.\n` +
-          `- Nenhuma decisao foi inventada na SPEC.\n` +
-          `- Cada File-Level Change referencia paths reais (use Read/Glob para verificar).\n` +
-          `- Cada mudanca tem criterio de aceite verificavel.\n` +
-          `- Estrategia de testes cruza a interface correta do module.\n` +
-          `- **Riscos** e **Rollback** existem.\n` +
-          `- Open Questions existem quando uma decisao nao foi fechada.\n\n` +
-          `## Output\n` +
-          `Salve o relatorio em: ${validationReportPath}\n` +
-          `O relatorio DEVE comecar com \`# Validation Report\` e ter \`## Status: PASS\` ou \`## Status: FAIL\` ` +
-          `na primeira secao apos o titulo. Use tags [MISS] e [CONFLICT] conforme seu systemPrompt.`;
-
-        let validatorOutput = '';
-        const validatorResult = await this.spawnAgent(SPEC_VALIDATOR_ID, validatorPrompt, {
-          projectId,
-          phaseNumber: 5,
-          cwd: projectPath,
-          abortController: state.abortController,
-          onText: (chunk) => {
-            validatorOutput += chunk;
-            emitIPC('pipeline:stream', {
-              projectId, phase: 5, type: 'text', content: chunk, metadata: { agent: 'spec-validator', round },
-            });
-          },
-          onToolUse: (toolName) => {
-            emitIPC('pipeline:stream', { projectId, phase: 5, type: 'tool_call', tool: toolName });
-          },
-        });
-
-        if (validatorOutput) {
-          persistMessage({ kind: 'pipeline', projectId, phaseNumber: 5 }, 'assistant', validatorOutput);
-        }
-        this.collectMetrics(projectId, 5, SPEC_VALIDATOR_ID, validatorResult, 'completed', {
-          pipelineType: 'architecture-review',
-        });
-
-        const validationReport = fs.existsSync(validationReportPath)
-          ? fs.readFileSync(validationReportPath, 'utf-8')
-          : '';
-        if (validationReport.includes('## Status: PASS')) {
-          passed = true;
-          logger.info({ projectId, round }, 'Architecture Phase 5: Spec validation PASSED');
-          break;
-        }
-        logger.info({ projectId, round }, 'Architecture Phase 5: Spec validation FAILED — continuing');
-      }
-    } catch (err) {
-      if ((err as Error).name === 'AbortError' || state.abortController.signal.aborted) {
-        logger.info({ projectId }, 'Architecture Phase 5 aborted');
-        return;
-      }
-      logger.error({ err, projectId }, 'Architecture Phase 5 error');
-      throw err;
-    }
-
-    // Persist specPath in DB so subsequent phases find it.
-    const db = getDb();
-    db.prepare(`UPDATE harness_projects SET spec_path = ?, updated_at = datetime('now') WHERE id = ?`)
-      .run(ctx.specPath, projectId);
-
-    patchArchitectureReviewManifest(project, {});
-
-    emitIPC('pipeline:stream', { projectId, phase: 5, type: 'done' });
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: 5,
-      phaseName,
-      status: 'completed',
-      awaitingUser: false,
-      metadata: { passed },
-    });
-
-    logger.info(
-      { projectId, runId: ctx.runId, specPath: ctx.specPath, passed },
-      `Architecture Phase 5 (Spec Generation) completed (validation: ${passed ? 'PASS' : 'FAIL after ' + MAX_ROUNDS + ' rounds'})`,
-    );
-
-    // Auto-advance to phase 6 (Spec Validation conversation — user reviews + approves).
-    await this.advanceToNextPhase(projectId, state);
+    await runArchitecturePhase5SpecModule(this.buildPipelineEngineContext(), projectId, project, state);
   }
 
   // -------------------------------------------------------------------------
@@ -5776,127 +2219,7 @@ export class PipelineEngine {
     state: PhaseState,
     project: ReturnType<typeof getHarnessProject> & object,
   ): Promise<void> {
-    const projectPath = (project as { projectPath: string }).projectPath;
-    const ctx = getArchitectureReviewContext(project);
-    if (!ctx) {
-      throw new Error('architecture-review context missing — phase 5 must complete first');
-    }
-    if (!fs.existsSync(ctx.specPath)) {
-      throw new Error(`SPEC not found at ${ctx.specPath} — phase 5 must complete first`);
-    }
-
-    const sessionKey = 'architecture-phase6';
-    let sessionEntry = state.continueSessions.get(sessionKey);
-    if (!sessionEntry) {
-      sessionEntry = { alive: false };
-      state.continueSessions.set(sessionKey, sessionEntry);
-    }
-
-    if (!sessionEntry.alive) {
-      const validatorPrompt =
-        `Voce e o Spec Validator deste pipeline architecture-review.\n` +
-        `INFORMACAO IMPORTANTE: O INPUT NAO e um PRD/discovery — sao 4 artefatos arquiteturais ` +
-        `que devem ser cruzados contra a SPEC gerada.\n\n` +
-        `## Documentos\n` +
-        `- SPEC:       ${ctx.specPath}\n` +
-        `- Map:        ${ctx.mapMdPath}\n` +
-        `- Candidates: ${ctx.candidatesMdPath}\n` +
-        `- Diagnosis:  ${ctx.diagnosisMdPath}\n` +
-        `- Decisions:  ${ctx.decisionsMdPath}  (fonte primaria — toda decisao DEVE aparecer na SPEC)\n\n` +
-        `## Validacoes obrigatorias\n` +
-        `- Cada decisao do decisions.md aparece na SPEC.\n` +
-        `- Nenhuma decisao foi inventada na SPEC (sem fonte em decisions/diagnosis).\n` +
-        `- Cada File-Level Change referencia paths reais (use Read/Glob para verificar).\n` +
-        `- Cada mudanca tem criterio de aceite verificavel.\n` +
-        `- Estrategia de testes cruza a interface correta do module.\n` +
-        `- Riscos e Rollback existem.\n` +
-        `- Open Questions existem quando uma decisao nao foi fechada.\n\n` +
-        `## Tarefa\n` +
-        `Reporte tags [MISS] (algo do decisions/diagnosis nao apareceu na SPEC) e [CONFLICT] ` +
-        `(SPEC contradiz decisions ou paths reais). Se TUDO ok, reporte PASS.\n` +
-        `Apos primeira analise, fica disponivel para responder duvidas do usuario sobre a SPEC. ` +
-        `O usuario aprova a fase via botao na UI.\n\n` +
-        `## Mensagem do usuario\n${message}`;
-
-      const phase6Acc = { text: '', completed: false };
-      // Captura a SPEC ANTES do spawn para detectar edicao sob concordancia
-      // (padrao da fase 9): so emitimos document-updated quando o conteudo muda.
-      const previousSpecContent = fs.existsSync(ctx.specPath)
-        ? fs.readFileSync(ctx.specPath, 'utf-8')
-        : '';
-      const result = await this.spawnAgent(ARCH_SPEC_VALIDATOR_ID, validatorPrompt, {
-        projectId,
-        phaseNumber: 6,
-        cwd: projectPath,
-        abortController: state.abortController,
-        onText: this.makeConversationOnText(projectId, 6, phase6Acc),
-        onToolUse: (toolName) => {
-          emitIPC('pipeline:stream', { projectId, phase: 6, type: 'tool_call', tool: toolName });
-        },
-      });
-
-      const cleanedText = phase6Acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-      if (cleanedText) {
-        persistMessage({ kind: 'pipeline', projectId, phaseNumber: 6 }, 'assistant', cleanedText);
-      }
-      this.accumulateMetrics(state, 6, result);
-      sessionEntry.alive = true;
-
-      // OBRIGATORIO: se o validador editou a SPEC sob concordancia, a UI so
-      // re-busca o artefato via este evento (PipelinePage). Emite so quando muda.
-      if (fs.existsSync(ctx.specPath)) {
-        const currentSpecContent = fs.readFileSync(ctx.specPath, 'utf-8');
-        if (currentSpecContent !== previousSpecContent) {
-          emitIPC('pipeline:document-updated', {
-            projectId,
-            path: ctx.specPath,
-            content: currentSpecContent,
-          });
-        }
-      }
-      emitIPC('pipeline:agent-completed', { projectId });
-      emitIPC('pipeline:stream', { projectId, phase: 6, type: 'done' });
-    } else {
-      const phase6Acc = { text: '', completed: false };
-      // Captura a SPEC ANTES do spawn (padrao da fase 9): emite document-updated
-      // apenas se o validador editou a SPEC sob concordancia neste turno.
-      const previousSpecContent = fs.existsSync(ctx.specPath)
-        ? fs.readFileSync(ctx.specPath, 'utf-8')
-        : '';
-      const followupResult = await this.spawnAgent(ARCH_SPEC_VALIDATOR_ID, message, {
-        projectId,
-        phaseNumber: 6,
-        cwd: projectPath,
-        abortController: state.abortController,
-        continueSession: true,
-        priorMessages: this.buildPriorMessagesForPhase(projectId, 6),
-        onText: this.makeConversationOnText(projectId, 6, phase6Acc),
-        onToolUse: (toolName) => {
-          emitIPC('pipeline:stream', { projectId, phase: 6, type: 'tool_call', tool: toolName });
-        },
-      });
-
-      this.accumulateMetrics(state, 6, followupResult);
-
-      const cleanedText = phase6Acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-      if (cleanedText) {
-        persistMessage({ kind: 'pipeline', projectId, phaseNumber: 6 }, 'assistant', cleanedText);
-      }
-
-      // OBRIGATORIO: a UI so atualiza a SPEC editada via este evento. Emite so quando muda.
-      if (fs.existsSync(ctx.specPath)) {
-        const currentSpecContent = fs.readFileSync(ctx.specPath, 'utf-8');
-        if (currentSpecContent !== previousSpecContent) {
-          emitIPC('pipeline:document-updated', {
-            projectId,
-            path: ctx.specPath,
-            content: currentSpecContent,
-          });
-        }
-      }
-      emitIPC('pipeline:agent-completed', { projectId });
-      emitIPC('pipeline:stream', { projectId, phase: 6, type: 'done' });
-    }
+    await handleArchitecturePhase6SpecValidationMessageModule(this.buildPipelineEngineContext(), projectId, message, state, project);
   }
 
   // -------------------------------------------------------------------------
@@ -5909,105 +2232,7 @@ export class PipelineEngine {
     state: PhaseState,
     project: ReturnType<typeof getHarnessProject> & object,
   ): Promise<void> {
-    const projectPath = (project as { projectPath: string }).projectPath;
-    const ctx = getArchitectureReviewContext(project);
-    if (!ctx) {
-      throw new Error('architecture-review context missing — phase 5 must complete first');
-    }
-    if (!fs.existsSync(ctx.specPath)) {
-      throw new Error(`SPEC not found at ${ctx.specPath} — phase 5 must complete first`);
-    }
-
-    const sessionKey = 'architecture-phase7';
-    let sessionEntry = state.continueSessions.get(sessionKey);
-    if (!sessionEntry) {
-      sessionEntry = { alive: false };
-      state.continueSessions.set(sessionKey, sessionEntry);
-    }
-
-    if (!sessionEntry.alive) {
-      const enricherPrompt =
-        `Voce e o Architecture Spec Enricher deste pipeline architecture-review.\n` +
-        `INFORMACAO IMPORTANTE: A SPEC ja foi validada na fase anterior. ` +
-        `Sua tarefa e enriquecer a SPEC com gaps tecnicos de arquitetura, contratos, ` +
-        `edge cases de runtime, estados de erro, permissoes, rollback, testes e criterios de aceite — ` +
-        `usando os 4 artefatos arquiteturais como contexto extra.\n` +
-        `NAO procure PRD.md, stories-requisitos.md, discovery-notes.md ou design-contract.json.\n\n` +
-        `## Documentos\n` +
-        `- SPEC (alvo de edicao): ${ctx.specPath}\n` +
-        `- Map:        ${ctx.mapMdPath}\n` +
-        `- Candidates: ${ctx.candidatesMdPath}\n` +
-        `- Diagnosis:  ${ctx.diagnosisMdPath}\n` +
-        `- Decisions:  ${ctx.decisionsMdPath}\n\n` +
-        `## Tarefa\n` +
-        `1. Releia a SPEC + Decisions.\n` +
-        `2. Identifique gaps: contratos de interface, cenarios extremos, estados de erro, ` +
-        `concorrencia/streaming/cache, permissoes implicitas, migracao, rollback e testes.\n` +
-        `3. Edite a SPEC via Edit (NAO reescreva — adicione secoes/itens).\n` +
-        `4. Apresente o que adicionou e fica disponivel para conversa multi-turn.\n` +
-        `5. NUNCA contradiga decisoes ja fechadas. Em caso de conflito, registre em Open Questions.\n\n` +
-        `## Mensagem do usuario\n${message}`;
-
-      const phase7Acc = { text: '', completed: false };
-      const result = await this.spawnAgent(ARCHITECTURE_SPEC_ENRICHER_ID, enricherPrompt, {
-        projectId,
-        phaseNumber: 7,
-        cwd: projectPath,
-        abortController: state.abortController,
-        onText: this.makeConversationOnText(projectId, 7, phase7Acc),
-        onToolUse: (toolName) => {
-          emitIPC('pipeline:stream', { projectId, phase: 7, type: 'tool_call', tool: toolName });
-        },
-      });
-
-      const cleanedText = phase7Acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-      if (cleanedText) {
-        persistMessage({ kind: 'pipeline', projectId, phaseNumber: 7 }, 'assistant', cleanedText);
-      }
-      this.accumulateMetrics(state, 7, result);
-      sessionEntry.alive = true;
-
-      if (fs.existsSync(ctx.specPath)) {
-        emitIPC('pipeline:document-updated', {
-          projectId,
-          path: ctx.specPath,
-          content: fs.readFileSync(ctx.specPath, 'utf-8'),
-        });
-      }
-      emitIPC('pipeline:agent-completed', { projectId });
-      emitIPC('pipeline:stream', { projectId, phase: 7, type: 'done' });
-    } else {
-      const phase7Acc = { text: '', completed: false };
-      const followupResult = await this.spawnAgent(ARCHITECTURE_SPEC_ENRICHER_ID, message, {
-        projectId,
-        phaseNumber: 7,
-        cwd: projectPath,
-        abortController: state.abortController,
-        continueSession: true,
-        priorMessages: this.buildPriorMessagesForPhase(projectId, 7),
-        onText: this.makeConversationOnText(projectId, 7, phase7Acc),
-        onToolUse: (toolName) => {
-          emitIPC('pipeline:stream', { projectId, phase: 7, type: 'tool_call', tool: toolName });
-        },
-      });
-
-      this.accumulateMetrics(state, 7, followupResult);
-
-      const cleanedText = phase7Acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-      if (cleanedText) {
-        persistMessage({ kind: 'pipeline', projectId, phaseNumber: 7 }, 'assistant', cleanedText);
-      }
-
-      if (fs.existsSync(ctx.specPath)) {
-        emitIPC('pipeline:document-updated', {
-          projectId,
-          path: ctx.specPath,
-          content: fs.readFileSync(ctx.specPath, 'utf-8'),
-        });
-      }
-      emitIPC('pipeline:agent-completed', { projectId });
-      emitIPC('pipeline:stream', { projectId, phase: 7, type: 'done' });
-    }
+    await handleArchitecturePhase7SpecEnricherMessageModule(this.buildPipelineEngineContext(), projectId, message, state, project);
   }
 
   // -------------------------------------------------------------------------
@@ -6019,89 +2244,7 @@ export class PipelineEngine {
     message: string,
     state: PhaseState,
   ): Promise<void> {
-    const project = getHarnessProject(projectId);
-    if (!project) throw new Error(`Project not found: ${projectId}`);
-
-    const sessionKey = 'phase9-validator';
-    let sessionEntry = state.continueSessions.get(sessionKey);
-    if (!sessionEntry) {
-      sessionEntry = { alive: false };
-      state.continueSessions.set(sessionKey, sessionEntry);
-    }
-
-    const projectPath = project.projectPath;
-    const docsCtxP9Conv = getPipelineDocsContext(projectPath, project.pipelineDocsId ?? null);
-    const specPath = (project.specPath || (docsCtxP9Conv
-      ? docsCtxP9Conv.resolveDocPath('SPEC.md')
-      : path.join(projectPath, 'SPEC.md')));
-    const prdPath = ((project ? resolvePrdPath(project) : null) || (docsCtxP9Conv
-      ? docsCtxP9Conv.resolveDocPath('PRD.md')
-      : path.join(projectPath, 'PRD.md')));
-    const storiesPath = docsCtxP9Conv
-      ? docsCtxP9Conv.resolveDocPath('stories-requisitos.md')
-      : path.join(projectPath, 'stories-requisitos.md');
-    const validationReportPath = docsCtxP9Conv
-      ? docsCtxP9Conv.resolveDocPath('spec-validation.md')
-      : path.join(projectPath, '.spec-validation-report.md');
-
-    const isFirstTurn = !sessionEntry.alive;
-
-    const previousSpecContent = fs.existsSync(specPath)
-      ? fs.readFileSync(specPath, 'utf-8')
-      : '';
-
-    let prompt: string;
-    if (isFirstTurn) {
-      prompt =
-        `## SPEC.md\nCaminho: ${specPath}\n\n` +
-        `## PRD de referencia\nCaminho: ${prdPath}\n\n` +
-        (fs.existsSync(storiesPath) ? `## User Stories de referencia\nCaminho: ${storiesPath}\n\n` : '') +
-        (fs.existsSync(validationReportPath) ? `## Relatorio de validacao automatica\nCaminho: ${validationReportPath}\n\n` : '') +
-        `## Instrucao importante\n` +
-        `Voce e o Spec Validator. Leia os arquivos acima, apresente um resumo da SPEC.md, aponte pontos fortes e ressalvas do relatorio de validacao. ` +
-        `Se o usuario pedir ajustes, edite ${specPath} diretamente usando Write ou Edit. ` +
-        `Quando o usuario estiver satisfeito ele clicara em Aprovar para avancar.\n\n` +
-        `## Mensagem do usuario\n${message}`;
-    } else {
-      // Follow-up turns: just the user message (agent has full context from session)
-      prompt = message;
-    }
-
-    const phase9Acc = { text: '', completed: false };
-    const result = await this.spawnAgent(SPEC_VALIDATOR_ID, prompt, {
-      projectId,
-      phaseNumber: 9,
-      cwd: projectPath,
-      abortController: state.abortController,
-      continueSession: sessionEntry.alive,
-      docsDir: docsCtxP9Conv?.docsDir,
-      onText: this.makeConversationOnText(projectId, 9, phase9Acc),
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 9, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    sessionEntry.alive = true;
-    this.accumulateMetrics(state, 91, result);
-
-    if (fs.existsSync(specPath)) {
-      const currentSpecContent = fs.readFileSync(specPath, 'utf-8');
-      if (currentSpecContent !== previousSpecContent) {
-        emitIPC('pipeline:document-updated', {
-          projectId,
-          path: specPath,
-          content: currentSpecContent,
-        });
-      }
-    }
-
-    // Save complete assistant message (not per-chunk)
-    const phase9CleanedText = phase9Acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-    if (phase9CleanedText) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber: 9 }, 'assistant', phase9CleanedText);
-    }
-
-    emitIPC('pipeline:stream', { projectId, phase: 9, type: 'done' });
+    await handlePhase9MessageModule(this.buildPipelineEngineContext(), projectId, message, state);
   }
 
   // -------------------------------------------------------------------------
@@ -6271,42 +2414,20 @@ export class PipelineEngine {
   // Helpers: metric accumulation across turns
   // -------------------------------------------------------------------------
 
+  // 8C.2: corpos movidos para metrics.ts (free fns). Os metodos permanecem na
+  // classe — createEmptyMetrics/mergeMetrics/accumulateMetrics chegam aos
+  // handlers/* via ctx, e flushAccumulatedMetrics e espiado pela caracterizacao
+  // de lifecycle / dev-v2-phase12-gate. So o CORPO move; comportamento identico.
+  // D6: nenhum calculateCost — soma result.metrics.costUsd.
   private createEmptyMetrics(): SpawnAgentResult['metrics'] {
-    return {
-      inputTokens: 0,
-      outputTokens: 0,
-      cacheReadTokens: 0,
-      cacheCreationTokens: 0,
-      toolUses: 0,
-      apiRequests: 0,
-      costUsd: 0,
-      durationMs: 0,
-    };
+    return createEmptyMetricsFn();
   }
 
   private mergeMetrics(
     accum: SpawnAgentResult['metrics'],
     result: SpawnAgentResult['metrics'],
   ): void {
-    accum.inputTokens += result.inputTokens;
-    accum.outputTokens += result.outputTokens;
-    accum.cacheReadTokens += result.cacheReadTokens;
-    accum.cacheCreationTokens += result.cacheCreationTokens;
-    accum.toolUses += result.toolUses;
-    accum.apiRequests += result.apiRequests;
-    accum.costUsd += result.costUsd;
-    accum.durationMs += result.durationMs;
-    // SPEC-006 P1: propagar pior sinal de status entre rounds.
-    // Se algum round marcou 'unknown'/'not_reported', a fase agregada herda.
-    if (result.costStatus === 'unknown') {
-      accum.costStatus = 'unknown';
-      if (result.costUnknownReason !== undefined) {
-        accum.costUnknownReason = result.costUnknownReason;
-      }
-    }
-    if (result.tokenStatus === 'not_reported') {
-      accum.tokenStatus = 'not_reported';
-    }
+    mergeMetricsFn(accum, result);
   }
 
   private accumulateMetrics(
@@ -6314,40 +2435,7 @@ export class PipelineEngine {
     phaseNumber: number,
     result: SpawnAgentResult,
   ): void {
-    let accum = state.phaseMetricAccum.get(phaseNumber);
-    if (!accum) {
-      accum = {
-        ...this.createEmptyMetrics(),
-        model: result.model,
-        runtime: result.runtime,
-        unknownRoundCount: 0,
-      };
-      state.phaseMetricAccum.set(phaseNumber, accum);
-    }
-    this.mergeMetrics(accum, result.metrics);
-    accum.model = result.model;
-    accum.runtime = result.runtime;
-    // SPEC-006 P1: carregar provider + costEstimationKind do result mais recente.
-    // Em fases MiniMax TP, todos os rounds tem mesmo valor; carregar do ultimo
-    // garante que o flush propaga o sinal correto.
-    if (result.provider !== undefined && result.provider.length > 0) {
-      accum.provider = result.provider;
-    }
-    if (result.metadata?.costEstimationKind !== undefined) {
-      accum.costEstimationKind = result.metadata.costEstimationKind;
-    }
-    if (result.metrics.costStatus === 'unknown') {
-      accum.unknownRoundCount += 1;
-    }
-
-    // Emit incremental metrics IPC
-    emitIPC('pipeline:metrics', {
-      projectId: state.projectId,
-      phaseNumber,
-      metrics: { ...accum },
-      model: result.model,
-      runtime: result.runtime,
-    });
+    accumulateMetricsFn(state, phaseNumber, result);
   }
 
   private flushAccumulatedMetrics(
@@ -6358,54 +2446,7 @@ export class PipelineEngine {
     status: 'completed' | 'failed',
     projectCtx?: { pipelineType?: string },
   ): void {
-    const accum = state.phaseMetricAccum.get(phaseNumber);
-    if (!accum) return;
-
-    const phaseName = (projectCtx ? getPhaseName(phaseNumber, projectCtx) : PHASE_NAMES[phaseNumber]) ?? `Phase ${phaseNumber}`;
-
-    // SPEC-006 P1: propagar metadata (provider, costEstimationKind, costStatus,
-    // tokenStatus, costUnknownReason) + unknownCostCount para o save. Sem isso,
-    // fases conversacionais com follow-ups (~20 callsites) perdem o sinal PAYG
-    // e a contagem de rounds com custo desconhecido.
-    const metadataFields: Record<string, unknown> = {};
-    if (accum.provider !== undefined) {
-      metadataFields.provider = accum.provider;
-    }
-    if (accum.tokenStatus !== undefined) {
-      metadataFields.tokenStatus = accum.tokenStatus;
-    }
-    if (accum.costStatus !== undefined) {
-      metadataFields.costStatus = accum.costStatus;
-    }
-    if (accum.costUnknownReason !== undefined) {
-      metadataFields.costUnknownReason = accum.costUnknownReason;
-    }
-    if (accum.costEstimationKind !== undefined) {
-      metadataFields.costEstimationKind = accum.costEstimationKind;
-    }
-
-    savePipelinePhaseMetrics({
-      projectId,
-      phaseNumber,
-      phaseName,
-      agentId,
-      status,
-      inputTokens: accum.inputTokens,
-      outputTokens: accum.outputTokens,
-      cacheReadTokens: accum.cacheReadTokens,
-      cacheCreationTokens: accum.cacheCreationTokens,
-      costUsd: accum.costUsd,
-      durationMs: accum.durationMs,
-      toolUses: accum.toolUses,
-      apiRequests: accum.apiRequests,
-      model: accum.model,
-      runtime: accum.runtime,
-      completedAt: new Date().toISOString(),
-      metadata: Object.keys(metadataFields).length > 0 ? metadataFields : undefined,
-      unknownCostCount: accum.unknownRoundCount > 0 ? accum.unknownRoundCount : 0,
-    });
-
-    state.phaseMetricAccum.delete(phaseNumber);
+    flushAccumulatedMetricsFn(projectId, phaseNumber, agentId, state, status, projectCtx);
   }
 
   // -------------------------------------------------------------------------
@@ -6534,17 +2575,17 @@ export class PipelineEngine {
 
         if (d.event.type === 'text_delta' && d.event.content) {
           seenDeltas.add(tupleKey);
-          emitIPC('pipeline:stream', { projectId, phase, type: 'text', content: d.event.content });
+          emitPipelineStream({ projectId, phase, type: 'text', content: d.event.content });
         } else if (d.event.type === 'text' && d.event.content) {
           // Skip final 'text' if we already streamed deltas for this round (external runtime).
           // For local/cloud (no deltas), forward as before.
           if (!seenDeltas.has(tupleKey)) {
-            emitIPC('pipeline:stream', { projectId, phase, type: 'text', content: d.event.content });
+            emitPipelineStream({ projectId, phase, type: 'text', content: d.event.content });
           }
         } else if ((d.event.type === 'tool_use' || d.event.type === 'tool_call') && d.event.tool) {
-          emitIPC('pipeline:stream', { projectId, phase, type: 'tool_call', tool: d.event.tool });
+          emitPipelineStream({ projectId, phase, type: 'tool_call', tool: d.event.tool });
         } else if (d.event.type === 'thinking') {
-          emitIPC('pipeline:stream', { projectId, phase, type: 'thinking' });
+          emitPipelineStream({ projectId, phase, type: 'thinking' });
         }
       }
     });
@@ -6586,9 +2627,20 @@ export class PipelineEngine {
       }
       const errMsg = (err as Error).message;
       logger.error({ err, projectId, sprintIndex }, 'runSprint: HarnessEngine.runSingleSprint failed');
-      emitIPC('pipeline:error', { projectId, phase: coderPhase, error: errMsg });
-      state.status = 'paused';
-      setProjectStatus(projectId, 'paused');
+      // Sprint 7 (SPEC §4.5 / LC-1): FAIL-site #3 (runSprint). The only fail-site
+      // that emits pipeline:error BEFORE the paused status (errorFirst), the only
+      // one with NO phase-changed, NO stream done, and that does NOT release the
+      // lock (paused keeps it, INV-4). Pure-paused; sets state.status.
+      this.failPhase(projectId, state, {
+        phase: coderPhase,
+        errorMessage: errMsg,
+        statusUpdate: 'pure-paused',
+        emitError: true,
+        emitPhaseChanged: false,
+        emitStreamDone: false,
+        setStateStatusPaused: true,
+        errorFirst: true,
+      });
       return;
     }
 
@@ -6703,26 +2755,23 @@ export class PipelineEngine {
       });
       await this.runSprint(projectId, nextSprintIndex);
     } else {
-      // Last sprint completed — pipeline is done. Kill all codex processes.
-      this.closeCodexSessions(state);
-      state.status = 'idle';
-      this.updateProjectColumns(projectId, { status: 'done', pipelineCurrentPhase: null });
-      // S4.2: terminal state (done) — libera lock per-projeto.
-      releaseProjectLock(projectId);
-      emitIPC('pipeline:phase-changed', {
-        projectId,
-        phase: null,
-        status: 'pipeline-completed',
-        awaitingUser: false,
+      // Last sprint completed — pipeline is done. Sprint 7 (SPEC §4.5 / LC-1):
+      // unified done-tail. setStateIdle=true (runSprint sets idle BEFORE the
+      // column write); the security-only Resolution Tracker runs POST-emit via
+      // onCompleted (fire-and-forget, matches `void this.runResolutionTracker`).
+      this.completePipeline(projectId, state, {
+        terminalStatusString: 'pipeline-completed',
+        setStateIdle: true,
         metadata: { totalSprints: allSprints.length },
+        onCompleted:
+          project.pipelineType === 'security'
+            ? () => {
+                void this.runResolutionTracker(projectId, project).catch((err) => {
+                  logger.error({ err, projectId }, 'Resolution Tracker failed (non-fatal)');
+                });
+              }
+            : undefined,
       });
-
-      // ---- feat-026: Resolution Tracker (security pipeline only) ----
-      if (project.pipelineType === 'security') {
-        void this.runResolutionTracker(projectId, project).catch((err) => {
-          logger.error({ err, projectId }, 'Resolution Tracker failed (non-fatal)');
-        });
-      }
     }
   }
 
@@ -6783,26 +2832,23 @@ export class PipelineEngine {
       });
       await this.runSprint(projectId, nextSprintIndex);
     } else {
-      // Last sprint completed — pipeline is done. Kill all codex processes.
-      this.closeCodexSessions(state);
-      state.status = 'idle';
-      this.updateProjectColumns(projectId, { status: 'done', pipelineCurrentPhase: null });
-      // S4.2: terminal state (done) — libera lock per-projeto.
-      releaseProjectLock(projectId);
-      emitIPC('pipeline:phase-changed', {
-        projectId,
-        phase: null,
-        status: 'pipeline-completed',
-        awaitingUser: false,
+      // Last sprint completed — pipeline is done. Sprint 7 (SPEC §4.5 / LC-1):
+      // unified done-tail. setStateIdle=true (acceptSprint sets idle BEFORE the
+      // column write); the security-only Resolution Tracker runs POST-emit via
+      // onCompleted (fire-and-forget, matches `void this.runResolutionTracker`).
+      this.completePipeline(projectId, state, {
+        terminalStatusString: 'pipeline-completed',
+        setStateIdle: true,
         metadata: { totalSprints: sprints.length },
+        onCompleted:
+          acceptProject?.pipelineType === 'security'
+            ? () => {
+                void this.runResolutionTracker(projectId, acceptProject).catch((err) => {
+                  logger.error({ err, projectId }, 'Resolution Tracker failed (non-fatal)');
+                });
+              }
+            : undefined,
       });
-
-      // Resolution Tracker for security pipeline
-      if (acceptProject?.pipelineType === 'security') {
-        void this.runResolutionTracker(projectId, acceptProject).catch((err) => {
-          logger.error({ err, projectId }, 'Resolution Tracker failed (non-fatal)');
-        });
-      }
     }
   }
 
@@ -6884,190 +2930,135 @@ export class PipelineEngine {
    *   7. If the phase is an AUTO phase, restarts it immediately.
    */
   async resetPhase(projectId: string, phase: number): Promise<{ ok: boolean; error?: string }> {
-    const project = getHarnessProject(projectId);
-    if (!project) return { ok: false, error: 'Project not found' };
+    return resetPhaseModule(this.buildResetEngineContext(), projectId, phase);
+  }
 
-    const resetablePhases = getResetablePhases(project);
-    if (!resetablePhases.has(phase)) {
-      return { ok: false, error: `Phase ${phase} is not resetable` };
-    }
+  /**
+   * Sprint 6 (SPEC §4.7 / INV-16): the engine surface the reset module calls.
+   * Built per-call (like buildMessageRouterEngine) with bound delegates so test
+   * spies on getState/updateProjectColumns/runAutoPhase/runSprint are honoured
+   * and the methods stay private on this class.
+   */
+  private buildResetEngineContext(): ResetEngineContext {
+    return {
+      getState: (projectId) => this.getState(projectId),
+      // The reset module only ever passes status 'idle' | 'running' (both valid
+      // PipelineProject['status'] literals). The ctx type widens status to
+      // `string`, so narrow it back at the boundary.
+      updateProjectColumns: (projectId, columns) =>
+        this.updateProjectColumns(projectId, columns as Parameters<typeof this.updateProjectColumns>[1]),
+      runAutoPhase: (projectId, phase) => this.runAutoPhase(projectId, phase),
+      runSprint: (projectId, sprintIndex) => this.runSprint(projectId, sprintIndex),
+    };
+  }
 
-    const state = this.getState(projectId);
+  /**
+   * Sprint 7 (SPEC §4.5 / INV-16): the engine surface the lifecycle module calls.
+   * Built per-call (like buildResetEngineContext / buildMessageRouterEngine) with
+   * bound delegates so test spies on getState / closeCodexSessions /
+   * resolveCurrentModelForPhase / runAutoPhase / runSprint are honoured and the
+   * methods stay private on this class (AC-9). PhaseState is a width-superset of
+   * LifecyclePhaseState; the `as` casts narrow at the boundary (the same trick as
+   * the reset ctx).
+   */
+  private buildLifecycleEngineContext(): LifecycleEngineContext {
+    return {
+      getState: (projectId) => this.getState(projectId),
+      updateProjectColumns: (projectId, columns) =>
+        this.updateProjectColumns(projectId, columns as Parameters<typeof this.updateProjectColumns>[1]),
+      closeCodexSessions: (state) => this.closeCodexSessions(state as PhaseState),
+      isConversationPhase: (phase, project) => this.isConversationPhase(phase, project),
+      resolveCurrentModelForPhase: (project, phaseNumber, sprintIndex) =>
+        this.resolveCurrentModelForPhase(
+          project as NonNullable<ReturnType<typeof getHarnessProject>>,
+          phaseNumber,
+          sprintIndex,
+        ),
+      getConversationGreeting: (phase, projectName, project) =>
+        this.getConversationGreeting(phase, projectName, project),
+      runAutoPhase: (projectId, phase) => this.runAutoPhase(projectId, phase),
+      runSprint: (projectId, sprintIndex) => this.runSprint(projectId, sprintIndex),
+      sendMessage: (projectId, message, opts) => this.sendMessage(projectId, message, undefined, opts),
+      abortHarness: (projectId) => this.harnessEngine.abort(projectId),
+    };
+  }
 
-    // Abort any running execution
-    if (state.abortController && !state.abortController.signal.aborted) {
-      state.abortController.abort();
-    }
+  /**
+   * Sprint 8A (SPEC §4 / INV-16): the engine surface the per-pipelineType handler
+   * modules (handlers/*.ts) call. Built per-call (like buildLifecycleEngineContext
+   * / buildResetEngineContext) with bound delegates so test spies on spawnAgent /
+   * collectMetrics / accumulateMetrics / advanceToNextPhase /
+   * buildPriorMessagesForPhase / makeConversationOnText are honoured and the
+   * methods stay on this class (AC-9). spawnAgent is exposed here, never copied —
+   * it remains the ONLY executeAgent entry point (INV-2). PhaseState is a
+   * width-superset of HandlerPhaseState; the `as` casts narrow at the boundary
+   * (the same trick as the reset / lifecycle ctx).
+   */
+  private buildPipelineEngineContext(): PipelineEngineContext {
+    return {
+      spawnAgent: (agentId, rawPrompt, opts) => this.spawnAgent(agentId, rawPrompt, opts),
+      collectMetrics: (projectId, phaseNumber, agentId, result, status, projectCtx) =>
+        this.collectMetrics(projectId, phaseNumber, agentId, result, status, projectCtx),
+      accumulateMetrics: (state, phaseNumber, result) =>
+        this.accumulateMetrics(state as PhaseState, phaseNumber, result),
+      // 8A.3: getState / failPhase / createEmptyMetrics / mergeMetrics /
+      // updateProjectColumns are needed by the dev-feature runners (runPhase9 the
+      // only one that calls getState/failPhase/merge; runPhase4 calls
+      // updateProjectColumns). PhaseState is a width-superset of HandlerPhaseState;
+      // narrow at the boundary (same trick as the reset / lifecycle ctx).
+      getState: (projectId) => this.getState(projectId),
+      createEmptyMetrics: () => this.createEmptyMetrics(),
+      mergeMetrics: (accum, result) => this.mergeMetrics(accum, result),
+      failPhase: (projectId, state, opts) =>
+        this.failPhase(projectId, state as PhaseState, opts),
+      advanceToNextPhase: (projectId, state) =>
+        this.advanceToNextPhase(projectId, state as PhaseState),
+      buildPriorMessagesForPhase: (projectId, phaseNumber) =>
+        this.buildPriorMessagesForPhase(projectId, phaseNumber),
+      makeConversationOnText: (projectId, phase, accumulatedRef) =>
+        this.makeConversationOnText(projectId, phase, accumulatedRef),
+      updateProjectColumns: (projectId, columns) =>
+        this.updateProjectColumns(projectId, columns as Parameters<typeof this.updateProjectColumns>[1]),
+      // 8A.4: dev-v2 runners need flushAccumulatedMetrics / buildDesignLockPathsBlock /
+      // runPhase11WithBriefing / handleDevV2Phase12SpecReview. All bound late so the
+      // lifecycle + dev-v2-phase12-gate spies on flushAccumulatedMetrics /
+      // handleDevV2Phase12SpecReview are honoured and the methods stay on the class.
+      flushAccumulatedMetrics: (projectId, phaseNumber, agentId, state, status, projectCtx) =>
+        this.flushAccumulatedMetrics(projectId, phaseNumber, agentId, state as PhaseState, status, projectCtx),
+      buildDesignLockPathsBlock: (project) => this.buildDesignLockPathsBlock(project),
+      runPhase11WithBriefing: (projectId, state, briefing) =>
+        this.runPhase11WithBriefing(projectId, state as PhaseState, briefing),
+      handleDevV2Phase12SpecReview: (projectId, message, state) =>
+        this.handleDevV2Phase12SpecReview(projectId, message, state as PhaseState),
+      harnessEngine: this.harnessEngine,
+      // 8A.2: bind the SecurityAuditRunner to the live engine `this` so phase 2's
+      // multi-agent fan-out keeps using the single spawnAgent (INV-2 unchanged).
+      createSecurityAuditRunner: () => new SecurityAuditRunner(this),
+      PHASE_COMPLETE_MARKER: this.PHASE_COMPLETE_MARKER,
+    };
+  }
 
-    // Clear all continue sessions so the next turn starts fresh
-    state.continueSessions.clear();
+  /**
+   * Sprint 7 (SPEC §4.5 / LC-1): thin wrapper the 4 done-sites call so the
+   * "pipeline complete" tail lives once in lifecycle.ts. Keeps the divergent
+   * axes (terminalStatusString / setStateIdle / metadata / onCompleted) explicit
+   * at each call-site.
+   */
+  private completePipeline(
+    projectId: string,
+    state: PhaseState,
+    opts: CompletePipelineOptions,
+  ): void {
+    completePipelineModule(this.buildLifecycleEngineContext(), projectId, state, opts);
+  }
 
-    // Clear stale codex session refs. We do NOT kill the underlying codex processes
-    // here — they're harmless when idle and only get killed at pipeline completion
-    // (status='done') or abort. The threadIds in the Map are invalid after reset
-    // anyway, so simply forgetting them is enough.
-    state.codexSessions.clear();
-
-    // Clear accumulated metrics for phases being reset
-    for (const [phaseNum] of state.phaseMetricAccum) {
-      if (phaseNum >= phase) {
-        state.phaseMetricAccum.delete(phaseNum);
-      }
-    }
-
-    // Refresh the abort controller so the engine can run again
-    state.abortController = new AbortController();
-    state.status = 'idle';
-    state.currentPhase = phase;
-
-    // Total reset (back to phase 1): rotate pipelineDocsId for feature/security projects.
-    // The old Docs<id>/ folder is preserved on disk as historical record (Option A).
-    if (
-      phase === 1 &&
-      (project.pipelineType === 'feature' || project.pipelineType === 'security') &&
-      project.pipelineDocsId
-    ) {
-      const oldDocsId = project.pipelineDocsId;
-      const newDocsId = generatePipelineDocsId();
-      updateHarnessProject(projectId, {
-        pipelineDocsId: newDocsId,
-        specPath: null,
-        prdPath: null,
-        sprintsJsonPath: null,
-      } as never);
-      logger.info(
-        { projectId, oldDocsId, newDocsId, pipelineType: project.pipelineType },
-        'Total pipeline reset: rotated pipelineDocsId, old docs folder preserved',
-      );
-    }
-
-    // Delete artifact files using project-type-appropriate map.
-    const mapping = getPhaseArtifactMap(phase, project);
-    if (!mapping) {
-      return { ok: false, error: `No artifact map for phase ${phase}` };
-    }
-
-    // Architecture-review: paths in mapping.files are basename stems (e.g.
-    // 'ArchitectureCandidates') OR the literal '*' meaning "delete all run dir".
-    // Resolve them against the run dir (not the project root).
-    if (project.pipelineType === 'architecture-review') {
-      const ctx = getArchitectureReviewContext(project);
-      if (ctx) {
-        if (mapping.files.includes('*')) {
-          // Total reset of phase 1: nuke the entire run dir AND clear runId so a
-          // new fase 1 generates a fresh runId. selectedCandidateId also clears.
-          try {
-            fs.rmSync(ctx.runDir, { recursive: true, force: true });
-            logger.info({ projectId, runDir: ctx.runDir }, 'Architecture reset phase 1: deleted runDir');
-          } catch (err) {
-            logger.warn({ err, projectId, runDir: ctx.runDir }, 'Failed to delete architecture runDir');
-          }
-          updateHarnessProject(projectId, {
-            specPath: '',
-            sprintsJsonPath: null,
-            config: {
-              ...project.config,
-              architectureReview: {
-                selectedCandidateId: null,
-                // runId intentionally omitted so next ensureArchitectureReviewContext
-                // generates a fresh one.
-              },
-            },
-          });
-        } else {
-          // Partial reset: delete files that match the basename stems for this run.
-          // Stems map to files like ArchitectureCandidates-<runId>.{md,json}, SPEC-<runId>.md,
-          // sprints-<runId>.json. Use the manifest's documents map to resolve canonical paths.
-          const stemToPaths: Record<string, string[]> = {
-            ArchitectureCandidates: [ctx.candidatesMdPath, ctx.candidatesJsonPath],
-            ArchitectureDiagnosis:  [ctx.diagnosisMdPath, ctx.diagnosisJsonPath],
-            ArchitectureDecisions:  [ctx.decisionsMdPath, ctx.decisionsJsonPath],
-            SPEC:                   [ctx.specPath, ctx.specSourcePath],
-            sprints:                [ctx.sprintsPath],
-          };
-          for (const stem of mapping.files) {
-            const paths = stemToPaths[stem] ?? [];
-            for (const p of paths) {
-              try {
-                fs.rmSync(p, { force: true });
-              } catch {
-                // ignore — file may not exist
-              }
-            }
-          }
-          // If SPEC was deleted, clear spec_path in DB so fase 5 regenerates.
-          if (mapping.files.includes('SPEC')) {
-            updateHarnessProject(projectId, { specPath: '' });
-          }
-        }
-      }
-    } else {
-      const projectRoot = project.projectPath;
-      for (const file of mapping.files) {
-        const fullPath = path.join(projectRoot, file);
-        try {
-          fs.rmSync(fullPath, { force: true });
-        } catch {
-          // Ignore — file may not exist yet
-        }
-      }
-    }
-
-    // Development V2: resetar a fase Open Design Studio (5) faz o FULL-WIPE
-    // irreversivel do design (daemon + sidecar + snapshot + ponteiros de config),
-    // preservando o open-design-prompt.md (fase 4) para o bootstrap recriar o
-    // primeiro design do zero ao reabrir. Roda ANTES da delecao do DB abaixo.
-    if (project.pipelineType === 'development-v2' && phase === 5) {
-      const wipe = await wipeOpenDesign(projectId);
-      if ('error' in wipe) {
-        logger.error({ projectId, error: wipe.error }, '[dev-v2] reset fase 5: wipeOpenDesign falhou (continuando o reset do DB)');
-      }
-    }
-
-    // Delete DB records
-    deletePipelineMessagesFromPhase(projectId, mapping.fromPhase);
-    deletePipelinePhaseMetricsFromPhase(projectId, mapping.fromPhase);
-    if (mapping.wipeSprints) {
-      deleteHarnessSprintsForProject(projectId);
-    }
-
-    // Update project status in DB
-    this.updateProjectColumns(projectId, {
-      pipelineCurrentPhase: phase,
-      status: 'idle',
-    });
-
-    logger.info({ projectId, phase, pipelineType: project.pipelineType }, 'Pipeline reset to phase');
-
-    emitIPC('pipeline:reset-complete', { projectId, phase });
-
-    // R7 estrito: pipeline pos-reset (auto OU conversation) ainda eh "pipeline em
-    // andamento" do ponto de vista do projeto — conversation aguarda user input
-    // mas continua sendo o pipeline ativo deste projeto. Manter lock ate atingir
-    // estado terminal (done/failed/aborted) ou novo reset.
-    const autoPhases = getAutoPhases(project);
-    if (autoPhases.has(phase)) {
-      // Auto phase: kick off em background (IPC resolve e dialog fecha).
-      // runAutoPhase libera o lock quando atingir done/failed/aborted.
-      void this.runAutoPhase(projectId, phase).catch((err) => {
-        logger.error(
-          { err, projectId, phase },
-          'Background runAutoPhase after resetPhase failed',
-        );
-        // Liberar lock se a fase em background morrer antes de terminal.
-        releaseProjectLock(projectId);
-        emitIPC('pipeline:error', {
-          projectId,
-          phase,
-          error: (err as Error).message,
-        });
-      });
-    }
-    // Conversation phase: lock fica retido ate user enviar a primeira mensagem
-    // (pipeline:send) ou avancar (pipeline:approve), garantindo que ninguem
-    // inicie outro pipeline no mesmo projeto enquanto este aguarda input.
-
-    return { ok: true };
+  /**
+   * Sprint 7 (SPEC §4.5 / LC-1 / RK-8): thin wrapper the 5 fail-sites call so the
+   * "phase failed -> pause (never persist 'failed', INV-6)" tail lives once. The
+   * per-site metric writes stay at the call-site (they run BEFORE this).
+   */
+  private failPhase(projectId: string, state: PhaseState, opts: FailPhaseOptions): void {
+    failPhaseModule(this.buildLifecycleEngineContext(), projectId, state, opts);
   }
 
   // -------------------------------------------------------------------------
@@ -7082,67 +3073,7 @@ export class PipelineEngine {
    * sprints.
    */
   async resetSprint(projectId: string, sprintIndex: number): Promise<{ ok: boolean; error?: string }> {
-    const sprint = getHarnessSprintByIndex(projectId, sprintIndex);
-    if (!sprint) {
-      return { ok: false, error: `Sprint ${sprintIndex} not found` };
-    }
-
-    const state = this.getState(projectId);
-
-    // Abort if this sprint is currently running
-    if (state.currentSprintIndex === sprintIndex && !state.abortController.signal.aborted) {
-      state.abortController.abort();
-    }
-
-    // Delete all data associated with this sprint
-    deleteHarnessRoundsForSprint(projectId, sprintIndex);
-    deletePipelineMessagesForSprint(projectId, sprintIndex);
-    deletePipelinePhaseMetricsForSprint(projectId, sprintIndex);
-
-    // Reset sprint back to pending
-    resetHarnessSprintStatus(projectId, sprintIndex);
-
-    logger.info({ projectId, sprintIndex }, 'Sprint reset to pending');
-
-    emitIPC('pipeline:sprint-reset', { projectId, sprintIndex });
-
-    // Refresh abort controller and state
-    state.abortController = new AbortController();
-    state.status = 'running';
-
-    const resetSprintProject = getHarnessProject(projectId);
-    const resetCoderPhase = (resetSprintProject ? getPhaseNumberForAgent(resetSprintProject, 'harness-coder') : undefined) ?? 13;
-
-    this.updateProjectColumns(projectId, {
-      pipelineCurrentPhase: resetCoderPhase,
-      pipelineSprintIndex: sprintIndex,
-      status: 'running',
-    });
-
-    // Pick the first pending sprint (which may be the reset one or an earlier one)
-    // and kick it off in the BACKGROUND. We intentionally do NOT await: runSprint
-    // drives the Coder+Evaluator loop which can run for minutes, and the caller
-    // (IPC -> ResetConfirmDialog "Resetando..." button) needs the promise to
-    // resolve immediately so the dialog closes. The UI reacts to streaming
-    // events (pipeline:phase-changed, pipeline:stream, pipeline:sprint-reset)
-    // as the sprint progresses.
-    const allSprints = getHarnessSprints(projectId);
-    const nextPending = allSprints.find((s) => s.status === 'pending');
-    if (nextPending) {
-      void this.runSprint(projectId, nextPending.sprintIndex).catch((err) => {
-        logger.error(
-          { err, projectId, sprintIndex: nextPending.sprintIndex },
-          'Background runSprint after resetSprint failed',
-        );
-        emitIPC('pipeline:error', {
-          projectId,
-          phase: resetCoderPhase,
-          error: (err as Error).message,
-        });
-      });
-    }
-
-    return { ok: true };
+    return resetSprintModule(this.buildResetEngineContext(), projectId, sprintIndex);
   }
 
   // -------------------------------------------------------------------------
@@ -7158,81 +3089,8 @@ export class PipelineEngine {
   getResetPreview(
     projectId: string,
     target: { phase?: number; sprintIndex?: number },
-  ): {
-    filesToDelete: string[];
-    messagesToDelete: number;
-    metricsToDelete: number;
-    sprintsAffected: number[];
-  } {
-    const empty = {
-      filesToDelete: [] as string[],
-      messagesToDelete: 0,
-      metricsToDelete: 0,
-      sprintsAffected: [] as number[],
-    };
-
-    const project = getHarnessProject(projectId);
-    if (!project) return empty;
-
-    const db = getDb();
-
-    if (target.phase !== undefined) {
-      const mapping = getPhaseArtifactMap(target.phase, project);
-      if (!mapping) return empty;
-
-      const projectRoot = project.projectPath;
-      const filesToDelete = mapping.files
-        .map((f) => path.join(projectRoot, f))
-        .filter((f) => fs.existsSync(f));
-
-      const msgRow = db
-        .prepare(
-          `SELECT COUNT(*) as cnt FROM pipeline_messages WHERE project_id = ? AND phase_number >= ?`,
-        )
-        .get(projectId, mapping.fromPhase) as { cnt: number };
-
-      const metricRow = db
-        .prepare(
-          `SELECT COUNT(*) as cnt FROM pipeline_phase_metrics WHERE project_id = ? AND phase_number >= ?`,
-        )
-        .get(projectId, mapping.fromPhase) as { cnt: number };
-
-      const sprintsAffected = mapping.wipeSprints
-        ? getHarnessSprints(projectId).map((s) => s.sprintIndex)
-        : [];
-
-      return {
-        filesToDelete,
-        messagesToDelete: msgRow.cnt,
-        metricsToDelete: metricRow.cnt,
-        sprintsAffected,
-      };
-    }
-
-    if (target.sprintIndex !== undefined) {
-      const si = target.sprintIndex;
-
-      const msgRow = db
-        .prepare(
-          `SELECT COUNT(*) as cnt FROM pipeline_messages WHERE project_id = ? AND sprint_index = ?`,
-        )
-        .get(projectId, si) as { cnt: number };
-
-      const metricRow = db
-        .prepare(
-          `SELECT COUNT(*) as cnt FROM pipeline_phase_metrics WHERE project_id = ? AND sprint_index = ?`,
-        )
-        .get(projectId, si) as { cnt: number };
-
-      return {
-        filesToDelete: [],
-        messagesToDelete: msgRow.cnt,
-        metricsToDelete: metricRow.cnt,
-        sprintsAffected: [si],
-      };
-    }
-
-    return empty;
+  ): ResetPreview {
+    return getResetPreviewModule(this.buildResetEngineContext(), projectId, target);
   }
 
   // -------------------------------------------------------------------------
@@ -7277,56 +3135,10 @@ export class PipelineEngine {
     state: PhaseState,
     briefing: string | null,
   ): Promise<void> {
-    const project = getHarnessProject(projectId);
-    if (!project) throw new Error(`Project not found: ${projectId}`);
-
-    const docsCtx = getPipelineDocsContext(projectPath, project.pipelineDocsId ?? null);
-    const notesPath = project.discoveryNotesPath
-      || (docsCtx ? docsCtx.resolveDocPath('discovery.md') : path.join(projectPath, 'discovery-notes.md'));
-    const storiesPath = docsCtx
-      ? docsCtx.resolveDocPath('stories-requisitos.md')
-      : path.join(projectPath, 'stories-requisitos.md');
-
-    let prompt = `Arquivo de discovery: ${notesPath}\n` +
-      `Gere o arquivo de user stories e requisitos em: ${storiesPath}\n\n` +
-      `Leia o discovery, gere as user stories, requisitos funcionais e nao-funcionais. ` +
-      `Salve o resultado em ${storiesPath}.`;
-
-    if (briefing) {
-      prompt = `${briefing}\n\n${prompt}`;
-    }
-
-    let phase2Output = '';
-    const result = await this.spawnAgent(PRD_GENERATOR_ID, prompt, {
-      projectId,
-      phaseNumber: 2,
-      cwd: projectPath,
-      abortController: state.abortController,
-      docsDir: docsCtx?.docsDir,
-      onText: (chunk) => {
-        phase2Output += chunk;
-        emitIPC('pipeline:stream', { projectId, phase: 2, type: 'text', content: chunk });
-      },
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 2, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    this.accumulateMetrics(state, 2, result);
-    const output = phase2Output || result.output;
-    if (output) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber: 2 }, 'assistant', output);
-    }
-    if (fs.existsSync(storiesPath)) {
-      emitIPC('pipeline:document-updated', {
-        projectId,
-        path: storiesPath,
-        content: fs.readFileSync(storiesPath, 'utf-8'),
-      });
-    }
-
-    emitIPC('pipeline:stream', { projectId, phase: 2, type: 'done' });
-    await this.advanceToNextPhase(projectId, state);
+    // Sprint 8A.4: body moved to handlers/development-v2.ts. Thin late-bound
+    // delegator (ctx built per call) so the dispatch via this.runPhase2WithBriefing
+    // is unchanged.
+    await runPhase2WithBriefingModule(this.buildPipelineEngineContext(), projectId, projectPath, state, briefing);
   }
 
   /**
@@ -7340,93 +3152,8 @@ export class PipelineEngine {
     project: NonNullable<ReturnType<typeof getHarnessProject>>,
     state: PhaseState,
   ): Promise<void> {
-    const docsCtx = getPipelineDocsContext(project.projectPath, project.pipelineDocsId ?? null);
-    const discoveryPath = project.discoveryNotesPath
-      || (docsCtx ? docsCtx.resolveDocPath('discovery.md') : path.join(project.projectPath, 'discovery-notes.md'));
-    const storiesPath = docsCtx
-      ? docsCtx.resolveDocPath('stories-requisitos.md')
-      : path.join(project.projectPath, 'stories-requisitos.md');
-    const prdValidatorPath = docsCtx?.resolveDocPath('prd-validator.md') ?? null;
-
-    const safeRead = (filePath: string | null): string | null => {
-      if (!filePath || !fs.existsSync(filePath)) return null;
-      return fs.readFileSync(filePath, 'utf8');
-    };
-
-    const discovery = safeRead(discoveryPath);
-    const stories = safeRead(storiesPath);
-    const prdValidatorNotes = safeRead(prdValidatorPath);
-    const storyCoverageMap = buildDevV2StoryCoverageMap(stories);
-
-    emitIPC('pipeline:stream', {
-      projectId,
-      phase: 4,
-      type: 'text',
-      content: '[Design Plan] Gerando blueprint de telas e prompt oficial do Open Design...\n',
-    });
-
-    const { ensureDesignPlan } = await import('../open-design/design-plan');
-    const {
-      buildInitialPrompt,
-      persistOpenDesignPromptMessage,
-      persistOpenDesignPromptOutput,
-    } = await import('../open-design/bootstrap');
-    const { getSessionConfig } = await import('../open-design/session-config');
-
-    const planResult = await ensureDesignPlan({
-      projectId,
-      projectName: project.name,
-      projectPath: project.projectPath,
-      pipelineDocsId: project.pipelineDocsId ?? null,
-      discovery,
-      stories,
-      prdValidatorNotes,
-      storyCoverageMap,
-      onText: (chunk) => {
-        emitIPC('pipeline:stream', { projectId, phase: 4, type: 'text', content: chunk });
-      },
-      onProgress: (event) => {
-        const label = event.stage === 'planner' ? 'planner' : 'validator';
-        emitIPC('pipeline:stream', {
-          projectId,
-          phase: 4,
-          type: 'text',
-          content: `[Design Plan] ${label}: ${event.status}${event.detail ? ` — ${event.detail}` : ''}\n`,
-        });
-      },
-    });
-
-    if (!planResult.ok) {
-      throw new Error(`Design Plan rejeitado: ${planResult.validation.errors.join('; ')}`);
-    }
-
-    const sessionConfig = getSessionConfig(projectId) ?? null;
-    const promptText = await buildInitialPrompt(projectId, sessionConfig, planResult.promptBlock);
-    const promptPath = persistOpenDesignPromptOutput(projectId, project, promptText);
-    persistOpenDesignPromptMessage(projectId, promptText, promptPath);
-
-    emitIPC('pipeline:stream', {
-      projectId,
-      phase: 4,
-      type: 'text',
-      content: `[Design Plan] Prompt oficial do Open Design salvo em ${promptPath}\n`,
-    });
-    emitIPC('pipeline:document-updated', {
-      projectId,
-      path: promptPath,
-      content: promptText,
-    });
-
-    savePipelinePhaseMetrics({
-      projectId,
-      phaseNumber: 4,
-      phaseName: 'Design Plan',
-      status: 'completed',
-      completedAt: new Date().toISOString(),
-    });
-
-    emitIPC('pipeline:stream', { projectId, phase: 4, type: 'done' });
-    await this.advanceToNextPhase(projectId, state);
+    // Sprint 8A.4: body moved to handlers/development-v2.ts. Thin late-bound delegator.
+    await runDevV2Phase4DesignPlanModule(this.buildPipelineEngineContext(), projectId, project, state);
   }
 
   // -------------------------------------------------------------------------
@@ -7456,139 +3183,8 @@ export class PipelineEngine {
     projectId: string,
     state: PhaseState,
   ): Promise<void> {
-    // import lazily to avoid potential circular dependency in tests
-    const { lock } = await import('../open-design/lock');
-    const { requestAgentCorrection, waitForAgentCorrection } = await import(
-      '../open-design/auto-correct'
-    );
-
-    // Quantas tentativas de auto-correcao antes de mostrar o banner ambar
-    // ao usuario. 3 cobre os erros mais comuns sem segurar a UI indefinidamente
-    // (cada tentativa eh ~30-90s do agente regenerando + lock revalidando).
-    const MAX_ATTEMPTS = 3;
-
-    let lastResult: Awaited<ReturnType<typeof lock>> | null = null;
-
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      emitIPC('pipeline:stream', {
-        projectId,
-        phase: 6,
-        type: 'text',
-        content:
-          attempt === 1
-            ? '[Design Lock] Iniciando gate de validacao...'
-            : `[Design Lock] Tentativa ${attempt}/${MAX_ATTEMPTS} apos auto-correcao do agente...`,
-      });
-
-      const result = await lock(projectId);
-      lastResult = result;
-
-      // Hard error (ex: snapshot falhou, runDir ausente) — nao tenta corrigir
-      // via agente; sai pro caminho de falha permanente.
-      if ('error' in result) {
-        logger.error(
-          { projectId, error: result.error, attempt },
-          'runDevV2Phase6DesignLock: lock() returned hard error — aborting auto-correct loop',
-        );
-        savePipelinePhaseMetrics({
-          projectId,
-          phaseNumber: 6,
-          phaseName: 'Design Lock',
-          status: 'failed',
-          completedAt: new Date().toISOString(),
-        });
-        this.updateProjectColumns(projectId, { status: 'paused', pipelineCurrentPhase: 6 });
-        emitIPC('pipeline:stream', { projectId, phase: 6, type: 'done' });
-        emitIPC('pipeline:phase-changed', {
-          projectId,
-          phase: 6,
-          phaseName: 'Design Lock',
-          status: 'failed',
-          awaitingUser: true,
-        });
-        return;
-      }
-
-      // Aprovado — sai do loop e segue pro caminho de sucesso abaixo.
-      if (result.ok) break;
-
-      // Rejeitado pelo validator. Tenta auto-correcao via agente OD.
-      const reportProblems = result.report.problems;
-      logger.info(
-        { projectId, attempt, problemCount: reportProblems.length },
-        'runDevV2Phase6DesignLock: lock rejected — requesting agent correction',
-      );
-      emitIPC('pipeline:stream', {
-        projectId,
-        phase: 6,
-        type: 'text',
-        content: `[Design Lock] Rejeitado (${reportProblems.length} pendencia${reportProblems.length === 1 ? '' : 's'}). Pedindo correcao automatica ao agente do Open Design...`,
-      });
-
-      // Ultima tentativa: nao despacha mais correcao — deixa o erro escalar
-      // pro banner ambar (que vem do emit do proprio lock.ts).
-      if (attempt === MAX_ATTEMPTS) {
-        logger.warn(
-          { projectId, attempt },
-          'runDevV2Phase6DesignLock: max attempts reached — surrendering to user',
-        );
-        emitIPC('pipeline:stream', { projectId, phase: 6, type: 'done' });
-        state.currentPhase = 5;
-        state.status = 'running';
-        return;
-      }
-
-      try {
-        const { runId } = await requestAgentCorrection(projectId, result.report, attempt);
-        const completedOk = await waitForAgentCorrection(projectId, runId, { timeoutMs: 180_000 });
-        if (!completedOk) {
-          logger.warn(
-            { projectId, attempt, runId },
-            'runDevV2Phase6DesignLock: agent correction did not complete cleanly — tentando lock mesmo assim',
-          );
-        }
-      } catch (err) {
-        logger.error(
-          { projectId, attempt, err },
-          'runDevV2Phase6DesignLock: requestAgentCorrection failed — escalando para banner ambar',
-        );
-        emitIPC('pipeline:stream', { projectId, phase: 6, type: 'done' });
-        state.currentPhase = 5;
-        state.status = 'running';
-        return;
-      }
-      // Volta pro topo do loop e tenta novo `lock(projectId)`.
-    }
-
-    // Sucesso: precisa ser LockResult (ok: true).
-    if (!lastResult || !('ok' in lastResult) || lastResult.ok !== true) {
-      // Defensive — chegamos aqui sem aprovacao mas tambem sem erro. Trata como rejection final.
-      state.currentPhase = 5;
-      state.status = 'running';
-      return;
-    }
-
-    // Lock approved — record metrics and advance to phase 7
-    logger.info({ projectId }, 'runDevV2Phase6DesignLock: lock approved, advancing to phase 7');
-
-    savePipelinePhaseMetrics({
-      projectId,
-      phaseNumber: 6,
-      phaseName: 'Design Lock',
-      status: 'completed',
-      completedAt: new Date().toISOString(),
-    });
-
-    emitIPC('pipeline:stream', { projectId, phase: 6, type: 'done' });
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: 6,
-      phaseName: 'Design Lock',
-      status: 'completed',
-      awaitingUser: false,
-    });
-
-    await this.advanceToNextPhase(projectId, state);
+    // Sprint 8A.4: body moved to handlers/development-v2.ts. Thin late-bound delegator.
+    await runDevV2Phase6DesignLockModule(this.buildPipelineEngineContext(), projectId, state);
   }
 
   /**
@@ -7599,57 +3195,8 @@ export class PipelineEngine {
     project: NonNullable<ReturnType<typeof getHarnessProject>>,
     state: PhaseState,
   ): Promise<void> {
-    const docsCtx = getPipelineDocsContext(project.projectPath, project.pipelineDocsId ?? null);
-    const storiesPath = docsCtx
-      ? docsCtx.resolveDocPath('stories-requisitos.md')
-      : path.join(project.projectPath, 'stories-requisitos.md');
-    const prdPath = docsCtx
-      ? docsCtx.resolveDocPath('PRD.md')
-      : path.join(project.projectPath, 'PRD.md');
-
-    const basePrompt =
-      `Stories/Requisitos: ${storiesPath}\n` +
-      `Gere o PRD Completo em: ${prdPath}\n\n` +
-      `Leia as user stories e requisitos aprovados e gere o PRD.md com resumo executivo, ` +
-      `personas, user stories, requisitos, metricas de sucesso, escopo negativo e riscos. ` +
-      `Considere o design lock aprovado nas fases anteriores.`;
-    const lockBlock = this.buildDesignLockPathsBlock(project);
-    const prompt = lockBlock ? `${lockBlock}\n\n${basePrompt}` : basePrompt;
-
-    let phase7Output = '';
-    const result = await this.spawnAgent(PIPE2_PRD_COMPLETO_ID, prompt, {
-      projectId,
-      phaseNumber: 7,
-      cwd: project.projectPath,
-      abortController: state.abortController,
-      docsDir: docsCtx?.docsDir,
-      onText: (chunk) => {
-        phase7Output += chunk;
-        emitIPC('pipeline:stream', { projectId, phase: 7, type: 'text', content: chunk });
-      },
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 7, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    this.accumulateMetrics(state, 7, result);
-    const output = phase7Output || result.output;
-    if (output) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber: 7 }, 'assistant', output);
-    }
-    if (prdPath) {
-      this.updateProjectColumns(projectId, { prdPath });
-    }
-    if (fs.existsSync(prdPath)) {
-      emitIPC('pipeline:document-updated', {
-        projectId,
-        path: prdPath,
-        content: fs.readFileSync(prdPath, 'utf-8'),
-      });
-    }
-
-    emitIPC('pipeline:stream', { projectId, phase: 7, type: 'done' });
-    await this.advanceToNextPhase(projectId, state);
+    // Sprint 8A.4: body moved to handlers/development-v2.ts. Thin late-bound delegator.
+    await runDevV2Phase7PrdCompletoModule(this.buildPipelineEngineContext(), projectId, project, state);
   }
 
   /**
@@ -7668,236 +3215,11 @@ export class PipelineEngine {
     project: NonNullable<ReturnType<typeof getHarnessProject>>,
     state: PhaseState,
   ): Promise<void> {
-    const docsCtx = getPipelineDocsContext(project.projectPath, project.pipelineDocsId ?? null);
-    const prdPath = docsCtx
-      ? docsCtx.resolveDocPath('PRD.md')
-      : path.join(project.projectPath, 'PRD.md');
-    const storiesPath = docsCtx
-      ? docsCtx.resolveDocPath('stories-requisitos.md')
-      : path.join(project.projectPath, 'stories-requisitos.md');
-    const specPath = project.specPath
-      || (docsCtx ? docsCtx.resolveDocPath('SPEC.md') : path.join(project.projectPath, 'SPEC.md'));
-    const validationReportPath = docsCtx
-      ? docsCtx.resolveDocPath('spec-validation.md')
-      : path.join(project.projectPath, '.spec-validation-report.md');
-
-    const phaseName = getPhaseName(12, project) ?? 'Spec Generation';
-
-    // Bloco de paths do design lock — prefixa builder E validator (SPEC-007 5.3,
-    // Correcao #1). Computado UMA vez. Sem ele, o validator do loop nao valida a
-    // SPEC contra o contrato de design (criterio de aceite #3).
-    const lockBlock = this.buildDesignLockPathsBlock(project);
-    const withLock = (p: string): string => (lockBlock ? `${lockBlock}\n\n${p}` : p);
-
-    logger.info({ projectId, prdPath, storiesPath, specPath }, '[dev-v2] Phase 12: Spec Generation starting');
-
-    savePipelinePhaseMetrics({
-      projectId,
-      phaseNumber: 12,
-      phaseName,
-      agentId: PIPE2_SPEC_BUILDER_ID,
-      status: 'running',
-      startedAt: new Date().toISOString(),
-    });
-
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: 12,
-      phaseName,
-      status: 'running',
-      awaitingUser: false,
-    });
-
-    const MAX_ROUNDS = 3;
-    let passed = false;
-    let lastError: string | undefined;
-
-    try {
-      for (let round = 1; round <= MAX_ROUNDS; round++) {
-        if (state.abortController.signal.aborted) break;
-
-        emitIPC('pipeline:phase-changed', {
-          projectId,
-          phase: 12,
-          phaseName,
-          status: 'spec-builder-running',
-          awaitingUser: false,
-          metadata: { round, maxRounds: MAX_ROUNDS },
-        });
-
-        // --- Spec Builder ---
-        let builderPrompt: string;
-        if (round === 1) {
-          builderPrompt =
-            `Gere a SPEC.md completa a partir do PRD.md, stories-requisitos.md e do design lock.\n\n` +
-            `PRD: ${prdPath}\n` +
-            `User Stories: ${storiesPath}\n` +
-            `Salve em: ${specPath}\n\n` +
-            `Inclua rotas, telas, componentes, tokens de design e o path do artifact HTML do ` +
-            `design lock. A SPEC deve ser implementavel pelo Coder.`;
-        } else {
-          const validationContent = fs.existsSync(validationReportPath)
-            ? fs.readFileSync(validationReportPath, 'utf-8')
-            : '';
-          builderPrompt =
-            `Corrija a SPEC.md com base no relatorio de validacao abaixo. Corrija apenas os ` +
-            `itens [MISS] e [CONFLICT] reportados.\n\n` +
-            `Salve o resultado corrigido em: ${specPath}\n\n` +
-            `SPEC atual: ${specPath}\n` +
-            `PRD: ${prdPath}\n` +
-            `User Stories: ${storiesPath}\n` +
-            `Relatorio de validacao:\n${validationContent}`;
-        }
-
-        let builderOutput = '';
-        const builderResult = await this.spawnAgent(PIPE2_SPEC_BUILDER_ID, withLock(builderPrompt), {
-          projectId,
-          phaseNumber: 12,
-          cwd: project.projectPath,
-          abortController: state.abortController,
-          docsDir: docsCtx?.docsDir,
-          onText: (chunk) => {
-            builderOutput += chunk;
-            emitIPC('pipeline:stream', {
-              projectId, phase: 12, type: 'text', content: chunk, metadata: { agent: 'pipe2-spec-builder', round },
-            });
-          },
-          onToolUse: (toolName) => {
-            emitIPC('pipeline:stream', { projectId, phase: 12, type: 'tool_call', tool: toolName });
-          },
-        });
-
-        if (builderOutput) {
-          persistMessage({ kind: 'pipeline', projectId, phaseNumber: 12 }, 'assistant', builderOutput);
-        }
-
-        this.accumulateMetrics(state, 12, builderResult);
-
-        if (fs.existsSync(specPath)) {
-          emitIPC('pipeline:document-updated', {
-            projectId,
-            path: specPath,
-            content: fs.readFileSync(specPath, 'utf-8'),
-          });
-        }
-
-        if (state.abortController.signal.aborted) break;
-
-        // --- Spec Validator (DEDICADO: PIPE2_SPEC_VALIDATOR_ID) ---
-        emitIPC('pipeline:phase-changed', {
-          projectId,
-          phase: 12,
-          phaseName,
-          status: 'spec-validator-running',
-          awaitingUser: false,
-          metadata: { round, maxRounds: MAX_ROUNDS },
-        });
-
-        const validatorPrompt =
-          `Valide a SPEC.md contra o PRD.md, stories-requisitos.md e o contrato de design ` +
-          `(design lock) acima.\n\n` +
-          `SPEC: ${specPath}\n` +
-          `PRD: ${prdPath}\n` +
-          `User Stories: ${storiesPath}\n\n` +
-          `Salve o relatorio de validacao em: ${validationReportPath}`;
-
-        let validatorOutput = '';
-        const validatorResult = await this.spawnAgent(PIPE2_SPEC_VALIDATOR_ID, withLock(validatorPrompt), {
-          projectId,
-          phaseNumber: 12,
-          cwd: project.projectPath,
-          abortController: state.abortController,
-          docsDir: docsCtx?.docsDir,
-          onText: (chunk) => {
-            validatorOutput += chunk;
-            emitIPC('pipeline:stream', {
-              projectId, phase: 12, type: 'text', content: chunk, metadata: { agent: 'pipe2-spec-validator', round },
-            });
-          },
-          onToolUse: (toolName) => {
-            emitIPC('pipeline:stream', { projectId, phase: 12, type: 'tool_call', tool: toolName });
-          },
-        });
-
-        if (validatorOutput) {
-          persistMessage({ kind: 'pipeline', projectId, phaseNumber: 12 }, 'assistant', validatorOutput);
-        }
-
-        this.accumulateMetrics(state, 121, validatorResult);
-
-        // Check validation result
-        const validationReport = fs.existsSync(validationReportPath)
-          ? fs.readFileSync(validationReportPath, 'utf-8')
-          : '';
-
-        if (validationReport.includes('## Status: PASS')) {
-          passed = true;
-          logger.info({ projectId, round }, '[dev-v2] Phase 12: Spec validation PASSED');
-          break;
-        }
-
-        logger.info({ projectId, round }, '[dev-v2] Phase 12: Spec validation FAILED — continuing');
-      }
-    } catch (err) {
-      if ((err as Error).name === 'AbortError' || state.abortController.signal.aborted) {
-        logger.info({ projectId }, '[dev-v2] Phase 12 aborted');
-        return;
-      }
-      lastError = (err as Error).message;
-      logger.error({ err, projectId }, '[dev-v2] Phase 12 error');
-    }
-
-    if (lastError) {
-      logger.error({ projectId, error: lastError }, '[dev-v2] Phase 12 failed — pausing pipeline');
-      this.flushAccumulatedMetrics(projectId, 12, PIPE2_SPEC_BUILDER_ID, state, 'failed', project);
-      this.flushAccumulatedMetrics(projectId, 121, PIPE2_SPEC_VALIDATOR_ID, state, 'failed', project);
-      setProjectStatus(projectId, 'paused');
-      state.status = 'paused';
-      emitIPC('pipeline:error', { projectId, phase: 12, error: lastError });
-      emitIPC('pipeline:phase-changed', {
-        projectId,
-        phase: 12,
-        phaseName,
-        status: 'failed',
-        awaitingUser: true,
-      });
-      return;
-    }
-
-    // Persist specPath in DB now that the builder has written it.
-    updateHarnessProject(projectId, { specPath });
-
-    emitIPC('pipeline:stream', { projectId, phase: 12, type: 'done' });
-
-    // After the auto loop, enter conversational review (MESMA fase 12) with the
-    // dedicated validator. Metrics for builder (12) and validator (121) stay in
-    // the accumulator and are flushed on approval by finalizeDevV2ConversationPhase.
-    logger.info({ projectId, passed }, '[dev-v2] Phase 12 auto loop complete — entering spec review conversation');
-
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase: 12,
-      phaseName,
-      status: 'awaiting-spec-review',
-      awaitingUser: true,
-      metadata: { passed },
-    });
-
-    // Auto-trigger the validator greeting so it presents its analysis.
-    const greetingProject = getHarnessProject(projectId);
-    const greetingMsg =
-      `Projeto "${greetingProject?.name ?? projectId}". ` +
-      `O loop de geracao automatica foi concluido${passed ? ' e a SPEC passou na validacao automatica' : ' (com alertas de validacao)'}. ` +
-      `Apresente um resumo da SPEC.md gerada, destaque pontos fortes e eventuais ressalvas do ` +
-      `relatorio de validacao (especialmente [MISS] e [CONFLICT]), aponte riscos de implementar ` +
-      `sem ajuste e pergunte ao usuario se deseja ajustes antes de avancar para o enriquecimento.`;
-
-    try {
-      await this.handleDevV2Phase12SpecReview(projectId, greetingMsg, state);
-    } catch (greetErr) {
-      logger.error({ err: greetErr, projectId }, '[dev-v2] Phase 12: failed to start spec review conversation');
-      // Non-fatal: the conversational state is already emitted; user can still type.
-    }
+    // Sprint 8A.4: body moved to handlers/development-v2.ts. STAYS a class method
+    // (dev-v2-phase12-gate + lifecycle characterization spy this directly on the
+    // instance). Thin late-bound delegator; the moved body reaches
+    // handleDevV2Phase12SpecReview / flushAccumulatedMetrics back through ctx.
+    await runDevV2Phase12SpecGenerationModule(this.buildPipelineEngineContext(), projectId, project, state);
   }
 
   /**
@@ -7910,89 +3232,10 @@ export class PipelineEngine {
     message: string,
     state: PhaseState,
   ): Promise<void> {
-    const project = getHarnessProject(projectId);
-    if (!project) throw new Error(`Project not found: ${projectId}`);
-
-    const sessionKey = 'phase12-validator';
-    let sessionEntry = state.continueSessions.get(sessionKey);
-    if (!sessionEntry) {
-      sessionEntry = { alive: false };
-      state.continueSessions.set(sessionKey, sessionEntry);
-    }
-
-    const docsCtx = getPipelineDocsContext(project.projectPath, project.pipelineDocsId ?? null);
-    const specPath = project.specPath
-      || (docsCtx ? docsCtx.resolveDocPath('SPEC.md') : path.join(project.projectPath, 'SPEC.md'));
-    const prdPath = docsCtx
-      ? docsCtx.resolveDocPath('PRD.md')
-      : path.join(project.projectPath, 'PRD.md');
-    const storiesPath = docsCtx
-      ? docsCtx.resolveDocPath('stories-requisitos.md')
-      : path.join(project.projectPath, 'stories-requisitos.md');
-    const validationReportPath = docsCtx
-      ? docsCtx.resolveDocPath('spec-validation.md')
-      : path.join(project.projectPath, '.spec-validation-report.md');
-
-    const isFirstTurn = !sessionEntry.alive;
-
-    const previousSpecContent = fs.existsSync(specPath)
-      ? fs.readFileSync(specPath, 'utf-8')
-      : '';
-
-    let prompt: string;
-    if (isFirstTurn) {
-      const lockBlock = this.buildDesignLockPathsBlock(project);
-      prompt =
-        (lockBlock ? `${lockBlock}\n\n` : '') +
-        `## SPEC.md\nCaminho: ${specPath}\n\n` +
-        `## PRD de referencia\nCaminho: ${prdPath}\n\n` +
-        (fs.existsSync(storiesPath) ? `## User Stories de referencia\nCaminho: ${storiesPath}\n\n` : '') +
-        (fs.existsSync(validationReportPath) ? `## Relatorio de validacao automatica\nCaminho: ${validationReportPath}\n\n` : '') +
-        `## Instrucao importante\n` +
-        `Voce e o Spec Validator. Leia os arquivos acima (incluindo o contrato de design), ` +
-        `apresente um resumo da SPEC.md e aponte pontos fortes e ressalvas do relatorio de validacao. ` +
-        `Se o usuario pedir ajustes, edite ${specPath} diretamente usando Edit. ` +
-        `Quando o usuario estiver satisfeito ele clicara em Aprovar para avancar.\n\n` +
-        `## Mensagem do usuario\n${message}`;
-    } else {
-      // Follow-up turns: just the user message (agent has full context from session)
-      prompt = message;
-    }
-
-    const acc = { text: '', completed: false };
-    const result = await this.spawnAgent(PIPE2_SPEC_VALIDATOR_ID, prompt, {
-      projectId,
-      phaseNumber: 12,
-      cwd: project.projectPath,
-      abortController: state.abortController,
-      continueSession: sessionEntry.alive,
-      docsDir: docsCtx?.docsDir,
-      onText: this.makeConversationOnText(projectId, 12, acc),
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 12, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    sessionEntry.alive = true;
-    this.accumulateMetrics(state, 121, result);
-
-    if (fs.existsSync(specPath)) {
-      const currentSpecContent = fs.readFileSync(specPath, 'utf-8');
-      if (currentSpecContent !== previousSpecContent) {
-        emitIPC('pipeline:document-updated', {
-          projectId,
-          path: specPath,
-          content: currentSpecContent,
-        });
-      }
-    }
-
-    const cleaned = acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-    if (cleaned) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber: 12 }, 'assistant', cleaned);
-    }
-
-    emitIPC('pipeline:stream', { projectId, phase: 12, type: 'done' });
+    // Sprint 8A.4: body moved to handlers/development-v2.ts. STAYS a class method
+    // (dev-v2-phase12-gate spies engine.handleDevV2Phase12SpecReview). Thin
+    // late-bound delegator.
+    await handleDevV2Phase12SpecReviewModule(this.buildPipelineEngineContext(), projectId, message, state);
   }
 
   /**
@@ -8009,116 +3252,19 @@ export class PipelineEngine {
     project: NonNullable<ReturnType<typeof getHarnessProject>>,
     state: PhaseState,
   ): Promise<void> {
-    let screenIds: string[] = [];
-    let componentIds: string[] = [];
-
-    // Try to read the locked design contract to extract IDs for the planner briefing.
-    const contractPath = project.config?.openDesign?.contractPath;
-    if (contractPath) {
-      try {
-        const { isValidDesignContract } = await import('../../../src/types/open-design');
-        const contractRaw = fs.readFileSync(contractPath, 'utf-8');
-        const contractParsed = JSON.parse(contractRaw) as unknown;
-        if (isValidDesignContract(contractParsed)) {
-          screenIds = contractParsed.screens.map((s) => s.id);
-          componentIds = contractParsed.components.map((c) => c.id);
-        } else {
-          logger.warn({ projectId, contractPath }, 'runDevV2Phase14Planner: design contract failed validation, proceeding without IDs');
-        }
-      } catch (err) {
-        logger.warn({ projectId, contractPath, err }, 'runDevV2Phase14Planner: could not read design contract, proceeding without IDs');
-      }
-    } else {
-      logger.info({ projectId }, 'runDevV2Phase14Planner: no contractPath in openDesign config, proceeding without IDs');
-    }
-
-    const ctx: DevV2BriefingCtx = { screenIds, componentIds };
-    const plannerBriefing = getDevV2Briefing('harness-planner', ctx);
-
-    // Delegate to the shared planner runner with the briefing.
-    await this.runPhase11WithBriefing(projectId, state, plannerBriefing);
+    // Sprint 8A.4: body moved to handlers/development-v2.ts. Thin late-bound delegator.
+    await runDevV2Phase14PlannerModule(this.buildPipelineEngineContext(), projectId, project, state);
   }
 
-  /**
-   * Handles conversation messages for development-v2 phases.
-   * Phase 5 (Open Design Studio) is handled by the dedicated Studio UI.
-   */
-  private async handleDevV2Message(
-    projectId: string,
-    message: string,
-    state: PhaseState,
-    phase: number | null,
-    project: NonNullable<ReturnType<typeof getHarnessProject>>,
-  ): Promise<void> {
-    if (phase === null) {
-      logger.warn({ projectId }, 'handleDevV2Message: phase is null');
-      return;
-    }
-
-    if (phase === 5) {
-      // Fase 5 (Open Design Studio) NAO eh conversacional. O fluxo correto
-      // entra pelo `Phase4Container` -> `SessionConfigView` -> `BootstrappingView` ->
-      // `StudioView` no renderer, com IPCs `open-design:*`. Para travar o design
-      // e avancar, a UI chama `pipeline.approve(projectId, { action: 'lock-and-continue' })`
-      // (Sprint 4) — nao manda mensagem pelo chat. Se uma mensagem chegou aqui,
-      // eh sinal de UI antiga / sessao residual: ignora silenciosamente sem
-      // persistir placeholder.
-      logger.warn(
-        { projectId, phase },
-        '[development-v2] phase 5 nao aceita chat — use a UI do Studio (botao Travar Design e Continuar)',
-      );
-      emitIPC('pipeline:stream', { projectId, phase, type: 'done' });
-      return;
-    }
-
-    // Phases that receive a dev-v2 briefing in the user message.
-    // Phase 15 (Sprint Validator) is added here per Sprint 6 task 6.5.
-    const briefingPhases = new Set([1, 2, 3, 8, 9, 11, 15]);
-    const agentId = getPhaseAgentId(phase, project);
-    const briefing = (briefingPhases.has(phase) && agentId) ? getDevV2Briefing(agentId) : null;
-
-    // Sprint 4 (SPEC L884-895, L897-899): fases 7-12 do dev-v2 recebem o
-    // bloco de paths explicitos do design lock injetado no user message do
-    // PRIMEIRO turno conversacional (handler interno ja gerencia o
-    // continueSession). Aplicado aqui em 8/9/10/11 (conversation); fases 7 e
-    // 12 (auto) injetam no prompt direto dos handlers.
-    const lockPathsBlock = this.buildDesignLockPathsBlock(project);
-    const techPhasesWithLock = new Set([8, 9, 10, 11]);
-    const sessionKeyForPhase = `phase${phase}`;
-    const sessionEntryForPhase = state.continueSessions.get(sessionKeyForPhase);
-    const isFirstTurnForPhase = !sessionEntryForPhase?.alive;
-    const lockPrefix = (lockPathsBlock && techPhasesWithLock.has(phase) && isFirstTurnForPhase)
-      ? `${lockPathsBlock}\n\n`
-      : '';
-
-    if (phase === 1) {
-      await this.handlePhase1MessageDevV2(projectId, message, state, briefing);
-    } else if (phase === 3) {
-      await this.handlePhase3MessageDevV2(projectId, message, state, briefing);
-    } else if (phase === 8) {
-      const withBriefing = briefing ? `${briefing}\n\n${message}` : message;
-      await this.handleTechPhaseMessage(projectId, `${lockPrefix}${withBriefing}`, state, 8, TECH_DATABASE_ID);
-    } else if (phase === 9) {
-      const withBriefing = briefing ? `${briefing}\n\n${message}` : message;
-      await this.handleTechPhaseMessage(projectId, `${lockPrefix}${withBriefing}`, state, 9, TECH_BACKEND_ID);
-    } else if (phase === 10) {
-      await this.handleTechPhaseMessage(projectId, `${lockPrefix}${message}`, state, 10, PIPE2_TECH_FRONTEND_ID);
-    } else if (phase === 11) {
-      const withBriefing = briefing ? `${briefing}\n\n${message}` : message;
-      await this.handleTechPhaseMessage(projectId, `${lockPrefix}${withBriefing}`, state, 11, TECH_SECURITY_ID);
-    } else if (phase === 12) {
-      // Phase 12 = Spec Generation review (conversa com pipe2-spec-validator
-      // apos o loop builder->validator). Sem briefing (SPEC-007 5.5).
-      await this.handleDevV2Phase12SpecReview(projectId, message, state);
-    } else if (phase === 13) {
-      await this.handleDevV2Phase13SpecEnricher(projectId, message, state);
-    } else if (phase === 15) {
-      // Phase 15 = Sprint Validator in dev-v2. Pass the touchesUI briefing.
-      await this.handlePhase12Message(projectId, briefing ? `${briefing}\n\n${message}` : message, state, 15);
-    } else {
-      logger.warn({ projectId, phase }, '[development-v2] sendMessage: no handler for this phase');
-    }
-  }
+  // Sprint 4 (SPEC §4.6): `handleDevV2Message` was inlined into the
+  // message-router (DEV_V2_ROUTES + devV2Briefing/devV2LockPrefix/devV2TechInvoke
+  // in ./message-router). The per-phase briefing (briefingPhases [1,2,3,8,9,11,15])
+  // and the design-lock prefix (tech phases 8-11, first turn only) are replicated
+  // there byte-for-byte. Phase 5's refuse-chat is the descriptor's `refuseChat`
+  // flag (sendMessage emits the silent `done`). The per-phase dev-v2 sub-handlers
+  // (handlePhase1MessageDevV2, handlePhase3MessageDevV2, handleDevV2Phase12SpecReview,
+  // handleDevV2Phase13SpecEnricher) remain methods of this class and are invoked
+  // late-bound through `this` by the router (spies preserved, INV-16).
 
   /**
    * Phase 1 of development-v2: Discovery conversation (reuses discovery-agent with optional briefing).
@@ -8129,51 +3275,8 @@ export class PipelineEngine {
     state: PhaseState,
     briefing: string | null,
   ): Promise<void> {
-    const project = getHarnessProject(projectId);
-    if (!project) throw new Error(`Project not found: ${projectId}`);
-
-    const sessionKey = 'phase1-devv2';
-    let sessionEntry = state.continueSessions.get(sessionKey);
-    if (!sessionEntry) {
-      sessionEntry = { alive: false };
-      state.continueSessions.set(sessionKey, sessionEntry);
-    }
-
-    const docsCtx = getPipelineDocsContext(project.projectPath, project.pipelineDocsId ?? null);
-    const notesPath = project.discoveryNotesPath
-      || (docsCtx ? docsCtx.resolveDocPath('discovery.md') : path.join(project.projectPath, 'discovery-notes.md'));
-    const isFirstTurn = !sessionEntry.alive;
-
-    let prompt = isFirstTurn
-      ? `Arquivo de notas do discovery: ${notesPath}\n\nMensagem do usuario: ${message}`
-      : message;
-    if (briefing && isFirstTurn) {
-      prompt = `${briefing}\n\n${prompt}`;
-    }
-
-    const acc = { text: '', completed: false };
-    const result = await this.spawnAgent(DISCOVERY_AGENT_ID, prompt, {
-      projectId,
-      phaseNumber: 1,
-      cwd: project.projectPath,
-      abortController: state.abortController,
-      continueSession: sessionEntry.alive,
-      docsDir: docsCtx?.docsDir,
-      onText: this.makeConversationOnText(projectId, 1, acc),
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 1, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    sessionEntry.alive = true;
-    this.accumulateMetrics(state, 1, result);
-
-    const cleaned = acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-    if (cleaned) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber: 1 }, 'assistant', cleaned);
-    }
-
-    emitIPC('pipeline:stream', { projectId, phase: 1, type: 'done' });
+    // Sprint 8A.4: body moved to handlers/development-v2.ts. Thin late-bound delegator.
+    await handlePhase1MessageDevV2Module(this.buildPipelineEngineContext(), projectId, message, state, briefing);
   }
 
   /**
@@ -8185,52 +3288,8 @@ export class PipelineEngine {
     state: PhaseState,
     briefing: string | null,
   ): Promise<void> {
-    const project = getHarnessProject(projectId);
-    if (!project) throw new Error(`Project not found: ${projectId}`);
-
-    const sessionKey = 'phase3-devv2';
-    let sessionEntry = state.continueSessions.get(sessionKey);
-    if (!sessionEntry) {
-      sessionEntry = { alive: false };
-      state.continueSessions.set(sessionKey, sessionEntry);
-    }
-
-    const docsCtx = getPipelineDocsContext(project.projectPath, project.pipelineDocsId ?? null);
-    const storiesPath = docsCtx
-      ? docsCtx.resolveDocPath('stories-requisitos.md')
-      : path.join(project.projectPath, 'stories-requisitos.md');
-    const isFirstTurn = !sessionEntry.alive;
-
-    let prompt = isFirstTurn
-      ? `User stories e requisitos: ${storiesPath}\n\nMensagem do usuario: ${message}`
-      : message;
-    if (briefing && isFirstTurn) {
-      prompt = `${briefing}\n\n${prompt}`;
-    }
-
-    const acc = { text: '', completed: false };
-    const result = await this.spawnAgent(PRD_VALIDATOR_ID, prompt, {
-      projectId,
-      phaseNumber: 3,
-      cwd: project.projectPath,
-      abortController: state.abortController,
-      continueSession: sessionEntry.alive,
-      docsDir: docsCtx?.docsDir,
-      onText: this.makeConversationOnText(projectId, 3, acc),
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 3, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    sessionEntry.alive = true;
-    this.accumulateMetrics(state, 3, result);
-
-    const cleaned = acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-    if (cleaned) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber: 3 }, 'assistant', cleaned);
-    }
-
-    emitIPC('pipeline:stream', { projectId, phase: 3, type: 'done' });
+    // Sprint 8A.4: body moved to handlers/development-v2.ts. Thin late-bound delegator.
+    await handlePhase3MessageDevV2Module(this.buildPipelineEngineContext(), projectId, message, state, briefing);
   }
 
   /**
@@ -8241,48 +3300,8 @@ export class PipelineEngine {
     message: string,
     state: PhaseState,
   ): Promise<void> {
-    const project = getHarnessProject(projectId);
-    if (!project) throw new Error(`Project not found: ${projectId}`);
-
-    const sessionKey = 'phase13-devv2';
-    let sessionEntry = state.continueSessions.get(sessionKey);
-    if (!sessionEntry) {
-      sessionEntry = { alive: false };
-      state.continueSessions.set(sessionKey, sessionEntry);
-    }
-
-    const docsCtx = getPipelineDocsContext(project.projectPath, project.pipelineDocsId ?? null);
-    const specPath = project.specPath
-      || (docsCtx ? docsCtx.resolveDocPath('SPEC.md') : path.join(project.projectPath, 'SPEC.md'));
-    const isFirstTurn = !sessionEntry.alive;
-
-    const prompt = isFirstTurn
-      ? `SPEC: ${specPath}\n\nMensagem do usuario: ${message}`
-      : message;
-
-    const acc = { text: '', completed: false };
-    const result = await this.spawnAgent(PIPE2_SPEC_ENRICHER_ID, prompt, {
-      projectId,
-      phaseNumber: 13,
-      cwd: project.projectPath,
-      abortController: state.abortController,
-      continueSession: sessionEntry.alive,
-      docsDir: docsCtx?.docsDir,
-      onText: this.makeConversationOnText(projectId, 13, acc),
-      onToolUse: (toolName) => {
-        emitIPC('pipeline:stream', { projectId, phase: 13, type: 'tool_call', tool: toolName });
-      },
-    });
-
-    sessionEntry.alive = true;
-    this.accumulateMetrics(state, 13, result);
-
-    const cleaned = acc.text.replace(this.PHASE_COMPLETE_MARKER, '').trim();
-    if (cleaned) {
-      persistMessage({ kind: 'pipeline', projectId, phaseNumber: 13 }, 'assistant', cleaned);
-    }
-
-    emitIPC('pipeline:stream', { projectId, phase: 13, type: 'done' });
+    // Sprint 8A.4: body moved to handlers/development-v2.ts. Thin late-bound delegator.
+    await handleDevV2Phase13SpecEnricherModule(this.buildPipelineEngineContext(), projectId, message, state);
   }
 
   /**
@@ -8294,52 +3313,7 @@ export class PipelineEngine {
     state: PhaseState,
     project: NonNullable<ReturnType<typeof getHarnessProject>>,
   ): Promise<void> {
-    const phaseName = getPhaseName(phase, project) ?? `Phase ${phase}`;
-    // Gate humano "Iniciar Desenvolvimento" antes do loop Coder: resolve a fase
-    // do Sprint Validator DINAMICAMENTE (nao hardcodar numero). A renumeracao
-    // +1 (insercao do Design Plan na fase 4) moveu o Sprint Validator de 14->15;
-    // hardcodar `phase === 14` apontava para o Planner (auto) e pulava o gate.
-    // Mesmo helper/padrao usado em confirmStartDevelopment.
-    const sprintValidatorPhase = getPhaseNumberForAgent(project, 'sprint-validator');
-    const isSprintValidatorPhase =
-      sprintValidatorPhase !== undefined && phase === sprintValidatorPhase;
-
-    // Salva metrica acumulada da fase conversation no DB. Sem isso, as fases
-    // conversacionais do dev-v2 (1, 3, 5, 8, 9, 10, 11, 13, 15) nunca apareciam
-    // como `completed` na tabela `pipeline_phase_metrics`, e o UI mostrava as
-    // fases sem historico (cinza pendente) ao reabrir o projeto. Equivalente ao
-    // que `finalizeConversationPhase` faz para os outros pipelines.
-    const agentId = getPhaseAgentId(phase, project) ?? 'unknown';
-    this.flushAccumulatedMetrics(projectId, phase, agentId, state, 'completed', project);
-
-    // Fase 12 (Spec Generation) acumula metricas do validator sob a sub-linha
-    // 121 (analogo ao 91 da fase 9 em finalizeConversationPhase). Sem este flush
-    // adicional as metricas do pipe2-spec-validator seriam perdidas (SPEC-007 5.6).
-    if (phase === 12) {
-      this.flushAccumulatedMetrics(projectId, 121, PIPE2_SPEC_VALIDATOR_ID, state, 'completed', project);
-    }
-
-    logger.info({ projectId, phase }, '[dev-v2] Conversation phase finalized by user approval');
-
-    if (isSprintValidatorPhase) {
-      emitIPC('pipeline:phase-changed', {
-        projectId,
-        phase,
-        phaseName,
-        status: 'awaiting-dev-confirmation',
-        awaitingUser: true,
-      });
-      return;
-    }
-
-    emitIPC('pipeline:phase-changed', {
-      projectId,
-      phase,
-      phaseName,
-      status: 'completed',
-      awaitingUser: false,
-    });
-
-    await this.advanceToNextPhase(projectId, state);
+    // Sprint 8A.4: body moved to handlers/development-v2.ts. Thin late-bound delegator.
+    await finalizeDevV2ConversationPhaseModule(this.buildPipelineEngineContext(), projectId, phase, state, project);
   }
 }

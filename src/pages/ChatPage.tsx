@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
-import { Send, Square, User, Wrench, Loader2, AlertTriangle, CheckCircle2, Copy, Check, CheckCircle, Paperclip, AudioLines, Cpu } from 'lucide-react';
+import { Send, Square, User, Wrench, Loader2, AlertTriangle, CheckCircle2, Copy, Check, CheckCircle, Paperclip, AudioLines, Cpu, Clock, ShieldAlert, ShieldOff, FolderGit2, Megaphone, MegaphoneOff } from 'lucide-react';
 import { formatModelLabel } from '@/utils/model-display';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -10,6 +10,20 @@ import { TokenCounter } from '@/components/chat/TokenCounter';
 import { AskQuestionDialog } from '@/components/chat/AskQuestionDialog';
 import { AskQuestionInline } from '@/components/chat/AskQuestionInline';
 import { AgentThinking } from '@/components/chat/AgentThinking';
+import { ActivityPanel } from '@/components/chat/ActivityPanel';
+import { BackgroundPipeIndicator } from '@/components/chat/BackgroundPipeIndicator';
+// SPEC-010 (S16): cockpit do Dynamic Workflow Pipe no chat - chip de background
+// (irmao do BackgroundPipeIndicator) + strip no topo da conversa chat-bound (4.3).
+import { BackgroundWorkflowIndicator } from '@/components/dynamic-workflow/BackgroundWorkflowIndicator';
+import { WorkflowChatStrip } from '@/components/dynamic-workflow/WorkflowChatStrip';
+import { useDynamicWorkflowStore } from '@/stores/dynamic-workflow-store';
+// (A2) repo mode com CodeGraph: montagem do seletor/badge/consent (SPEC
+// spec-chat-repo-codegraph.md, secao 12; componentes criados na A1).
+import { RepoGraphBadge } from '@/components/chat/RepoGraphBadge';
+import { RepoSelectorControl } from '@/components/chat/RepoSelectorControl';
+import { RepoGraphConsentDialog } from '@/components/chat/RepoGraphConsentDialog';
+import { useRepoGraphStore } from '@/stores/repo-graph-store';
+import { useStreamTimer } from '@/components/chat/useStreamTimer';
 import ArtifactRenderer from '@/components/chat/ArtifactRenderer';
 import { VoiceRecorder, type VoiceRecorderHandle } from '@/components/chat/VoiceRecorder';
 import { VoiceConversationPanel } from '@/components/chat/VoiceConversationPanel';
@@ -18,6 +32,10 @@ import { SlashCommandPicker, type SlashCommand } from '@/components/chat/SlashCo
 import type { AskQuestionRequest, AskQuestionResponse, ChatAttachment } from '@/types';
 
 const SLASH_COMMANDS: SlashCommand[] = [];
+const ONBOARDING_AUTOSTART_MESSAGE = 'Ola! Vamos comecar.';
+const ONBOARDING_AUTOSTART_CLAIM_MS = 30_000;
+let onboardingAutostartClaimed = false;
+let onboardingAutostartClaimedAt = 0;
 
 export function ChatPage() {
   const {
@@ -36,12 +54,16 @@ export function ChatPage() {
     pendingAskQuestion,
     setPendingAskQuestion,
     isCompacting,
+    compactionSource,
+    compactionModelLabel,
     isDreaming,
+    streamTurnStartedAt,
   } = useChatStore();
 
   const { onboardingCompleted } = useAuthStore();
   const {
     pendingChatMessage, pendingChatAgent, clearPendingChat,
+    pendingChatAwaitRepoReady, pendingChatTargetSessionId,
   } = useAppStore();
 
   const currentSession = sessions.find((s) => s.id === currentSessionId)
@@ -59,12 +81,110 @@ export function ChatPage() {
     setDraft(sessionKey, text);
   }, [sessionKey, setDraft]);
   const [error, setError] = useState<string | null>(null);
-  const [onboardingSent, setOnboardingSent] = useState(false);
   const wasOnboardingCompletedRef = useRef(onboardingCompleted);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [voicePanelOpen, setVoicePanelOpen] = useState(false);
+
+  // ---- (A2) Repo mode com CodeGraph: seletor/badge/consent (secao 12) ----
+  const [repoControlsOpen, setRepoControlsOpen] = useState(false);
+  const repoGraphSessionState = useRepoGraphStore((s) => s.sessionState);
+  const repoGraphBadge = useRepoGraphStore((s) => s.badgeState());
+  // % do build (12.1: building animada com % quando disponivel, A4)
+  const repoGraphBuildPercent = useRepoGraphStore((s) => s.buildPercent());
+  const repoGraphConsentOpen = useRepoGraphStore((s) => s.consentOpen);
+  const setRepoGraphConsentOpen = useRepoGraphStore((s) => s.setConsentOpen);
+  const repoGraphRepo = repoGraphSessionState?.repository ?? null;
+
+  // Listener repo-graph:on-status (broadcast de build/status) com cleanup +
+  // hidratacao inicial da lista de repositorios.
+  useEffect(() => {
+    const cleanup = useRepoGraphStore.getState().init();
+    void useRepoGraphStore.getState().loadRepositories();
+    return cleanup;
+  }, []);
+
+  // SPEC-010 13.3.3 / DEFECT-6 ITEM 3: monta o listener do broadcast
+  // `dynamic-workflow:stream` num ancestral SEMPRE-montado (o ChatPage, raiz do
+  // chat), nao dentro dos chips (que podem estar desmontados). Sem isto, o cockpit
+  // do chat (BackgroundWorkflowIndicator + WorkflowChatStrip) le o store mas nunca
+  // recebe updates ao vivo. Mesmo padrao do repo-graph init acima: monta uma vez,
+  // retorna o cleanup (idempotente; o cleanup do onEvent destaca o listener no
+  // unmount/StrictMode-remount, sem duplicar). Hidrata a lista de runs uma vez.
+  useEffect(() => {
+    const cleanup = useDynamicWorkflowStore.getState().init();
+    void useDynamicWorkflowStore.getState().loadRuns();
+    return cleanup;
+  }, []);
+
+  // Troca de sessao: re-fetch do get-session-state (attach + staleness + run).
+  useEffect(() => {
+    if (currentSessionId) {
+      void useRepoGraphStore.getState().loadSessionState(currentSessionId);
+    }
+  }, [currentSessionId]);
+
+  // 12.3: ao ativar repo sem graph (e sem supressao de aviso), abre o dialog
+  // de consentimento. Cada acao do dialog muda estado que impede reabertura.
+  useEffect(() => {
+    // Gate por sessao: so age quando o sessionState resolvido pertence a sessao
+    // corrente (fecha a corrida do loadSessionState async ao trocar de conversa).
+    if (
+      repoGraphSessionState?.sessionId === currentSessionId &&
+      repoGraphRepo &&
+      repoGraphRepo.status === 'absent' &&
+      !repoGraphRepo.graphPromptSuppressedGlobal &&
+      !(repoGraphSessionState?.attach?.graphPromptSuppressed ?? false) &&
+      !repoGraphConsentOpen
+    ) {
+      setRepoGraphConsentOpen(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [repoGraphRepo?.id, repoGraphRepo?.status]);
+
+  // Badge clicavel: apagada (graph ausente) abre o consent; amarela (stale)
+  // dispara o update (sync incremental).
+  const handleRepoGraphBadgeClick = useCallback(() => {
+    if (!repoGraphRepo || !currentSessionId) return;
+    if (repoGraphBadge === 'graph-absent') {
+      setRepoGraphConsentOpen(true);
+    } else if (repoGraphBadge === 'stale') {
+      void useRepoGraphStore.getState().update(repoGraphRepo.id, currentSessionId);
+    }
+  }, [repoGraphRepo, currentSessionId, repoGraphBadge, setRepoGraphConsentOpen]);
+
+  const handleRepoGraphConsentCreate = useCallback(() => {
+    setRepoGraphConsentOpen(false);
+    if (repoGraphRepo && currentSessionId) {
+      void useRepoGraphStore.getState().build(repoGraphRepo.id, currentSessionId);
+    }
+  }, [repoGraphRepo, currentSessionId, setRepoGraphConsentOpen]);
+
+  const handleRepoGraphConsentNotNow = useCallback(() => {
+    setRepoGraphConsentOpen(false);
+    if (currentSessionId) {
+      void useRepoGraphStore.getState().setPromptSuppressed(currentSessionId, true);
+    }
+  }, [currentSessionId, setRepoGraphConsentOpen]);
+
+  const handleRepoGraphConsentNeverAsk = useCallback(() => {
+    setRepoGraphConsentOpen(false);
+    if (repoGraphRepo) {
+      void useRepoGraphStore.getState().setGlobalPromptSuppressed(repoGraphRepo.id, true);
+    }
+  }, [repoGraphRepo, setRepoGraphConsentOpen]);
+
+  // Estimativa de tempo do consent: contagem de arquivos do stats_json (best-effort).
+  const repoGraphFileCount = useMemo(() => {
+    if (!repoGraphRepo?.statsJson) return undefined;
+    try {
+      const stats = JSON.parse(repoGraphRepo.statsJson) as { files?: number };
+      return typeof stats.files === 'number' ? stats.files : undefined;
+    } catch {
+      return undefined;
+    }
+  }, [repoGraphRepo?.statsJson]);
 
   // Modelo atual do orquestrador (badge no input). Refetch ao focar a janela
   // para refletir mudancas feitas em Settings sem precisar de evento dedicado.
@@ -87,6 +207,42 @@ export function ChatPage() {
     };
   }, []);
   const orchestratorModelLabel = useMemo(() => formatModelLabel(orchestratorModel), [orchestratorModel]);
+
+  // Bypass total de permissoes: mesmo setting da PermissionsPage (tools:get/set-bypass),
+  // exposto como chip "Ignorar permissoes" no rodape do chat.
+  const [bypass, setBypass] = useState(true);
+  useEffect(() => {
+    let alive = true;
+    window.lionclaw.tools.getBypass().then((v) => { if (alive) setBypass(v); }).catch(() => {});
+    return () => { alive = false; };
+  }, []);
+  const handleToggleBypass = useCallback(async (next: boolean) => {
+    try {
+      const updated = await window.lionclaw.tools.setBypass(next);
+      setBypass(updated);
+    } catch { /* noop: mantem estado atual se IPC falhar */ }
+  }, []);
+
+  // ARM do Telegram: gate anti-spam do tool telegram_notify (setting global
+  // 'telegram:armed'). DESARMADO por padrao (useState(false), nao copiar o
+  // useState(true) do bypass acima): so quando aceso o agente pode te enviar
+  // mensagens proativas. Chip ao lado do bypass/Repo, fora do gate de sessao.
+  const [telegramArmed, setTelegramArmed] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    window.lionclaw.tools.getTelegramArmed().then((v) => { if (alive) setTelegramArmed(v); }).catch(() => {});
+    return () => { alive = false; };
+  }, []);
+  const handleToggleTelegram = useCallback(async (next: boolean) => {
+    try {
+      const updated = await window.lionclaw.tools.setTelegramArmed(next);
+      setTelegramArmed(updated);
+    } catch { /* noop: mantem estado atual se IPC falhar */ }
+  }, []);
+
+  // Relogio decorrido enquanto o agente trabalha (streaming). I4: o inicio do
+  // turno vem do store (streamTurnStartedAt) — sobrevive a navegacao.
+  const streamElapsed = useStreamTimer(isStreaming, streamTurnStartedAt);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const legacyVoiceRecorderRef = useRef<VoiceRecorderHandle | null>(null);
 
@@ -114,16 +270,25 @@ export function ChatPage() {
 
   // Auto-send onboarding message
   useEffect(() => {
-    if (!onboardingCompleted && messages.length === 0 && !onboardingSent && !isStreaming) {
-      setOnboardingSent(true);
-      sendMessage('Ola! Vamos comecar.');
+    const claimIsFresh = onboardingAutostartClaimed
+      && Date.now() - onboardingAutostartClaimedAt < ONBOARDING_AUTOSTART_CLAIM_MS;
+    // Precedencia handoff > greeting: com pendingChatMessage presente o autostart
+    // NAO dispara (o handoff envia primeiro, respeitando seu proprio gate).
+    if (!onboardingCompleted && messages.length === 0 && !claimIsFresh && !isStreaming && !pendingChatMessage) {
+      onboardingAutostartClaimed = true;
+      onboardingAutostartClaimedAt = Date.now();
+      void sendMessage(ONBOARDING_AUTOSTART_MESSAGE).catch(() => {
+        onboardingAutostartClaimed = false;
+        onboardingAutostartClaimedAt = 0;
+      });
     }
-  }, [onboardingCompleted, messages.length, onboardingSent, isStreaming, sendMessage]);
+  }, [onboardingCompleted, messages.length, isStreaming, sendMessage, pendingChatMessage]);
 
-  // Reset onboardingSent flag when re-entering onboarding
+  // Reset autostart guard when re-entering onboarding after a completed profile.
   useEffect(() => {
     if (wasOnboardingCompletedRef.current && !onboardingCompleted) {
-      setOnboardingSent(false);
+      onboardingAutostartClaimed = false;
+      onboardingAutostartClaimedAt = 0;
     }
     wasOnboardingCompletedRef.current = onboardingCompleted;
   }, [onboardingCompleted]);
@@ -134,15 +299,42 @@ export function ChatPage() {
     }
   }, [isReadOnly, voicePanelOpen]);
 
-  // Consume pending chat message set by other pages (e.g. SkillsPage "Criar com Assistente")
+  // Consume pending chat message set by other pages (e.g. SkillsPage "Criar com
+  // Assistente") e pelo handoff pro orquestrador. Estendido para honrar o hint
+  // awaitRepoReady (segura ate o repo da sessao alvo ficar terminal) e a ancora
+  // de sessao targetSessionId (segura ate o usuario voltar pra sessao alvo X).
+  // Nunca trava: error/timeout estao no conjunto terminal (fail-open).
+  // Guarda de envio UNICO: o effect pode re-disparar (StrictMode em dev, ou mudanca
+  // de dep como o status do repo entre valores terminais) com o MESMO pendingChatMessage
+  // ainda truthy antes do clearPendingChat propagar -> sem isso, envia 2x.
+  const handoffSentRef = useRef(false);
   useEffect(() => {
-    if (pendingChatMessage && !isStreaming) {
-      const msg = pendingChatMessage;
-      const agent = pendingChatAgent || undefined;
-      clearPendingChat();
-      sendMessage(msg, agent);
+    if (!pendingChatMessage) {
+      handoffSentRef.current = false; // reset: pronto para o proximo pending
+      return;
     }
-  }, [pendingChatMessage, isStreaming]);
+    if (isStreaming || handoffSentRef.current) return;
+    // Ancora de SESSAO: so envia na sessao alvo X (segura ate o usuario voltar pra ela).
+    if (pendingChatTargetSessionId != null && currentSessionId !== pendingChatTargetSessionId) return;
+    if (pendingChatAwaitRepoReady) {
+      // o status lido tem que ser DA sessao alvo (nao de outra sessao com o mesmo repo).
+      if (repoGraphSessionState?.sessionId !== pendingChatTargetSessionId) return;
+      const repo = repoGraphRepo; // repoGraphSessionState?.repository ?? null
+      // so envia quando o sessionState ja resolveu PARA AQUELE repoId E o status for terminal.
+      const terminal = repo?.id === pendingChatAwaitRepoReady
+        && (repo.status === 'ready' || repo.status === 'stale' || repo.status === 'error');
+      if (!terminal) return; // segura (cobre null/repo-errado/absent/building)
+    }
+    handoffSentRef.current = true; // marca ANTES de enviar -> bloqueia re-disparo duplicado
+    const msg = pendingChatMessage;
+    const agent = pendingChatAgent || undefined;
+    clearPendingChat();
+    sendMessage(msg, agent);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    pendingChatMessage, isStreaming, pendingChatAwaitRepoReady, pendingChatTargetSessionId,
+    currentSessionId, repoGraphSessionState?.sessionId, repoGraphRepo?.id, repoGraphRepo?.status,
+  ]);
 
   // Global paste handler for images (single source: works focused or not, no duplicate with textarea onPaste)
   useEffect(() => {
@@ -312,7 +504,12 @@ export function ChatPage() {
   const isEmpty = messages.length === 0 && !streamingContent;
 
   return (
-    <div className="flex flex-col h-full">
+    <div className="flex h-full">
+      <div className="flex min-w-0 flex-1 flex-col">
+      {/* SPEC-010 (S16): workflow strip no TOPO da conversa quando ela tem um run
+          chat-bound ativo (4.3/13.3.1). Some sozinho sem run ativo. Passa o repo
+          ativo da conversa (repoGraphRepo) como rotulo. */}
+      <WorkflowChatStrip repoLabel={repoGraphRepo?.name ?? null} />
       {/* Onboarding banner */}
       {!onboardingCompleted && (
         <div className="mx-4 mt-2 px-4 py-2.5 bg-amber-500/10 border border-amber-500/30 rounded-lg flex items-center gap-2">
@@ -424,7 +621,7 @@ export function ChatPage() {
             {/* Thinking indicator (no text yet, no tools yet) */}
             {isStreaming && !streamingContent && toolCalls.length === 0 && (
               <div className="py-1 pl-10">
-                <AgentThinking />
+                <AgentThinking elapsed={streamElapsed} />
               </div>
             )}
 
@@ -479,16 +676,7 @@ export function ChatPage() {
 
       {/* Input area */}
       <div className="relative border-t border-zinc-800 px-4 py-3" onDrop={handleDrop} onDragOver={handleDragOver}>
-        {/* Badge do modelo do orquestrador (lateral direita, na borda) */}
-        {orchestratorModelLabel && (
-          <div
-            className="absolute -top-3 right-4 z-10 inline-flex items-center gap-1 rounded-full border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-400"
-            title={`Orquestrador: ${orchestratorModel}`}
-          >
-            <Cpu size={10} className="text-amber-500" />
-            {orchestratorModelLabel}
-          </div>
-        )}
+        {/* Modelo movido para a linha de rodape (abaixo do input) */}
         <div className="max-w-3xl mx-auto">
           {/* Token counter */}
           {(currentUsage || currentContext || isCompacting || isDreaming) && (
@@ -505,6 +693,8 @@ export function ChatPage() {
                 compactionThresholdPercent={currentContext?.compactionThresholdPercent}
                 contextSource={currentContext?.source}
                 isCompacting={isCompacting}
+                compactionSource={compactionSource}
+                compactionModelLabel={compactionModelLabel}
                 isDreaming={isDreaming}
               />
             </div>
@@ -527,6 +717,12 @@ export function ChatPage() {
                   </button>
                 </div>
               ))}
+            </div>
+          )}
+          {/* (A2) Controles do repo mode (12.2), colapsaveis pelo chip do rodape */}
+          {repoControlsOpen && currentSessionId && (
+            <div className="mb-2">
+              <RepoSelectorControl sessionId={currentSessionId} />
             </div>
           )}
           <div className="relative flex gap-2 items-end bg-zinc-900 rounded-xl border border-zinc-800 px-3 py-2 focus-within:border-amber-500/50 transition-colors">
@@ -627,12 +823,113 @@ export function ChatPage() {
               />
             </div>
           </div>
-          <p className="text-[10px] text-zinc-600 text-center mt-1.5">
-            {isStreaming ? 'Voce pode enviar mensagens enquanto o agente trabalha' : 'Enter para enviar, Shift+Enter para nova linha'}
-          </p>
+          <div className="flex items-center justify-between gap-3 mt-1.5 px-0.5">
+            {/* Esquerda: "Ignorar permissoes" linkado ao Bypass total (PermissionsPage)
+                + chip do drive em background (B3): some sozinho sem drive ativo */}
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => handleToggleBypass(!bypass)}
+                title={bypass
+                  ? 'Bypass total LIGADO: acoes destrutivas rodam sem confirmacao. Clique para exigir confirmacao.'
+                  : 'Bypass total DESLIGADO: cada acao destrutiva pede confirmacao. Clique para ignorar permissoes.'}
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors shrink-0 ${
+                  bypass
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-400 hover:bg-amber-500/20'
+                    : 'border-zinc-700 bg-zinc-900 text-zinc-500 hover:text-zinc-300'
+                }`}
+              >
+                {bypass ? <ShieldOff size={10} /> : <ShieldAlert size={10} />}
+                Ignorar permissões
+              </button>
+              <BackgroundPipeIndicator />
+              {/* SPEC-010 (S16): chip de background do workflow chat-bound, ao lado
+                  do indicador de pipe. Some sozinho sem run ativo na conversa. */}
+              <BackgroundWorkflowIndicator />
+              {/* Chip de ARM do Telegram: gate do tool telegram_notify. Setting
+                  global, entao fica FORA do gate de currentSessionId (sempre
+                  alcancavel). Aceso = armado (sky); apagado = desarmado (muted). */}
+              <button
+                type="button"
+                onClick={() => handleToggleTelegram(!telegramArmed)}
+                title={telegramArmed
+                  ? 'Telegram ARMADO: o agente pode te enviar mensagens. Clique para desarmar.'
+                  : 'Telegram DESARMADO: o agente nao envia mensagens. Clique para armar (use ao se afastar do PC).'}
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors shrink-0 ${
+                  telegramArmed
+                    ? 'border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
+                    : 'border-zinc-700 bg-zinc-900 text-zinc-500 hover:text-zinc-300'
+                }`}
+              >
+                {telegramArmed ? <Megaphone size={10} /> : <MegaphoneOff size={10} />}
+                Telegram
+              </button>
+              {/* (A2) Badge CodeGraph (12.1) + chip que abre os controles do repo */}
+              {currentSessionId && (
+                <>
+                  <RepoGraphBadge
+                    state={repoGraphBadge}
+                    buildPercent={repoGraphBuildPercent}
+                    onClick={handleRepoGraphBadgeClick}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setRepoControlsOpen((open) => !open)}
+                    title={
+                      repoGraphRepo
+                        ? `Repositorio ativo: ${repoGraphRepo.canonicalRootPath}`
+                        : 'Vincular um repositorio a esta conversa'
+                    }
+                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors shrink-0 ${
+                      repoGraphRepo
+                        ? 'border-blue-500/40 bg-blue-500/10 text-blue-300 hover:bg-blue-500/20'
+                        : 'border-zinc-700 bg-zinc-900 text-zinc-500 hover:text-zinc-300'
+                    }`}
+                  >
+                    <FolderGit2 size={10} />
+                    {repoGraphRepo ? repoGraphRepo.name : 'Repo'}
+                  </button>
+                </>
+              )}
+            </div>
+
+            {/* Centro: relogio decorrido enquanto trabalha, senao a dica de teclado */}
+            {isStreaming ? (
+              <span className="inline-flex items-center gap-1 text-[10px] font-mono tabular-nums text-amber-400/80">
+                <Clock size={10} className="animate-pulse" />
+                {streamElapsed || '0:00'}
+              </span>
+            ) : (
+              <span className="text-[10px] text-zinc-600">Enter envia, Shift+Enter nova linha</span>
+            )}
+
+            {/* Direita: modelo do orquestrador */}
+            {orchestratorModelLabel ? (
+              <span
+                className="inline-flex items-center gap-1 text-[10px] font-medium text-zinc-400"
+                title={`Orquestrador: ${orchestratorModel}`}
+              >
+                <Cpu size={10} className="text-amber-500" />
+                {orchestratorModelLabel}
+              </span>
+            ) : (
+              <span />
+            )}
+          </div>
         </div>
       </div>
-
+      </div>
+      {/* (A2) Consentimento do build do graph (12.3): so a UI alcanca o writer */}
+      {repoGraphConsentOpen && repoGraphRepo && (
+        <RepoGraphConsentDialog
+          repository={repoGraphRepo}
+          fileCount={repoGraphFileCount}
+          onCreate={handleRepoGraphConsentCreate}
+          onNotNow={handleRepoGraphConsentNotNow}
+          onNeverAsk={handleRepoGraphConsentNeverAsk}
+        />
+      )}
+      <ActivityPanel />
     </div>
   );
 }
@@ -686,6 +983,37 @@ function isLocalFilesystemImageSrc(src: unknown): boolean {
   return /^(?:\/(?:Users|var|private|tmp|Volumes|home|opt|mnt)\/|[A-Za-z]:[\\/])/.test(src);
 }
 
+/**
+ * Resolve o src de uma imagem de markdown para algo que a CSP do app aceita.
+ * Caminho local absoluto e file:// sao servidos via protocolo lionclaw-asset:
+ * (img-src permite lionclaw-asset:, mas bloqueia file:). data:/blob:/http(s)/
+ * lionclaw-asset: passam direto (comportamento atual). Retorna undefined p/ vazio.
+ */
+function resolveChatImageSrc(src: unknown): string | undefined {
+  if (typeof src !== 'string' || !src.trim()) return undefined;
+  if (/^file:\/\//i.test(src)) {
+    try {
+      let p = decodeURIComponent(new URL(src).pathname);
+      if (/^\/[A-Za-z]:\//.test(p)) p = p.slice(1); // Windows: file:///C:/...
+      return `lionclaw-asset://host/local-image/${encodeURIComponent(p)}`;
+    } catch {
+      return undefined;
+    }
+  }
+  if (isLocalFilesystemImageSrc(src)) {
+    return `lionclaw-asset://host/local-image/${encodeURIComponent(src)}`;
+  }
+  if (/^https?:\/\//i.test(src)) {
+    // Remote images (image-gen MCPs like Higgsfield return https URLs) are BLOCKED by the app's
+    // img-src CSP ('self' data: blob: lionclaw-asset:) - they render as a broken image. Proxy
+    // through lionclaw-asset: so the main process fetches the bytes (no CSP) and serves them via
+    // the allowed scheme. (The earlier "http(s) passa direto" assumption was wrong - CSP blocks it.)
+    return `lionclaw-asset://host/remote-image/${encodeURIComponent(src)}`;
+  }
+  // data:/blob:/lionclaw-asset: pass through.
+  return src;
+}
+
 const markdownComponents: Components = {
   code({ className, children, ...props }) {
     const isInline = !className && typeof children === 'string' && !children.includes('\n');
@@ -699,10 +1027,11 @@ const markdownComponents: Components = {
     return <>{children}</>;
   },
   img({ src, alt }) {
-    if (isLocalFilesystemImageSrc(src)) return null;
+    const resolved = resolveChatImageSrc(src);
+    if (!resolved) return null;
     return (
       <img
-        src={typeof src === 'string' ? src : undefined}
+        src={resolved}
         alt={alt ?? ''}
         className="max-w-full rounded-lg border border-zinc-800"
       />

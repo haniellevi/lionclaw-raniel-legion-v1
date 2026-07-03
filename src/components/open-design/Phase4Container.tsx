@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback } from 'react';
-import { Loader2, AlertTriangle, RefreshCw } from 'lucide-react';
+import { Loader2, AlertTriangle, RefreshCw, Play } from 'lucide-react';
 import type {
   BootInstallStatus,
   BootstrapResult,
@@ -10,6 +10,7 @@ import { usePipelineStore } from '@/stores/pipeline-store';
 import { SessionConfigView } from './SessionConfigView';
 import { BootstrappingView } from './BootstrappingView';
 import { StudioView } from './StudioView';
+import { resolvePhase4StartAction } from './phase4-start-gate';
 
 /**
  * `Phase4Container` — Sprint 2 (SPEC L555-562).
@@ -29,7 +30,11 @@ interface Phase4ContainerProps {
   projectId: string;
 }
 
-type BootstrapState = 'idle' | 'running' | 'done' | 'error';
+type BootstrapState =
+  | 'idle'
+  | 'running'
+  | 'done'
+  | 'error';
 
 export function Phase4Container({ projectId }: Phase4ContainerProps) {
   const openProject = usePipelineStore((s) => s.openProject);
@@ -43,6 +48,14 @@ export function Phase4Container({ projectId }: Phase4ContainerProps) {
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [bootstrapEvents, setBootstrapEvents] = useState<OpenDesignBootstrapProgressEvent[]>([]);
   const [phaseReady, setPhaseReady] = useState(false);
+  // (A2-bis) Status de inicio da fase OD pelos predicados canonicos do main.
+  // driveEngaged vem SO daqui, nunca recomputado do drive-store (rev7 P3).
+  // startStatusLoaded resolve a race de boot (TOCTOU): enquanto este canal nao
+  // respondeu, driveEngaged/startPending ainda sao os defaults e o helper NAO
+  // pode decidir 'auto-ensure' (auto-iniciaria sob drive antes do GO = viola A3).
+  const [driveEngaged, setDriveEngaged] = useState(false);
+  const [startPending, setStartPending] = useState(false);
+  const [startStatusLoaded, setStartStatusLoaded] = useState(false);
 
   // Reidrata do DB antes de qualquer bootstrap. Sem isso, uma tela de Studio
   // antiga pode recriar Open Design depois de resetar o projeto para a fase 3.
@@ -101,13 +114,44 @@ export function Phase4Container({ projectId }: Phase4ContainerProps) {
     };
   }, [projectId]);
 
+  // (A2-bis) Status de inicio (driveEngaged/startPending) pelos predicados
+  // canonicos do main. Re-buscavel no onBootstrapProgress: quando o GO do
+  // orquestrador chega main-side, startPending zera e o CTA some / avanca.
+  const refreshStartStatus = useCallback(async () => {
+    try {
+      const status = await window.lionclaw.openDesign.getStartStatus(projectId);
+      setDriveEngaged(status.driveEngaged);
+      setStartPending(status.startPending);
+    } catch {
+      // Falha defensiva: trata como fora de drive (auto-inicio, fluxo humano).
+      setDriveEngaged(false);
+      setStartPending(false);
+    } finally {
+      // Canal respondeu (ou falhou para o default seguro): a partir daqui o helper
+      // pode decidir auto-ensure. Antes disso a decisao fica 'wait' (anti-race).
+      setStartStatusLoaded(true);
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    // Troca de projeto: re-arma a guarda anti-race ate o novo fetch resolver,
+    // senao o helper decidiria com driveEngaged/startPending do projeto anterior.
+    setStartStatusLoaded(false);
+    void refreshStartStatus();
+  }, [refreshStartStatus]);
+
   useEffect(() => {
     const unsubscribe = window.lionclaw.openDesign.onBootstrapProgress((event) => {
       if (event.projectId !== projectId) return;
       setBootstrapEvents((current) => [...current.slice(-80), event]);
+      // (A2-bis) Chegou progresso de bootstrap = o GO foi dado (pelo orquestrador
+      // main-side via design_session_config -> ensureSession, ou pelo clique do
+      // dono no CTA). Re-buscar o status: startPending zera, o CTA some e a tela
+      // avanca para o StudioView sem clique extra.
+      void refreshStartStatus();
     });
     return unsubscribe;
-  }, [projectId]);
+  }, [projectId, refreshStartStatus]);
 
   // Trigger bootstrap quando sessionConfig esta presente e ainda nao
   // resolvemos.
@@ -131,26 +175,30 @@ export function Phase4Container({ projectId }: Phase4ContainerProps) {
     }
   }, [projectId]);
 
-  // Auto-dispara ensureSession quando: bootInstall ready + sessionConfig
-  // presente + bootstrap idle.
+  // (A2-bis / A3) Decisao de inicio da fase OD: helper puro phase4-start-gate.
+  //  - 'auto-ensure': fora de drive (ou drive parado/assumido, ou GO ja dado) ->
+  //    dispara ensureSession (fluxo humano intocado).
+  //  - 'show-cta': drive engajado e GO pendente -> NAO auto-dispara; o CTA
+  //    "Iniciar sessao de design" so chama ensureSession no clique do dono. O GO
+  //    do orquestrador main-side zera startPending no re-fetch e a tela avanca.
+  //  - 'wait': boot/sessao ainda nao prontos.
+  const startAction =
+    phaseReady && currentPhase === 5
+      ? resolvePhase4StartAction({
+          driveEngaged,
+          startPending,
+          startStatusLoaded,
+          bootInstallReady: bootInstallStatus?.kind === 'ready',
+          sessionConfigPresent: sessionConfig !== null,
+          bootstrapIdle: bootstrapState === 'idle',
+        })
+      : 'wait';
+
   useEffect(() => {
-    if (
-      phaseReady &&
-      currentPhase === 5 &&
-      bootInstallStatus?.kind === 'ready' &&
-      sessionConfig !== null &&
-      bootstrapState === 'idle'
-    ) {
+    if (startAction === 'auto-ensure') {
       void triggerEnsureSession();
     }
-  }, [
-    bootInstallStatus,
-    sessionConfig,
-    bootstrapState,
-    triggerEnsureSession,
-    phaseReady,
-    currentPhase,
-  ]);
+  }, [startAction, triggerEnsureSession]);
 
   const handleSessionSaved = useCallback((cfg: OpenDesignSessionConfig) => {
     setSessionConfig(cfg);
@@ -242,6 +290,33 @@ export function Phase4Container({ projectId }: Phase4ContainerProps) {
   // bootInstallStatus.kind === 'ready'
   if (sessionConfig === null) {
     return <SessionConfigView projectId={projectId} onSaved={handleSessionSaved} />;
+  }
+
+  // (A2-bis / A3) Sob drive engajado com o GO pendente: CTA explicito. NAO
+  // auto-dispara a geracao (startAction === 'show-cta', bootstrapState === 'idle').
+  // O dono inicia no clique (ensureSession direto, decisao D-4) OU o orquestrador
+  // da o GO main-side (o re-fetch do onBootstrapProgress zera startPending e a
+  // tela avanca para o StudioView sem clique).
+  if (startAction === 'show-cta') {
+    return (
+      <div className="flex flex-col items-center justify-center flex-1 px-6">
+        <div className="w-full max-w-md flex flex-col items-center gap-4 text-zinc-300">
+          <h2 className="text-sm font-medium">Sessao de design pronta para iniciar</h2>
+          <p className="text-[11px] text-zinc-500 text-center leading-5">
+            O orquestrador esta dirigindo este pipeline. Inicie a sessao de design
+            quando quiser; o orquestrador tambem pode dar o GO e a tela avanca
+            sozinha.
+          </p>
+          <button
+            onClick={() => void triggerEnsureSession()}
+            className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-zinc-100 bg-amber-600/80 border border-amber-500 hover:bg-amber-600 rounded-lg transition-colors"
+          >
+            <Play size={12} />
+            Iniciar sessao de design
+          </button>
+        </div>
+      </div>
+    );
   }
 
   if (bootstrapState === 'running' || bootstrapState === 'idle') {

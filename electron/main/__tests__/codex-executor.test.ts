@@ -32,8 +32,12 @@ vi.mock('../pricing', () => ({
 }));
 
 // ---- Mock db ----
+// getSetting is reached transitively via resolveCodexSessionForRun -> readCodexOfficialConfig
+// (SPEC-011 official-config seam). Returning undefined = flag-off, so the resolver takes the
+// byte-identical legacy createCodexSession path that these tests assert.
 vi.mock('../db', () => ({
   getAgent: vi.fn(),
+  getSetting: vi.fn(() => undefined),
 }));
 
 // ---- Mock codex-bridge ----

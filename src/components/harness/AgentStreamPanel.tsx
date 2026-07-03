@@ -75,9 +75,9 @@ export function AgentStreamPanel({
         {stream.map((entry, idx) => {
           if (entry.type === 'tool_call' || entry.type === 'tool_use') {
             return (
-              <div key={idx} className="flex items-center gap-1.5 my-1">
+              <div key={idx} className="flex items-center gap-1.5 my-1 min-w-0">
                 <Wrench size={10} className="text-amber-500 shrink-0" />
-                <span className="bg-amber-500/20 text-amber-400 text-[10px] px-1.5 py-0.5 rounded font-mono">
+                <span className="bg-amber-500/20 text-amber-400 text-[10px] px-1.5 py-0.5 rounded font-mono truncate max-w-[60%]">
                   {entry.tool ?? 'tool'}
                 </span>
                 {entry.content != null && entry.content !== '' && (

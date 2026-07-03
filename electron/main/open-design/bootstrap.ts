@@ -145,6 +145,24 @@ function hasActiveRun(raw: unknown): boolean {
   });
 }
 
+/**
+ * (W3.4) Prefixo do rotulo do briefing automatico. O prompt inicial (~23KB) que
+ * o LionClaw envia a sessao OD aparece no chat do studio como mensagem `user`
+ * anonima e confunde o operador. Prefixar a PRIMEIRA linha identifica a origem.
+ * Hifen simples (convencao da casa: sem em-dash em copy).
+ */
+export const BRIEFING_LABEL_PREFIX = '[Briefing automatico do LionClaw - pipeline';
+
+/**
+ * (W3.4) Prefixa a primeira linha do prompt com o rotulo de origem. Determinista
+ * (o nome do projeto e estavel), entao re-ensureSession recompoe o MESMO texto e
+ * a idempotencia do hash fica preservada (o rotulo entra ANTES do sha256 junto
+ * com o briefing). Funcao pura.
+ */
+export function prependBriefingLabel(promptText: string, projectName: string): string {
+  return `${BRIEFING_LABEL_PREFIX} ${projectName}]\n${promptText}`;
+}
+
 async function hasDeliveredPromptMessage(
   adapter: Adapter,
   openDesignProjectId: string,
@@ -878,7 +896,13 @@ async function doEnsureSession(projectId: string): Promise<BootstrapResult | { e
         'Execute a fase 4 (Design Plan) antes de abrir o Open Design Studio.',
     };
   }
-  const promptText = fs.readFileSync(promptOutputPath, 'utf8');
+  const fileText = fs.readFileSync(promptOutputPath, 'utf8');
+  // (W3.4) Rotulo de origem na primeira linha, composto EM MEMORIA antes do
+  // hash. O rotulo e determinista (nome do projeto estavel) -> re-ensureSession
+  // recompoe o identico (idempotencia do initialPromptHash/promptStamp/
+  // assertPromptDelivered preservada). (A1) O prompt inicial volta a ser SO o
+  // fileText: o orquestrador nao apensa briefing.
+  const promptText = prependBriefingLabel(fileText, project.name);
   const currentHash = sha256(promptText);
   emitBootstrapProgress(projectId, 'prompt', 'done', 'Prompt Open Design carregado', promptOutputPath);
 
@@ -1051,6 +1075,53 @@ export async function ensureSession(projectId: string): Promise<BootstrapResult 
   });
   inFlightByProject.set(projectId, promise);
   return promise;
+}
+
+/**
+ * (W3.1 - SPEC drive-webhooks-od, item "Gate geracao em curso") true quando a
+ * conversa OD do projeto tem um RUN ATIVO (`queued`/`running`). Reusa a MESMA
+ * deteccao `hasActiveRun` ja usada por assertPromptDelivered (zero mecanismo
+ * novo no sidecar, compativel com D-2): consulta `GET /api/runs?projectId&
+ * conversationId` e classifica o status.
+ *
+ * Usado pelo handler design_session_config para REJEITAR ANTES de qualquer
+ * invalidacao: troca de config por cima de geracao viva foi o que destruiu o
+ * layout no run real. `initialPromptSentAt` preenchido SOZINHO NAO bloqueia (a
+ * regeneracao pos-conclusao e permitida, item 3b); so um run ATIVO bloqueia.
+ *
+ * Conservador: se nao ha sidecar/projeto/conversa OD ainda, ou a consulta
+ * falha, retorna false (sem run = sem bloqueio; o patch segue para o caminho
+ * normal). Nunca lanca.
+ */
+export async function hasActiveDesignRun(projectId: string): Promise<boolean> {
+  try {
+    const cfg = getOpenDesignConfig(projectId);
+    const openDesignProjectId = cfg?.openDesignProjectId;
+    const conversationId = cfg?.conversationId;
+    if (!openDesignProjectId || !conversationId) return false;
+
+    const bootStatus = getBootInstallStatus();
+    if (bootStatus.kind !== 'ready') return false;
+
+    const startRes = await manager.start(projectId);
+    if ('error' in startRes) return false;
+
+    const adapter = createAdapter({ baseUrl: startRes.daemonUrl });
+    const runs = await adapter
+      .callRaw(
+        'GET',
+        `/api/runs?projectId=${encodeURIComponent(openDesignProjectId)}` +
+          `&conversationId=${encodeURIComponent(conversationId)}`,
+      )
+      .catch(() => null);
+    return hasActiveRun(runs);
+  } catch (err) {
+    logger.warn(
+      { projectId, error: err instanceof Error ? err.message : String(err) },
+      'hasActiveDesignRun: falha ao consultar runs (assumindo sem run ativo)',
+    );
+    return false;
+  }
 }
 
 /** Reset helper exclusivamente para testes. */

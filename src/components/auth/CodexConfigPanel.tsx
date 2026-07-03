@@ -104,10 +104,15 @@ export function CodexConfigPanel({ onComplete }: CodexConfigPanelProps) {
     setSubmitError('');
     // SPEC-onboarding §6.2: call onComplete without providerConnect.
     // onComplete handles settings:update + finishSdkSetup internally.
+    // Escolher Codex como orquestrador no onboarding ja liga o driver oficial (App Server):
+    // codexOfficialEnabled=true flui no patch -> settings:update -> codex_official_enabled='true'.
+    // O driver resolve para 'official-app-server' por default, entao o Codex sobe no App Server
+    // (e nao no legacy-bridge) ja no primeiro login.
     const result = await onComplete({
       orchestratorRuntime: 'codex-sdk',
       orchestratorProvider: 'codex',
       orchestratorModel: CODEX_DEFAULT_MODEL,
+      codexOfficialEnabled: true,
     });
     if ('error' in result) {
       setSubmitError(result.error);

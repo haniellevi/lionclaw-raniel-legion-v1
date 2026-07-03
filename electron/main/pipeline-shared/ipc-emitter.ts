@@ -16,9 +16,15 @@
  * - Idempotente: se nao houver windows ou se a window ja foi destruida, no-op.
  * - Erros (render frame disposto, GPU crash, reload) sao engolidos
  *   silenciosamente para nao derrubar o main process.
+ * - ADITIVO (B1 / SPEC 4.0): alem do broadcast pro window, canais que comecam
+ *   com 'pipeline:' sao TAMBEM publicados no `pipelineEventBus` in-process, para
+ *   que modulos do main (coordenador de drive, pipeline_reply) possam assinar
+ *   sem polling. Eventos nao-pipeline NAO vao pro bus. O renderer segue
+ *   recebendo tudo igual.
  */
 
 import { BrowserWindow } from 'electron';
+import { pipelineEventBus } from '../pipeline-event-bus';
 
 export function emitIPC(channel: string, payload: unknown): void {
   try {
@@ -30,5 +36,11 @@ export function emitIPC(channel: string, payload: unknown): void {
     }
   } catch {
     // renderer not available (window destroyed / reloaded / GPU crash)
+  }
+
+  // ADITIVO: replica so os canais de pipeline no bus interno (B1 / SPEC 4.0).
+  // Isolado do broadcast: falha aqui nao afeta o renderer, e vice-versa.
+  if (channel.startsWith('pipeline:')) {
+    pipelineEventBus.emit(channel, payload);
   }
 }

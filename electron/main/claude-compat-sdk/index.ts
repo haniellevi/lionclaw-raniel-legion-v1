@@ -43,7 +43,10 @@ import {
   getEnabledTools,
   getSessionMessages,
   insertTaskExecution,
+  getTurnIndexForUserMessage,
+  getLatestUserTurnIndex,
 } from '../db';
+import { recordActivity, isWriteTool, deriveToolDetail } from '../activity-log';
 import { setActiveAgentId } from '../knowledge-state';
 import {
   completeOnboardingFromUserProfileMessage,
@@ -61,6 +64,9 @@ import {
   resetArtifactDetector,
 } from '../artifact-detector';
 import { buildSystemPrompt } from '../prompt-builder';
+// (A2) secao condicional do repo ativo do turno ('' sem repo, AC-1; setada
+// pelo hook F6 do orchestrator antes do despacho).
+import { appendRepoGraphSection } from '../prompt-builder-repo-graph';
 import { getAgentCwd, getLionClawHome } from '../paths';
 import { getCodexAgentsServer } from '../codex-agents-mcp';
 import {
@@ -77,6 +83,7 @@ import type {
   AuditEntry,
   AgentConfig,
   ArtifactData,
+  LiveActivityEvent,
 } from '../../../src/types';
 import type { QueryOptions } from '../orchestrator';
 import type { OrchestratorSelection } from '../orchestrator-selection';
@@ -89,6 +96,67 @@ const COMPAT_DEFAULT_MAX_TURNS = 30;
 const TOOL_INPUT_LOG_LIMIT = 1000;
 const ZAI_SERVER_TOOL_REPEAT_LIMIT = 3;
 const ZAI_LOOP_PRONE_SERVER_TOOLS = new Set(['webReader']);
+
+/**
+ * SPEC-008 §5.4b / §10 (F4): builds the SANITIZED child env for a Claude-compat
+ * (Z.ai / MiniMax) `query()` subprocess from a resolved OrchestratorSelection.
+ *
+ * Shared by the compat chat session (this module) and the memory pipeline's
+ * one-shot subscription invoker (`memory-pipeline/oneshot-subscription.ts`).
+ *
+ * SANITIZATION is the critical part (precedent: `buildZaiEnv` in
+ * `agent-runtime/zai-executor.ts:52-57`): we copy `baseEnv` but DROP every
+ * inherited `ANTHROPIC_*` key and `API_TIMEOUT_MS` BEFORE re-injecting the
+ * subscription's own values. Without this, a stray `ANTHROPIC_API_KEY` in
+ * `process.env` would leak into the subprocess and could OVERRIDE the
+ * `ANTHROPIC_AUTH_TOKEN` of the subscription — silently dropping back to the
+ * Anthropic API key, exactly what SPEC-008 avoids.
+ *
+ * The model slug is passed verbatim. MiniMax additionally needs
+ * `ANTHROPIC_MODEL` + `ANTHROPIC_DEFAULT_*_MODEL` (its router keys off them);
+ * Z.ai does not. `selection.baseUrl`/`selection.apiKey` are pre-populated by
+ * the resolver for `runtime === 'claude-compat-sdk'`.
+ */
+export function buildCompatEnv(
+  selection: OrchestratorSelection,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const preset = getClaudeCompatPreset(selection.provider);
+  const baseUrl = selection.baseUrl ?? preset.baseUrl;
+  const authToken = selection.apiKey;
+  if (!authToken) {
+    throw new Error(
+      `buildCompatEnv: missing auth token for compat provider "${selection.provider}". ` +
+        'The resolver must populate selection.apiKey for runtime=claude-compat-sdk.',
+    );
+  }
+
+  // Step 1 — sanitize: copy everything EXCEPT inherited Anthropic auth/config.
+  const sanitized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    if (key === 'API_TIMEOUT_MS') continue;
+    if (key.startsWith('ANTHROPIC_')) continue;
+    sanitized[key] = value;
+  }
+
+  // Step 2 — re-inject the subscription's compat env.
+  return {
+    ...sanitized,
+    ANTHROPIC_BASE_URL: baseUrl,
+    ANTHROPIC_AUTH_TOKEN: authToken,
+    API_TIMEOUT_MS: '3000000',
+    ...(selection.provider === 'minimax'
+      ? {
+          ANTHROPIC_MODEL: selection.model,
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+          ANTHROPIC_DEFAULT_SONNET_MODEL: selection.model,
+          ANTHROPIC_DEFAULT_OPUS_MODEL: selection.model,
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: selection.model,
+        }
+      : {}),
+  };
+}
 
 interface CompatRunMetrics {
   sdkMessages: number;
@@ -375,10 +443,29 @@ export async function executeClaudeCompatSdkQuery(
     sendStream(getWindow, options.silent, { ...chunk, sessionId });
   };
 
-  if (!options._forceNewSession) {
+  // SPEC K2 v2 (secao 5.2): turnIndex DERIVADO DO DB (paridade com orchestrator.ts).
+  let currentTurnIndex = 0;
+
+  // SPEC K2: emit aditivo de atividade ao vivo. v2 (secao 5.1): o corpo DELEGA ao
+  // sink recordActivity (stream + persistencia); sites inalterados.
+  const emitActivity = (a: LiveActivityEvent) =>
+    recordActivity(sessionId, currentTurnIndex, a, sendSessionStream);
+
+  // K1/R3 (pipe-control): turno semeado pelo drive do orquestrador NAO vira bolha de
+  // user; so a resposta do assistant streama. Reutiliza o ultimo turno (NAO incrementa).
+  const skipUserPersistence =
+    options.origin === 'system-event' || options.skipUserMessagePersistence === true;
+
+  if (skipUserPersistence) {
+    currentTurnIndex = getLatestUserTurnIndex(sessionId);
+  } else if (!options._forceNewSession) {
     const visibleUserMessage = options.displayMessage ?? message;
-    insertMessage(sessionId, 'user', visibleUserMessage);
+    const userMessageId = insertMessage(sessionId, 'user', visibleUserMessage);
+    currentTurnIndex = getTurnIndexForUserMessage(sessionId, userMessageId);
     ensureInitialSessionTitle(sessionId, visibleUserMessage);
+  } else {
+    // Retry / _forceNewSession: reutiliza o ultimo turno (NAO incrementa).
+    currentTurnIndex = getLatestUserTurnIndex(sessionId);
   }
 
   const agent = options.agentId
@@ -411,7 +498,7 @@ export async function executeClaudeCompatSdkQuery(
   );
   const fullSystemPrompt = isOnboarding
     ? baseSystemPrompt
-    : `${baseSystemPrompt}\n\n---\n\n${compatRuntimeSection}`;
+    : appendRepoGraphSection(`${baseSystemPrompt}\n\n---\n\n${compatRuntimeSection}`);
 
   const permissionGuard = createPermissionGuard(getWindow, { isOnboarding });
   compatLane.currentAbortController = new AbortController();
@@ -521,6 +608,11 @@ export async function executeClaudeCompatSdkQuery(
     }
   }
 
+  // pipeline-control (I6, cleanup "um MCP so"): a porta in-process foi removida.
+  // As tools pipeline_* chegam ao orquestrador compat via o subprocess MCP
+  // `lionclaw-pipeline-control` (visibleTo 'all', seam unico para todos os
+  // runtimes); o gate de WRITE/caller vive em local-ipc/jsonrpc-methods.ts.
+
   const agentDefinitions = isOnboarding
     ? {}
     : await buildAgentDefinitions(selection.provider);
@@ -557,6 +649,14 @@ export async function executeClaudeCompatSdkQuery(
     let assistantContent = '';
     let inTool = false;
     let currentToolName: string | null = null;
+    // SPEC K2: bookkeeping da arvore de atividade (tools + aninhamento sob o subagente ativo).
+    let currentParentToolUseId: string | null = null;
+    let currentToolActivityId: string | null = null;
+    let toolActivitySeq = 0;
+    // SPEC K2 v2 (secao 5.3): mapa tool_use_id -> toolName, preenchido no
+    // assistant-block (onde nome+input existem) e usado no resultado da tool p/
+    // derivar `changed`.
+    const toolNameById = new Map<string, string>();
     const collectedArtifacts: ArtifactData[] = [];
     let turnInputTokens = 0;
     let turnOutputTokens = 0;
@@ -600,21 +700,12 @@ export async function executeClaudeCompatSdkQuery(
     const q = query({
       prompt: finalMessage,
       options: {
-        env: {
-          ...process.env,
-          ANTHROPIC_BASE_URL: preset.baseUrl,
-          ANTHROPIC_AUTH_TOKEN: apiKey,
-          API_TIMEOUT_MS: '3000000',
-          ...(selection.provider === 'minimax'
-            ? {
-                ANTHROPIC_MODEL: model,
-                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
-                ANTHROPIC_DEFAULT_SONNET_MODEL: model,
-                ANTHROPIC_DEFAULT_OPUS_MODEL: model,
-                ANTHROPIC_DEFAULT_HAIKU_MODEL: model,
-              }
-            : {}),
-        },
+        // SPEC-008 §5.4b (F4): env now built by the shared SANITIZED helper
+        // `buildCompatEnv` (strips inherited ANTHROPIC_*/API_TIMEOUT_MS before
+        // re-injecting). `model` is the agent/selection-resolved slug, which can
+        // differ from selection.model (agent override); pass it through so the
+        // MiniMax ANTHROPIC_MODEL keys stay identical to the previous behavior.
+        env: buildCompatEnv({ ...selection, model, apiKey }),
         pathToClaudeCodeExecutable,
         cwd: getAgentCwd(isOnboarding),
         model,
@@ -735,6 +826,26 @@ export async function executeClaudeCompatSdkQuery(
                   : {},
             });
 
+            // SPEC K2: tool START. parentId = subagente ativo (best-effort, AC-2): se o
+            // parent_tool_use_id casar com o id do subagente, aninha; senao vira no de topo.
+            // O proprio Task compartilha tool_use_id com o no de subagente (ja emitido em
+            // task_started), entao pular para nao colidir/duplicar.
+            if (currentToolName === 'Task') {
+              currentToolActivityId = null;
+            } else {
+              currentToolActivityId = (contentBlock.id as string) || `tool-${++toolActivitySeq}`;
+              emitActivity({
+                id: currentToolActivityId,
+                parentId: currentParentToolUseId ?? undefined,
+                kind: 'tool',
+                phase: 'start',
+                label: currentToolName,
+                status: 'running',
+                toolName: currentToolName,
+                startedAt: new Date().toISOString(),
+              });
+            }
+
             if (contentBlock.type === 'server_tool_use') {
               logger.info(
                 {
@@ -761,10 +872,24 @@ export async function executeClaudeCompatSdkQuery(
           if (inTool && currentToolName) {
             inTool = false;
             currentToolName = null;
+            // SPEC K2: tool END best-effort (fim de GERACAO, nao de execucao real - AC-2).
+            if (currentToolActivityId) {
+              emitActivity({
+                id: currentToolActivityId,
+                kind: 'tool',
+                phase: 'end',
+                label: '',
+                status: 'done',
+                endedAt: new Date().toISOString(),
+              });
+              currentToolActivityId = null;
+            }
           }
         } else if (event.type === 'message_start') {
           const parentToolUseId = (sdkMessage as Record<string, unknown>)
             .parent_tool_use_id as string | null | undefined;
+          // SPEC K2: rastreia o subagente ativo p/ aninhar as tools que vierem nesta message.
+          currentParentToolUseId = parentToolUseId ?? null;
 
           totalInputTokens += turnInputTokens;
           totalOutputTokens += turnOutputTokens;
@@ -874,6 +999,24 @@ export async function executeClaudeCompatSdkQuery(
             insertAuditEntry(toolCallEntry);
             sendLogEntry(getWindow, toolCallEntry);
 
+            // SPEC K2 v2 (secao 5.3): detalhe de tool. O input COMPLETO so existe
+            // neste assistant-block; enriquece o item ja criado no start (mesmo id)
+            // via phase:'update'. O 'Task' nao tem no de tool proprio.
+            if (toolName !== 'Task') {
+              toolNameById.set(toolId, toolName);
+              const detail = deriveToolDetail(toolName, toolInput);
+              emitActivity({
+                id: toolId,
+                kind: 'tool',
+                phase: 'update',
+                label: toolName,
+                toolName,
+                file: detail.file,
+                command: detail.command,
+                description: detail.description,
+              });
+            }
+
             const artifact = captureToolUse(toolId, toolName, toolInput);
             if (artifact) {
               collectedArtifacts.push(artifact);
@@ -940,6 +1083,23 @@ export async function executeClaudeCompatSdkQuery(
                       .map((b) => b.text || '')
                       .join('')
                   : '';
+            // SPEC K2 v2 (secao 5.3): resultado da tool -> marca changed/status no
+            // item ja existente (phase:'update').
+            const resultToolUseId = blockAny.tool_use_id as string | undefined;
+            if (resultToolUseId) {
+              const isError = blockAny.is_error === true;
+              const resultToolName = toolNameById.get(resultToolUseId);
+              emitActivity({
+                id: resultToolUseId,
+                kind: 'tool',
+                phase: 'update',
+                label: resultToolName ?? '',
+                status: isError ? 'error' : 'done',
+                changed: !isError && isWriteTool(resultToolName),
+                endedAt: new Date().toISOString(),
+              });
+            }
+
             const artifact = captureToolResult(
               blockAny.tool_use_id as string,
               resultContent,
@@ -983,6 +1143,23 @@ export async function executeClaudeCompatSdkQuery(
                       .map((b) => b.text || '')
                       .join('')
                   : '';
+            // SPEC K2 v2 (secao 5.3): resultado da tool (message user) -> marca
+            // changed/status no item ja existente (phase:'update').
+            const resultToolUseId = block.tool_use_id as string | undefined;
+            if (resultToolUseId) {
+              const isError = block.is_error === true;
+              const resultToolName = toolNameById.get(resultToolUseId);
+              emitActivity({
+                id: resultToolUseId,
+                kind: 'tool',
+                phase: 'update',
+                label: resultToolName ?? '',
+                status: isError ? 'error' : 'done',
+                changed: !isError && isWriteTool(resultToolName),
+                endedAt: new Date().toISOString(),
+              });
+            }
+
             const artifact = captureToolResult(
               block.tool_use_id as string,
               resultContent,
@@ -1125,6 +1302,19 @@ export async function executeClaudeCompatSdkQuery(
               },
               'Task started',
             );
+
+            // SPEC K2 (a): subagente START (identico ao orchestrator.ts).
+            // v2 S2(d): acrescenta description (a TAREFA, ja no taskMap).
+            emitActivity({
+              id: toolUseId,
+              kind: 'subagent',
+              phase: 'start',
+              label: resolvedName,
+              status: 'running',
+              agentId: resolvedId,
+              description: description || undefined,
+              startedAt: new Date().toISOString(),
+            });
           }
 
           if (subtype === 'task_notification') {
@@ -1190,6 +1380,25 @@ export async function executeClaudeCompatSdkQuery(
               cacheReadTokens,
               cacheCreationTokens,
             );
+
+            // SPEC K2 (b): subagente END ANTES do try/catch (AC-11) — identico ao orchestrator.ts.
+            // v2 S2(d): acrescenta toolUses (de notifUsage.tool_uses) + description preservada.
+            emitActivity({
+              id: toolUseId,
+              kind: 'subagent',
+              phase: 'end',
+              label: resolvedAgentName,
+              status: taskStatus === 'completed' ? 'done' : 'error',
+              agentId: resolvedAgentId,
+              model: resolvedModel,
+              tokens: { input: inputTokens, output: outputTokens, cacheRead: cacheReadTokens, cacheCreation: cacheCreationTokens },
+              costUsd,
+              durationMs,
+              summary,
+              toolUses: toolUsesCount,
+              description: taskMeta?.description || undefined,
+              endedAt: new Date().toISOString(),
+            });
 
             try {
               insertTaskExecution({

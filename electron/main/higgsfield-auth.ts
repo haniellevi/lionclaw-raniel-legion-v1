@@ -2,8 +2,14 @@ import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { createLogger } from './logger';
+import { DETACH_FOR_TREE_KILL, killProcessTree } from './kill-process-tree';
 import { getLionClawHome } from './paths';
 import { deleteSecret, getSecret, setSecret } from './secrets-vault';
+import {
+  ensureRemoteMcpWrapperSync,
+  resolveRemoteMcpWrapperPath,
+  type RemoteMcpDescriptor,
+} from './remote-mcp-wrapper';
 
 const logger = createLogger('higgsfield-auth');
 
@@ -52,19 +58,19 @@ export function getHiggsfieldAuthDir(): string {
   return path.join(getHiggsfieldRuntimeRoot(), 'mcp-auth');
 }
 
-export function getHiggsfieldMcpWrapperPath(): string {
-  return path.join(getHiggsfieldRuntimeRoot(), 'higgsfield-mcp-wrapper.js');
+/** Descriptor declarativo do MCP remoto do Higgsfield (auth via session-dir). */
+export function getHiggsfieldRemoteMcpDescriptor(): RemoteMcpDescriptor {
+  return {
+    providerId: 'higgsfield',
+    mcpUrl: HIGGSFIELD_MCP_URL,
+    runtimeSubdir: 'higgsfield',
+    wrapperFileName: 'higgsfield-mcp-wrapper.js',
+    auth: { mode: 'session-dir', configDir: getHiggsfieldAuthDir() },
+  };
 }
 
-function ensurePrivateDirSync(dir: string): void {
-  fs.mkdirSync(dir, { recursive: true });
-  if (process.platform !== 'win32') {
-    try {
-      fs.chmodSync(dir, 0o700);
-    } catch {
-      // best effort: home-directory ACL still limits access to this user.
-    }
-  }
+export function getHiggsfieldMcpWrapperPath(): string {
+  return resolveRemoteMcpWrapperPath(getHiggsfieldRemoteMcpDescriptor());
 }
 
 async function ensurePrivateDir(dir: string): Promise<void> {
@@ -76,20 +82,6 @@ async function ensurePrivateDir(dir: string): Promise<void> {
       // best effort: home-directory ACL still limits access to this user.
     }
   }
-}
-
-function hasTokenFileSync(dir: string): boolean {
-  try {
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory() && hasTokenFileSync(full)) return true;
-      if (entry.isFile() && entry.name.endsWith('_tokens.json')) return true;
-    }
-  } catch {
-    return false;
-  }
-  return false;
 }
 
 async function hasTokenFile(dir: string): Promise<boolean> {
@@ -242,86 +234,28 @@ export async function getHiggsfieldAuthStatus(): Promise<HiggsfieldAuthStatus> {
   };
 }
 
-function wrapperSource(authDir: string): string {
-  return `#!/usr/bin/env node
-'use strict';
-
-const fs = require('node:fs');
-const path = require('node:path');
-const { spawn } = require('node:child_process');
-
-const AUTH_DIR = ${JSON.stringify(authDir)};
-const MCP_URL = ${JSON.stringify(HIGGSFIELD_MCP_URL)};
-
-function hasTokenFile(dir) {
-  try {
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory() && hasTokenFile(full)) return true;
-      if (entry.isFile() && entry.name.endsWith('_tokens.json')) return true;
-    }
-  } catch (_err) {
-    return false;
-  }
-  return false;
-}
-
-if (!hasTokenFile(AUTH_DIR)) {
-  process.stderr.write('[lionclaw-higgsfield] Higgsfield nao autenticado. Conecte em LionClaw > Vault > Higgsfield.\\n');
-  process.exit(2);
-}
-
-fs.mkdirSync(AUTH_DIR, { recursive: true, mode: 0o700 });
-const command = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-const args = ['-y', 'mcp-remote@latest', MCP_URL, '--silent'];
-const env = Object.assign({}, process.env, {
-  MCP_REMOTE_CONFIG_DIR: AUTH_DIR,
-});
-
-const child = spawn(command, args, {
-  stdio: 'inherit',
-  env,
-});
-
-const forward = (signal) => {
-  try { child.kill(signal); } catch (_err) { /* ignore */ }
-};
-process.on('SIGTERM', () => forward('SIGTERM'));
-process.on('SIGINT', () => forward('SIGINT'));
-
-child.on('error', (err) => {
-  process.stderr.write('[lionclaw-higgsfield] falha ao iniciar mcp-remote: ' + err.message + '\\n');
-  process.exit(4);
-});
-
-child.on('exit', (code, signal) => {
-  if (code !== null) process.exit(code);
-  if (signal) process.exit(128 + 15);
-  process.exit(0);
-});
-`;
-}
-
 export function ensureHiggsfieldMcpWrapperSync(): string {
-  const root = getHiggsfieldRuntimeRoot();
-  const authDir = getHiggsfieldAuthDir();
-  const wrapperPath = getHiggsfieldMcpWrapperPath();
-  ensurePrivateDirSync(root);
-  ensurePrivateDirSync(authDir);
-  fs.writeFileSync(wrapperPath, wrapperSource(authDir), { encoding: 'utf8', mode: 0o700 });
-  if (process.platform !== 'win32') {
-    try {
-      fs.chmodSync(wrapperPath, 0o700);
-    } catch {
-      // best effort: parent dir mode still limits access to this user.
-    }
-  }
-  return wrapperPath;
+  return ensureRemoteMcpWrapperSync(getHiggsfieldRemoteMcpDescriptor());
 }
 
 function truncateOutput(text: string): string {
   return text.length > 1200 ? `${text.slice(-1200)}` : text;
+}
+
+const ADDR_IN_USE_RE = /EADDRINUSE[\s\S]{0,80}?(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(\d{2,5})/i;
+
+/**
+ * mcp-remote sobe um servidor de callback OAuth numa porta determinista (derivada
+ * da URL). Se uma sessao anterior travou e deixou a porta presa, o login morre com
+ * EADDRINUSE — traduz isso numa mensagem acionavel em vez do stack trace cru.
+ */
+function describeAuthFailure(output: string | undefined): string {
+  if (!output) return 'Nao foi possivel autenticar Higgsfield.';
+  const addrInUse = output.match(ADDR_IN_USE_RE);
+  if (addrInUse) {
+    return `A porta de callback do OAuth (${addrInUse[1]}) ja esta em uso por uma sessao Higgsfield anterior travada. Feche outras tentativas de conexao (ou reinicie o LionClaw) e tente novamente.`;
+  }
+  return output;
 }
 
 export async function connectHiggsfield(options?: { force?: boolean }): Promise<HiggsfieldConnectResult> {
@@ -348,6 +282,7 @@ export async function connectHiggsfield(options?: { force?: boolean }): Promise<
     const child = spawn(command, args, {
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: DETACH_FOR_TREE_KILL,
     });
     let stderr = '';
     let stdout = '';
@@ -356,11 +291,7 @@ export async function connectHiggsfield(options?: { force?: boolean }): Promise<
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
+      killProcessTree(child);
       resolve({ code: null, error: 'Tempo limite ao autenticar Higgsfield. Tente conectar novamente.' });
     }, AUTH_CONNECT_TIMEOUT_MS);
 
@@ -389,7 +320,7 @@ export async function connectHiggsfield(options?: { force?: boolean }): Promise<
     logger.warn({ error: result.error }, 'Higgsfield auth command failed');
     return {
       ok: false,
-      error: result.error ?? 'Nao foi possivel autenticar Higgsfield.',
+      error: describeAuthFailure(result.error),
       status: await getHiggsfieldAuthStatus(),
     };
   }

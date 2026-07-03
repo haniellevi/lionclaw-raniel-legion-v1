@@ -360,11 +360,6 @@ export function NewPipelineModal({ onClose, onCreated }: NewPipelineModalProps) 
                       <div className="flex items-center justify-between">
                         <div className="flex items-center gap-1.5">
                           <span className="text-xs font-semibold text-zinc-100">{opt.label}</span>
-                          {opt.type === 'development-v2' && (
-                            <span className="px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-300 bg-amber-500/20 border border-amber-500/30 rounded">
-                              Beta
-                            </span>
-                          )}
                         </div>
                         <div
                           className={`w-4 h-4 rounded-full border-2 flex items-center justify-center transition-colors ${

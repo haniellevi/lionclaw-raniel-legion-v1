@@ -23,37 +23,39 @@
 import { createRequire } from 'module';
 import { execSync } from 'child_process';
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import { createLogger } from '../logger';
 import { getApiKey } from '../secrets-vault';
+import { getSetting } from '../db';
 
 const logger = createLogger('sdk-bootstrap');
-
-/**
- * Detecta se o login OAuth do Claude Code (assinatura Claude Pro/Max) esta
- * disponivel no diretorio home do usuario.
- *
- * Usa `os.homedir()` (resolve USERPROFILE no Windows, HOME no Unix) em vez de
- * `process.env.HOME`, que costuma estar vazio em processos Electron no Windows.
- * Por isso a deteccao anterior falhava no Windows e o app caia no fallback de
- * API key paga mesmo com a assinatura conectada.
- */
-export function hasClaudeOAuth(): boolean {
-  try {
-    const claudeDir = path.join(os.homedir(), '.claude');
-    return fs.existsSync(claudeDir);
-  } catch {
-    return false;
-  }
-}
 
 /**
  * Resolve the path to the Claude Code CLI executable.
  * The SDK normally resolves this via import.meta.url, but in Electron's
  * main process context the resolution can fail. We resolve it explicitly.
+ *
+ * Override opt-in (Settings > Claude Code CLI): se o usuario configurou um path
+ * customizado do binario (claude_cli_binary_path) E ele existe em disco, usa ele.
+ * Conserta o caso "cli.js empacotado nao resolve" (ex: node_modules em outro HD/SSD).
+ * Campo vazio (default) => resolucao automatica de sempre, byte-identica. Guard de
+ * existencia: um path quebrado NAO pode brickar o runtime primario; cai no fallback
+ * automatico e loga aviso. Mesmo padrao opt-in do codex_binary_path / kimi_binary_path.
  */
 export function getClaudeCodeExecutablePath(): string {
+  try {
+    const custom = (getSetting('claude_cli_binary_path') || '').trim();
+    if (custom) {
+      if (fs.existsSync(custom)) return custom;
+      logger.warn(
+        { custom },
+        'claude_cli_binary_path configurado mas nao existe em disco; usando resolucao automatica',
+      );
+    }
+  } catch {
+    // getSetting pode falhar se o DB ainda nao inicializou; ignora e segue no auto.
+  }
+
   try {
     const req = createRequire(import.meta.url);
     const sdkEntry = req.resolve('@anthropic-ai/claude-agent-sdk');
@@ -133,13 +135,10 @@ export async function ensureAuthForSDK(): Promise<void> {
     return;
   }
 
-  // Check if Claude Code OAuth is available (resolve home via os.homedir so
-  // it works on Windows, where process.env.HOME is usually empty).
-  if (hasClaudeOAuth()) {
-    logger.info(
-      { claudeDir: path.join(os.homedir(), '.claude') },
-      'Auth: found ~/.claude directory (OAuth likely available)',
-    );
+  // Check if Claude Code OAuth is available
+  const claudeDir = path.join(process.env.HOME ?? '', '.claude');
+  if (fs.existsSync(claudeDir)) {
+    logger.info({ claudeDir }, 'Auth: found ~/.claude directory (OAuth likely available)');
     // Don't inject API key - let CLI use OAuth
     return;
   }

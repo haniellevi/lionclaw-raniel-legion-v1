@@ -33,6 +33,13 @@ interface TelegramConfig {
   botUsername?: string;
   sessionMode: 'continuous' | 'per-message';
   notifyOnSchedulerTasks: boolean;
+  /**
+   * (C-12) Quando true, o drive do orquestrador avisa pelo Telegram ao CEDER ao
+   * humano (awaiting-human / faixa de design). Flag PROPRIA, separada de
+   * `notifyOnSchedulerTasks`: `sendTelegramNotification` envia direto, entao o
+   * coordenador checa esta flag explicitamente antes de notificar. Default false.
+   */
+  notifyOnDriveHandoff: boolean;
 }
 
 export async function startTelegramBot(
@@ -360,6 +367,20 @@ export async function sendTelegramNotification(text: string): Promise<void> {
   } catch (error) {
     logger.error({ error }, 'Failed to send Telegram notification');
   }
+}
+
+/**
+ * (C-12) Aviso de handoff do drive pro Telegram. Diferente de
+ * `sendTelegramNotification` (que envia sempre que o bot esta vivo), aqui o envio
+ * so ocorre se o bot esta rodando E a flag PROPRIA `notifyOnDriveHandoff` esta ON.
+ * Usado quando o drive cede ao humano (awaiting-human) e ao entrar na faixa de
+ * design. Fire-and-forget: nunca lanca; uma falha aqui nao pode quebrar o drive.
+ */
+export async function notifyDriveHandoff(text: string): Promise<void> {
+  if (!isTelegramRunning()) return;
+  const config = getTelegramConfig();
+  if (!config?.notifyOnDriveHandoff) return;
+  await sendTelegramNotification(text);
 }
 
 export async function sendTelegramPhoto(
@@ -693,6 +714,7 @@ function getTelegramConfig(): TelegramConfig | null {
         botUsername: raw.botUsername as string | undefined,
         sessionMode: (raw.sessionMode as 'continuous' | 'per-message') || 'continuous',
         notifyOnSchedulerTasks: (raw.notifyOnSchedulerTasks as boolean) ?? false,
+        notifyOnDriveHandoff: (raw.notifyOnDriveHandoff as boolean) ?? false,
       };
       try {
         db.prepare(
@@ -711,6 +733,7 @@ function getTelegramConfig(): TelegramConfig | null {
       botUsername: raw.botUsername as string | undefined,
       sessionMode: (raw.sessionMode as 'continuous' | 'per-message') || 'continuous',
       notifyOnSchedulerTasks: (raw.notifyOnSchedulerTasks as boolean) ?? false,
+      notifyOnDriveHandoff: (raw.notifyOnDriveHandoff as boolean) ?? false,
     };
   } catch {
     return null;

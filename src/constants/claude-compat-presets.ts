@@ -39,10 +39,11 @@ export const CLAUDE_COMPAT_PRESETS: ClaudeCompatPreset[] = [
     baseUrl: 'https://api.z.ai/api/anthropic',
     apiKeyVaultRef: 'orchestratorZaiApiKeyRef',
     models: [
-      { id: 'glm-4.7',     displayName: 'GLM-4.7' },
-      { id: 'glm-4.5-air', displayName: 'GLM-4.5-Air' },
+      { id: 'glm-5.2',     displayName: 'GLM-5.2' },
       { id: 'glm-5.1',     displayName: 'GLM-5.1' },
       { id: 'glm-5-turbo', displayName: 'GLM-5-Turbo' },
+      { id: 'glm-4.7',     displayName: 'GLM-4.7' },
+      { id: 'glm-4.5-air', displayName: 'GLM-4.5-Air' },
     ],
   },
   {

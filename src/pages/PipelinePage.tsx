@@ -17,7 +17,7 @@ import {
 import { usePipelineStore } from '@/stores/pipeline-store';
 import { useActiveProjectState } from '@/hooks/useActiveProjectState';
 import { shortenModel } from '@/utils/model-display';
-import { PIPELINE_PHASES, SECURITY_PIPELINE_PHASES, FEATURE_PIPELINE_PHASES, ARCHITECTURE_REVIEW_PIPELINE_PHASES, DEVELOPMENT_V2_PIPELINE_PHASES } from '@/types/pipeline';
+import { PIPELINE_PHASES, SECURITY_PIPELINE_PHASES, FEATURE_PIPELINE_PHASES, ARCHITECTURE_REVIEW_PIPELINE_PHASES, DEVELOPMENT_V2_PIPELINE_PHASES, autoPhasesOf, loopPhasesOf, conversationPhasesOf } from '@/types/pipeline';
 import type { PhaseDefinition } from '@/types/pipeline';
 import type { PipelinePhaseType } from '@/types';
 import OpenDesignStudioPage from '@/pages/OpenDesignStudioPage';
@@ -45,6 +45,7 @@ import { CodexWindowsHealthBanner } from '@/components/pipeline/CodexWindowsHeal
 import { CodexWindowsPrepDialog } from '@/components/pipeline/CodexWindowsPrepDialog';
 import { useCodexWindowsPrep } from '@/hooks/useCodexWindowsPrep';
 import { ArchitectureReviewArtifactView } from '@/components/pipeline/ArchitectureReviewArtifactView';
+import { DriveControls } from '@/components/pipeline/DriveControls';
 
 // ---- Reset target type ----
 
@@ -124,10 +125,20 @@ function HistoricalPhaseView({ phaseNumber, projectId, phases, onClose, onReques
   const phaseType = getPhaseType(phaseNumber, phases);
   const phaseMetrics = metrics?.phases.find((p) => p.phaseNumber === phaseNumber);
   const isConversation = phaseType === 'conversation';
-  const projectPath = projects.find((p) => p.id === projectId)?.projectPath;
+  const historyProject = projects.find((p) => p.id === projectId);
+  const projectPath = historyProject?.projectPath;
 
-  // Artifact auto phases: auto phases that are resetable (produce viewable documents)
-  const artifactAutoPhases = new Set<number>(phases.filter((p) => p.type === 'auto' && p.resetable).map((p) => p.number));
+  // Artifact auto phases: auto phases that ALSO produce a viewable document
+  // (marked by the static .resetable flag). Sprint 5 (SPEC v3 §4.4): the auto
+  // detection uses the canonical autoPhasesOf(type); the artifact filter stays
+  // the .resetable FLAG on purpose — for dev-v2, resetablePhasesOf is the
+  // lock-dependent reset set (INV-9), a different concept than "this auto phase
+  // emits a document". Using it here would change the rendered artifact set for
+  // dev-v2 (out of UI-1 scope). Byte-identical to the prior `auto && .resetable`.
+  const artifactAutoPhases = useMemo(() => {
+    const auto = autoPhasesOf(historyProject?.pipelineType);
+    return new Set<number>(phases.filter((p) => auto.has(p.number) && p.resetable).map((p) => p.number));
+  }, [phases, historyProject?.pipelineType]);
 
   // Load messages into phaseMessages[phaseNumber] via the store action
   // PipelineChatView reads from the store's getCurrentMessages() / phaseMessages
@@ -279,21 +290,34 @@ function ActivePipelineView({ projectId }: ActivePipelineViewProps) {
           ? DEVELOPMENT_V2_PIPELINE_PHASES
           : PIPELINE_PHASES;
 
-  // ---- Dynamic Sets derived from phases array ----
+  // ---- Phase Sets from the canonical derivations (SPEC v3 §4.4, Sprint 5) ----
+  // Single source of truth = src/types/pipeline.ts. The prior `.type` literal
+  // filters are replaced by loopPhasesOf / conversationPhasesOf / autoPhasesOf so
+  // the page, store, ipc-handlers and engine all read the same definition (INV-21).
 
   const SPRINT_EXECUTION_PHASES = useMemo(
-    () => new Set<number>(phases.filter((p) => p.type === 'loop').map((p) => p.number)),
-    [phases],
+    () => loopPhasesOf(pipelineType),
+    [pipelineType],
   );
 
-  const ARTIFACT_AUTO_PHASES = useMemo(
-    () => new Set<number>(phases.filter((p) => p.type === 'auto' && p.resetable).map((p) => p.number)),
-    [phases],
-  );
+  // Auto phases that ALSO produce a viewable document. The auto detection uses
+  // the canonical autoPhasesOf(type); the artifact filter stays the static
+  // .resetable FLAG (NOT resetablePhasesOf — that is dev-v2's lock-dependent
+  // reset set, INV-9, a different concept). Byte-identical to `auto && .resetable`.
+  const ARTIFACT_AUTO_PHASES = useMemo(() => {
+    const auto = autoPhasesOf(pipelineType);
+    return new Set<number>(phases.filter((p) => auto.has(p.number) && p.resetable).map((p) => p.number));
+  }, [phases, pipelineType]);
 
+  // UI-1 (SPEC v3 §4.4): conversationPhasesOf includes the conversation-over-auto
+  // overrides (dev/feature phase 9, dev-v2 phase 12). The page now shows the chat
+  // input + loads history on those spec-review phases, ALIGNING the UI to the
+  // backend (which already treats them as conversational). This replaces the old
+  // pure `.type === 'conversation'` filter (which dropped 9/12) and the manual
+  // `=== 12` override below.
   const CONVERSATION_PHASES_SET = useMemo(
-    () => new Set<number>(phases.filter((p) => p.type === 'conversation').map((p) => p.number)),
-    [phases],
+    () => conversationPhasesOf(pipelineType),
+    [pipelineType],
   );
 
   const terminalProgressPhase = useMemo(
@@ -509,15 +533,15 @@ function ActivePipelineView({ projectId }: ActivePipelineViewProps) {
   const pausedByMaxLoops =
     rawStatus === 'paused_max_loops' || rawStatus === 'max_loops';
 
-  // All phases where the user can send messages (conversation phases derived from phases array).
-  // When awaitingUser=true and phase is NOT in this set, the chat input is hidden.
-  // dev-v2 phase 12 is statically type:'auto' (Spec Generation), but after the auto
-  // loop it transitions into a conversational spec-review (status 'awaiting-spec-review')
-  // driven by the dedicated pipe2-spec-validator. The user MUST be able to reply so the
-  // validator can edit SPEC.md. Mirror PipelineChatView.tsx 5.9 report-panel branch.
-  const isConversationPhase =
-    (currentPhase !== null && CONVERSATION_PHASES_SET.has(currentPhase)) ||
-    (pipelineType === 'development-v2' && currentPhase === 12);
+  // All phases where the user can send messages. Sprint 5 / UI-1 (SPEC v3 §4.4):
+  // CONVERSATION_PHASES_SET = conversationPhasesOf(type) already includes the
+  // conversation-over-auto overrides (dev/feature phase 9, dev-v2 phase 12), so
+  // the manual `=== 12` override is gone — the spec-review phases are covered by
+  // the canonical Set. dev-v2 phase 12 (Spec Generation) is statically type:'auto'
+  // but transitions into a conversational spec-review driven by pipe2-spec-validator;
+  // dev/feature phase 9 (Spec Generation) is the analogous spec-review. The user
+  // MUST be able to reply on all of them so the validator can edit SPEC.md.
+  const isConversationPhase = currentPhase !== null && CONVERSATION_PHASES_SET.has(currentPhase);
   // Fase conversacional INTERROMPIDA (ex: Lion fechado no meio da entrevista) e
   // RETOMAVEL: a fase nao acabou, o usuario precisa continuar conversando. O
   // backend sendMessage nao bloqueia 'interrupted' e retoma para 'running'.
@@ -723,6 +747,11 @@ function ActivePipelineView({ projectId }: ActivePipelineViewProps) {
             onClick={setViewMode}
           />
         </div>
+
+        {/* Driver do orquestrador (SPEC S8): badge "dirigindo" + autonomia +
+            Assumir/Retomar/Parar. Renderiza null quando nao ha drive de
+            orquestrador neste projeto. */}
+        <DriveControls projectId={projectId} />
 
         {/* Status indicator — mutually exclusive by construction.
           |------------------|----------------------|----------------------|

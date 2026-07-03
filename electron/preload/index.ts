@@ -1,6 +1,8 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import type { LionClawAPI, StreamChunk, ConfirmAction, AskQuestionRequest, AskQuestionResponse, AuditEntry, PipelineStreamChunk, PipelinePhaseChangedEvent, PipelineNotesUpdatedEvent, PipelineSprintCompleteEvent, PipelineProjectUpdatedEvent, ChatAttachment, IngestionProgress, IngestJob, PipelineConversationPhases, PipelinePhaseArtifact, SyncAgentsToOrchestratorRequest } from '../../src/types';
+import type { LionClawAPI, StreamChunk, ConfirmAction, AskQuestionRequest, AskQuestionResponse, AuditEntry, PipelineStreamChunk, PipelinePhaseChangedEvent, PipelineNotesUpdatedEvent, PipelineSprintCompleteEvent, PipelineProjectUpdatedEvent, ChatAttachment, IngestionProgress, IngestJob, PipelineConversationPhases, PipelinePhaseArtifact, SyncAgentsToOrchestratorRequest, DriveState } from '../../src/types';
 import type { PipelineAuditAgentProgressEvent, RepoManifest } from '../../src/types/pipeline';
+import type { RepoGraphStatusEvent } from '../../src/types/repo-graph';
+import type { DynamicWorkflowStreamChunk } from '../../src/types/dynamic-workflow';
 
 const api: LionClawAPI = {
   app: {
@@ -31,6 +33,7 @@ const api: LionClawAPI = {
     deleteSession: (sessionId) => ipcRenderer.invoke('chat:delete-session', sessionId),
     archiveSession: (sessionId) => ipcRenderer.invoke('chat:archive-session', sessionId),
     getActiveSession: () => ipcRenderer.invoke('chat:get-active-session'),
+    ensureSession: (preferredSessionId) => ipcRenderer.invoke('chat:ensure-session', { preferredSessionId }),
     compactSession: () => ipcRenderer.invoke('chat:compact-session'),
     clearSession: () => ipcRenderer.invoke('chat:clear-session'),
     onSessionsUpdated: (cb: () => void) => {
@@ -38,6 +41,16 @@ const api: LionClawAPI = {
       ipcRenderer.on('chat:sessions-updated', handler);
       return () => { ipcRenderer.removeListener('chat:sessions-updated', handler); };
     },
+    onCompactionActive: (cb: (payload: { isActive: boolean; modelLabel?: string; source?: 'lionclaw' }) => void) => {
+      const handler = (_: Electron.IpcRendererEvent, payload: { isActive: boolean; modelLabel?: string; source?: 'lionclaw' }) => cb(payload);
+      ipcRenderer.on('compaction:active', handler);
+      return () => { ipcRenderer.removeListener('compaction:active', handler); };
+    },
+  },
+  activity: {
+    // Activity Log v2 (SPEC K2 secao 5.7): hidratacao do painel por blocos no
+    // load/switch de sessao. Invoke one-shot — sem listener, sem cleanup.
+    getBlocks: (sessionId) => ipcRenderer.invoke('activity:get-blocks', sessionId),
   },
   agents: {
     list: () => ipcRenderer.invoke('agents:list'),
@@ -138,6 +151,8 @@ const api: LionClawAPI = {
     getEnabled: () => ipcRenderer.invoke('tools:get-enabled'),
     getBypass: () => ipcRenderer.invoke('tools:get-bypass'),
     setBypass: (enabled: boolean) => ipcRenderer.invoke('tools:set-bypass', enabled),
+    getTelegramArmed: () => ipcRenderer.invoke('tools:get-telegram-armed'),
+    setTelegramArmed: (enabled: boolean) => ipcRenderer.invoke('tools:set-telegram-armed', enabled),
   },
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),
@@ -260,8 +275,8 @@ const api: LionClawAPI = {
       ipcRenderer.invoke('voice:install-transcription-runtime'),
     speak: (text: string, voiceId?: string) => ipcRenderer.invoke('voice:speak', text, voiceId),
     speakLive: (text: string) => ipcRenderer.invoke('voice:speak-live', text),
-    speakCartesia: (text: string, voiceId?: string) =>
-      ipcRenderer.invoke('voice:speak-cartesia', text, voiceId),
+    speakCartesia: (text: string, voiceId?: string, language?: string) =>
+      ipcRenderer.invoke('voice:speak-cartesia', text, voiceId, language),
     readAudioFile: (path: string) => ipcRenderer.invoke('voice:read-audio-file', path),
     listVoices: () => ipcRenderer.invoke('voice:list-voices'),
     listCartesiaVoices: (options?: { q?: string; language?: string; limit?: number }) =>
@@ -275,6 +290,7 @@ const api: LionClawAPI = {
       allowedUserId: number;
       allowedUserName: string;
       notifyOnSchedulerTasks: boolean;
+      notifyOnDriveHandoff: boolean;
     }) => ipcRenderer.invoke('channels:save-telegram', config),
     toggle: (type: string, active: boolean) => ipcRenderer.invoke('channels:toggle', type, active),
     testTelegram: () => ipcRenderer.invoke('channels:test-telegram'),
@@ -502,7 +518,7 @@ const api: LionClawAPI = {
     getSecurityAgentStatus: (projectId: string) =>
       ipcRenderer.invoke('pipeline:get-security-agent-status', projectId),
     getAuditAgentsState: (projectId: string) =>
-      ipcRenderer.invoke('pipeline:get-audit-agents-state', projectId) as Promise<{ agents: Array<{ agentId: string; agentName: string; status: string; findingsCount?: number; costUsd: number; durationMs: number; model: string | null; runtime: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | null; startedAt?: string | null; completedAt?: string | null; filesAnalyzed: number; additionalFilesAfterStart: number; toolCallsCount: number }> } | { error: string }>,
+      ipcRenderer.invoke('pipeline:get-audit-agents-state', projectId) as Promise<{ agents: Array<{ agentId: string; agentName: string; status: string; findingsCount?: number; costUsd: number; durationMs: number; model: string | null; runtime: 'cloud' | 'local' | 'external' | 'codex' | 'zai' | 'minimax-tp' | 'kimi' | null; startedAt?: string | null; completedAt?: string | null; filesAnalyzed: number; additionalFilesAfterStart: number; toolCallsCount: number }> } | { error: string }>,
     deleteProject: (projectId: string) =>
       ipcRenderer.invoke('pipeline:delete-project', projectId),
     listProjects: () =>
@@ -532,6 +548,14 @@ const api: LionClawAPI = {
       const handler = (_: Electron.IpcRendererEvent, event: PipelineNotesUpdatedEvent) => cb(event);
       ipcRenderer.on('pipeline:notes-updated', handler);
       return () => { ipcRenderer.removeListener('pipeline:notes-updated', handler); };
+    },
+    // (I1 - SPEC drive-ux-pack) Canal NOVO 'pipeline:messages-updated' (R2:
+    // aditivo, sem rename): mensagens persistidas da fase mudaram (reply do
+    // drive); o pipeline-store re-busca o historico via loadPhaseHistory.
+    onMessagesUpdated: (cb: (data: { projectId: string; phase: number }) => void) => {
+      const handler = (_: Electron.IpcRendererEvent, data: { projectId: string; phase: number }) => cb(data);
+      ipcRenderer.on('pipeline:messages-updated', handler);
+      return () => { ipcRenderer.removeListener('pipeline:messages-updated', handler); };
     },
     onSprintComplete: (cb: (event: PipelineSprintCompleteEvent) => void) => {
       const handler = (_: Electron.IpcRendererEvent, event: PipelineSprintCompleteEvent) => cb(event);
@@ -661,6 +685,24 @@ const api: LionClawAPI = {
       return () => ipcRenderer.removeListener('codex:windows-prep-skipped', wrapped);
     },
   },
+  // SPEC-011 §10: namespace kimi:* (runtime Kimi nativo). Espelha codex:* nos 4
+  // canais de auth/diagnostico. Sem canais de warning/prep (Kimi nao tem aqui).
+  kimi: {
+    status: () => ipcRenderer.invoke('kimi:status'),
+    test: () => ipcRenderer.invoke('kimi:test'),
+    openLogin: () => ipcRenderer.invoke('kimi:open-login'),
+    setBinaryPath: (path: string) => ipcRenderer.invoke('kimi:set-binary-path', path),
+  },
+  // namespace claude-cli:* (runtime NATIVO Claude Code). Espelha codex:*/kimi:* nos 4
+  // canais de diagnostico/config. O Claude nasceu default e nunca teve menu; aqui o
+  // usuario consulta status/versao/auth, testa a conexao e aponta um path customizado
+  // do binario (caso o cli.js empacotado nao resolva, ex: node_modules em outro HD).
+  claudeCli: {
+    status: () => ipcRenderer.invoke('claude-cli:status'),
+    test: () => ipcRenderer.invoke('claude-cli:test'),
+    openLogin: () => ipcRenderer.invoke('claude-cli:open-login'),
+    setBinaryPath: (path: string) => ipcRenderer.invoke('claude-cli:set-binary-path', path),
+  },
   openDesign: {
     preflight: (projectId: string) => ipcRenderer.invoke('open-design:preflight', projectId),
     setup: (projectId: string, config: Record<string, unknown>) => ipcRenderer.invoke('open-design:setup', projectId, config),
@@ -698,6 +740,10 @@ const api: LionClawAPI = {
     ) => ipcRenderer.invoke('open-design:set-session-config', projectId, cfg),
     ensureSession: (projectId: string) =>
       ipcRenderer.invoke('open-design:ensure-session', projectId),
+    // (A2-bis) status de inicio da fase OD: { driveEngaged, startPending } pelos
+    // predicados canonicos do main. O renderer decide auto-iniciar vs CTA.
+    getStartStatus: (projectId: string) =>
+      ipcRenderer.invoke('open-design:get-start-status', projectId),
     onBootInstallStream: (handler: (event: import('../../src/types/open-design').BootInstallStreamEvent) => void): (() => void) => {
       const wrapped = (_event: unknown, payload: unknown): void => {
         handler(payload as import('../../src/types/open-design').BootInstallStreamEvent);
@@ -715,6 +761,107 @@ const api: LionClawAPI = {
   },
   pricing: {
     calculate: (input) => ipcRenderer.invoke('pricing:calculate', input),
+  },
+  // SPEC orchestrator-pipeline-control (S8): driver do orquestrador. Read/ops do
+  // drive + listener `drive:state-changed` (broadcast do coordenador, com cleanup).
+  drive: {
+    getState: (projectId: string) => ipcRenderer.invoke('drive:get-state', projectId),
+    start: (projectId: string, mode: 'semi' | 'full') =>
+      ipcRenderer.invoke('drive:start', projectId, mode),
+    assumir: (projectId: string) => ipcRenderer.invoke('drive:assumir', projectId),
+    stop: (projectId: string) => ipcRenderer.invoke('drive:stop', projectId),
+    resume: (projectId: string) => ipcRenderer.invoke('drive:resume', projectId),
+    setMode: (projectId: string, mode: 'semi' | 'full') =>
+      ipcRenderer.invoke('drive:set-mode', projectId, mode),
+    onStateChanged: (
+      cb: (payload: { projectId: string; drive: DriveState | null }) => void,
+    ): (() => void) => {
+      const handler = (_: Electron.IpcRendererEvent, payload: { projectId: string; drive: DriveState | null }) =>
+        cb(payload);
+      ipcRenderer.on('drive:state-changed', handler);
+      return () => { ipcRenderer.removeListener('drive:state-changed', handler); };
+    },
+  },
+  // SPEC spec-chat-repo-codegraph.md (secao 6): repo mode com CodeGraph no chat.
+  // 12 invokes (incl. `repo-graph:metrics`, D-5/A4) + listener
+  // `repo-graph:on-status` (broadcast do engine, com cleanup). build/update sao
+  // o UNICO caminho ate o writer (5.2/13.1).
+  repoGraph: {
+    list: () => ipcRenderer.invoke('repo-graph:list'),
+    addRepository: (rawPath: string) =>
+      ipcRenderer.invoke('repo-graph:add-repository', rawPath),
+    removeRepository: (repositoryId: string) =>
+      ipcRenderer.invoke('repo-graph:remove-repository', repositoryId),
+    getSessionState: (sessionId: string) =>
+      ipcRenderer.invoke('repo-graph:get-session-state', sessionId),
+    attachSession: (sessionId: string, repositoryId: string) =>
+      ipcRenderer.invoke('repo-graph:attach-session', sessionId, repositoryId),
+    detachSession: (sessionId: string) =>
+      ipcRenderer.invoke('repo-graph:detach-session', sessionId),
+    setPromptSuppressed: (sessionId: string, suppressed: boolean) =>
+      ipcRenderer.invoke('repo-graph:set-prompt-suppressed', sessionId, suppressed),
+    setGlobalPromptSuppressed: (repositoryId: string, suppressed: boolean) =>
+      ipcRenderer.invoke('repo-graph:set-global-prompt-suppressed', repositoryId, suppressed),
+    status: (repositoryId: string) =>
+      ipcRenderer.invoke('repo-graph:status', repositoryId),
+    metrics: () => ipcRenderer.invoke('repo-graph:metrics'),
+    build: (repositoryId: string, sessionId?: string | null) =>
+      ipcRenderer.invoke('repo-graph:build', repositoryId, sessionId ?? null),
+    update: (repositoryId: string, sessionId?: string | null) =>
+      ipcRenderer.invoke('repo-graph:update', repositoryId, sessionId ?? null),
+    onStatus: (cb: (event: RepoGraphStatusEvent) => void): (() => void) => {
+      const handler = (_: Electron.IpcRendererEvent, event: RepoGraphStatusEvent) => cb(event);
+      ipcRenderer.on('repo-graph:on-status', handler);
+      return () => { ipcRenderer.removeListener('repo-graph:on-status', handler); };
+    },
+  },
+  // SPEC-010 Dynamic Workflow Pipe (secao 14): namespace completo upfront (S01).
+  // 21 invokes `dynamic-workflow:*` + listener do broadcast
+  // `dynamic-workflow:stream` (onEvent, com cleanup - padrao drive acima).
+  // Assinaturas em DynamicWorkflowAPI (src/types/dynamic-workflow.ts).
+  dynamicWorkflow: {
+    createFromSpec: (data) =>
+      ipcRenderer.invoke('dynamic-workflow:create-from-spec', data),
+    createFromWorkflow: (data) =>
+      ipcRenderer.invoke('dynamic-workflow:create-from-workflow', data),
+    generateAndStart: (data) =>
+      ipcRenderer.invoke('dynamic-workflow:generate-and-start', data),
+    validate: (runId) => ipcRenderer.invoke('dynamic-workflow:validate', runId),
+    start: (runId) => ipcRenderer.invoke('dynamic-workflow:start', runId),
+    pause: (runId) => ipcRenderer.invoke('dynamic-workflow:pause', runId),
+    resume: (runId, opts) => ipcRenderer.invoke('dynamic-workflow:resume', runId, opts),
+    abort: (runId) => ipcRenderer.invoke('dynamic-workflow:abort', runId),
+    reopen: (runId) => ipcRenderer.invoke('dynamic-workflow:reopen', runId),
+    deleteRun: (runId) => ipcRenderer.invoke('dynamic-workflow:delete', runId),
+    sendMessage: (runId, message, attachments) =>
+      ipcRenderer.invoke('dynamic-workflow:send-message', runId, message, attachments),
+    intervene: (runId, intervention) =>
+      ipcRenderer.invoke('dynamic-workflow:intervene', runId, intervention),
+    requestReplan: (runId, request) =>
+      ipcRenderer.invoke('dynamic-workflow:request-replan', runId, request),
+    approveGate: (runId, gateId, decision) =>
+      ipcRenderer.invoke('dynamic-workflow:approve-gate', runId, gateId, decision),
+    resolveWithCloser: (runId, reason) =>
+      ipcRenderer.invoke('dynamic-workflow:resolve-with-closer', runId, reason),
+    sendCloserMessage: (runId, message) =>
+      ipcRenderer.invoke('dynamic-workflow:closer-message', runId, message),
+    finalizeWorkflow: (runId) =>
+      ipcRenderer.invoke('dynamic-workflow:finalize', runId),
+    getRun: (runId) => ipcRenderer.invoke('dynamic-workflow:get-run', runId),
+    getSnapshot: (runId) =>
+      ipcRenderer.invoke('dynamic-workflow:get-snapshot', runId),
+    listRuns: () => ipcRenderer.invoke('dynamic-workflow:list-runs'),
+    getNodes: (runId) => ipcRenderer.invoke('dynamic-workflow:get-nodes', runId),
+    getEvents: (runId) => ipcRenderer.invoke('dynamic-workflow:get-events', runId),
+    getArtifacts: (runId) =>
+      ipcRenderer.invoke('dynamic-workflow:get-artifacts', runId),
+    getMessages: (runId) =>
+      ipcRenderer.invoke('dynamic-workflow:get-messages', runId),
+    onEvent: (cb: (chunk: DynamicWorkflowStreamChunk) => void): (() => void) => {
+      const handler = (_: Electron.IpcRendererEvent, chunk: DynamicWorkflowStreamChunk) => cb(chunk);
+      ipcRenderer.on('dynamic-workflow:stream', handler);
+      return () => { ipcRenderer.removeListener('dynamic-workflow:stream', handler); };
+    },
   },
 };
 

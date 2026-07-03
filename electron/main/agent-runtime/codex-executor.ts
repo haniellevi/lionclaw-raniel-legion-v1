@@ -26,11 +26,11 @@ import {
 } from '../db';
 import { emitIPC } from '../pipeline-shared/ipc-emitter';
 import {
-  createCodexSession,
   CodexAuthError,
   CodexUnavailableError,
   type CodexResponse,
 } from '../codex-bridge';
+import { resolveCodexSessionForRun } from './codex-session-factory';
 import {
   countActionableIssues,
   detectCodexWindowsIssues,
@@ -235,22 +235,33 @@ async function run(
     // SPEC Camada 2 Fluxo B + Camada 3: pre-flight Windows. Mac no-op.
     runPreFlight(req);
 
-    session = await createCodexSession({
-      model: agent.codexConfig.model,
-      cwd: req.cwd,
-      systemPrompt: appendCodexTerminalGuardrails(config.systemPrompt),
-      // Full bypass per SPEC D3: codex never asks the user for permission. Combined
-      // with the bridge's auto-approve safety net (any approval_request is silently
-      // approved), zero prompts ever surface in LionClaw.
-      approvalPolicy: 'never',
-      sandbox: agent.codexConfig.sandbox ?? 'workspace-write',
-      reasoningEffort: agent.codexConfig.reasoningEffort,
-      // 2h hard timeout. Coder/Evaluator de sprints reais editam 5-15 arquivos,
-      // rodam testes/typecheck/build, podendo levar 30-60min. 10min original
-      // matava no meio do trabalho. Ver BUGFIXTESTESV1.md (timeout pos-Bug #7).
-      timeoutMs: 7_200_000,
-      // S4.3 (Onda 4): isolamento de pool por projeto.
-      projectId: req.projectId,
+    // SPEC-011 S9: select legacy bridge vs official App Server driver via the single per-surface
+    // factory. With the flag OFF (default) this is byte-identical to the legacy createCodexSession
+    // call below (bridgeOptions is the EXACT same option set, and it OMITS ownerKind so the bridge's
+    // legacy 'pipeline' default is preserved - see codex-session-factory + SPRINT-S9 T3). surface =
+    // 'pipeline' when the caller claims the session (pipeline-owned), else 'agent-scoped' (standalone
+    // agent run). The flag is read ONCE here at session-create; a continuation turn reuses this same
+    // session (req.codexSession), never re-resolves.
+    session = await resolveCodexSessionForRun({
+      surface: req.onCodexSessionCreated ? 'pipeline' : 'agent-scoped',
+      mcpProfile: req.onCodexSessionCreated ? 'pipeline' : 'agent-scoped',
+      bridgeOptions: {
+        model: agent.codexConfig.model,
+        cwd: req.cwd,
+        systemPrompt: appendCodexTerminalGuardrails(config.systemPrompt),
+        // Full bypass per SPEC D3: codex never asks the user for permission. Combined
+        // with the bridge's auto-approve safety net (any approval_request is silently
+        // approved), zero prompts ever surface in LionClaw.
+        approvalPolicy: 'never',
+        sandbox: agent.codexConfig.sandbox ?? 'workspace-write',
+        reasoningEffort: agent.codexConfig.reasoningEffort,
+        // 2h hard timeout. Coder/Evaluator de sprints reais editam 5-15 arquivos,
+        // rodam testes/typecheck/build, podendo levar 30-60min. 10min original
+        // matava no meio do trabalho. Ver BUGFIXTESTESV1.md (timeout pos-Bug #7).
+        timeoutMs: 7_200_000,
+        // S4.3 (Onda 4): isolamento de pool por projeto.
+        projectId: req.projectId,
+      },
     });
     // Notify caller so it can cache the session for subsequent turns.
     req.onCodexSessionCreated?.(session);

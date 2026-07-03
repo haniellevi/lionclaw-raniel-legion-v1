@@ -12,7 +12,9 @@ interface CartesiaVoice {
 
 interface CartesiaVoiceSelectorProps {
   selectedVoiceId?: string;
-  onSelect: (voiceId: string) => void;
+  // language = idioma nativo da voz, persistido junto p/ a sintese casar com a voz
+  // (evita voz inglesa pronunciando PT com sotaque estranho).
+  onSelect: (voiceId: string, language?: string) => void;
 }
 
 export function CartesiaVoiceSelector({ selectedVoiceId, onSelect }: CartesiaVoiceSelectorProps) {
@@ -65,7 +67,12 @@ export function CartesiaVoiceSelector({ selectedVoiceId, onSelect }: CartesiaVoi
     }
 
     setPlayingId(voice.id);
-    window.lionclaw.voice.speakCartesia('Ola! Eu sou uma voz da Cartesia para conversas em tempo real.', voice.id)
+    // Preview no idioma da PROPRIA voz (senao uma voz inglesa lendo PT soa errado).
+    const previewText =
+      voice.language === 'en'
+        ? 'Hi! I am a Cartesia voice for real-time conversations.'
+        : 'Ola! Eu sou uma voz da Cartesia para conversas em tempo real.';
+    window.lionclaw.voice.speakCartesia(previewText, voice.id, voice.language)
       .then((result) => {
         const audio = new Audio(`data:audio/mpeg;base64,${result.base64}`);
         audio.onended = () => setPlayingId(null);
@@ -133,7 +140,7 @@ export function CartesiaVoiceSelector({ selectedVoiceId, onSelect }: CartesiaVoi
           {voices.map((voice) => (
             <div
               key={voice.id}
-              onClick={() => onSelect(voice.id)}
+              onClick={() => onSelect(voice.id, voice.language)}
               className={`flex items-center justify-between px-3 py-2.5 rounded-lg cursor-pointer transition-colors ${
                 selectedVoiceId === voice.id
                   ? 'bg-amber-600/20 border border-amber-500/30'

@@ -16,6 +16,7 @@ import { ApiKeyStatusIndicator } from './ApiKeyStatusIndicator';
 import type { ApiKeyStatus } from './ApiKeyStatusIndicator';
 import { ContextWindowDisplay } from './ContextWindowDisplay';
 import { CODEX_MODELS, CODEX_DEFAULT_MODEL, CODEX_REASONING_EFFORT } from '@/constants/codex-models';
+import { KIMI_MODELS_BY_AUTH, KIMI_DEFAULT_MODEL as KIMI_DEFAULT_MODEL_CONST } from '@/constants/kimi-models';
 import { CLAUDE_COMPAT_PRESETS } from '@/constants/claude-compat-presets';
 import { CLAUDE_MODELS } from '@/constants/claude-models';
 
@@ -38,6 +39,11 @@ const ZAI_DEFAULT_MODEL = ZAI_MODELS[0]?.id ?? 'glm-4.7';
 
 const MINIMAX_TP_MODELS = CLAUDE_COMPAT_PRESETS.find((p) => p.id === 'minimax')?.models ?? [];
 const MINIMAX_TP_DEFAULT_MODEL = MINIMAX_TP_MODELS[0]?.id ?? 'MiniMax-M2.7';
+
+// SPEC-011 §6.4 / §10 / decision 4: catalogo Kimi nativo, vindo de
+// src/constants/kimi-models.ts. Kimi e FULL ASSINATURA: o unico modelo e
+// kimi-code/kimi-for-coding (assinatura via /login).
+const KIMI_DEFAULT_MODEL = KIMI_DEFAULT_MODEL_CONST;
 
 const EFFORT_OPTIONS = [
   { value: 'low', label: 'Low' },
@@ -134,6 +140,11 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
   const [minimaxTpStatus, setMinimaxTpStatus] = useState<ProviderStatusEntry | null>(null);
   const [minimaxTpChecking, setMinimaxTpChecking] = useState(false);
 
+  // Kimi-specific (SPEC-011 §10: model picker stub; no availability call in S1)
+  const [kimiModel, setKimiModel] = useState<string>(
+    agent?.runtime === 'kimi' ? (agent.model || KIMI_DEFAULT_MODEL) : KIMI_DEFAULT_MODEL,
+  );
+
   // Local-specific
   const [localProvider, setLocalProvider] = useState<string>(agent?.localConfig?.provider || 'ollama');
   const [localBaseUrl, setLocalBaseUrl] = useState(agent?.localConfig?.baseUrl || 'http://localhost:11434');
@@ -214,6 +225,34 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
   useEffect(() => {
     if (runtime === 'codex') void refreshCodexStatus();
   }, [runtime, refreshCodexStatus]);
+
+  // Kimi connection status (SPEC-011 §6.4 / §10). Espelha refreshCodexStatus
+  // (install/auth/version), estendido com authMode. Kimi e FULL ASSINATURA: o
+  // unico modo e 'subscription'. NAO usa refreshMinimaxTpStatus (probe
+  // connected/disconnected, sem version/auth).
+  const [kimiStatus, setKimiStatus] = useState<{
+    installed: boolean;
+    version: string | null;
+    authenticated: boolean;
+    authMode: 'subscription' | 'none';
+  } | null>(null);
+
+  const refreshKimiStatus = useCallback(async () => {
+    try {
+      const status = await window.lionclaw.kimi.status();
+      setKimiStatus(status);
+      // Kimi e full assinatura: o unico modelo selecionavel e o de assinatura.
+      // Mantem o value do <select> casando com a <option> renderizada.
+      const subSlug = KIMI_MODELS_BY_AUTH.subscription[0].slug;
+      setKimiModel((cur) => (cur === subSlug ? cur : subSlug));
+    } catch {
+      setKimiStatus({ installed: false, version: null, authenticated: false, authMode: 'none' });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (runtime === 'kimi') void refreshKimiStatus();
+  }, [runtime, refreshKimiStatus]);
 
   const refreshZaiStatus = useCallback(async () => {
     setZaiChecking(true);
@@ -567,9 +606,11 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
     systemPrompt: '',
     model: runtime === 'minimax-tp'
       ? minimaxTpModel
-      : runtime === 'zai'
-        ? zaiModel
-        : cloudModel,
+      : runtime === 'kimi'
+        ? kimiModel
+        : runtime === 'zai'
+          ? zaiModel
+          : cloudModel,
     allowedTools: [],
     mcpServers: [],
     isActive: true,
@@ -644,9 +685,11 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
               ? codexModel
               : runtime === 'minimax-tp'
                 ? minimaxTpModel
-                : runtime === 'zai'
-                  ? zaiModel
-                  : cloudModel,
+                : runtime === 'kimi'
+                  ? kimiModel
+                  : runtime === 'zai'
+                    ? zaiModel
+                    : cloudModel,
         allowedTools:
           runtime === 'local' && localMode === 'simple'
             ? []
@@ -769,6 +812,7 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
               <option value="cloud">Cloud (Claude SDK)</option>
               <option value="zai">Z.ai (GLM via assinatura)</option>
               <option value="minimax-tp">MiniMax TokenPlan</option>
+              <option value="kimi">Kimi (assinatura via CLI)</option>
               <option value="local">Local (Ollama / LM Studio)</option>
               <option value="external">External (OpenRouter, OpenAI, Custom)</option>
               <option value="codex">Codex (OpenAI via OAuth)</option>
@@ -1074,6 +1118,64 @@ export function AgentFormModal({ mode, agent, existingSquads = [], onSave, onClo
               <div className="p-2 rounded-lg bg-zinc-800/50 border border-zinc-700/50">
                 <p className="text-xs text-zinc-500">
                   Usa o Claude Agent SDK em processo separado apontando para MiniMax. Tools, MCPs e Skills do LionClaw continuam disponiveis para este runtime. Custo exibido e estimativa equivalente pay-as-you-go.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* KIMI SECTION (SPEC-011 §10: model picker stub; status/login em S3) */}
+          {runtime === 'kimi' && (
+            <div className="space-y-4 p-3 rounded-lg border border-zinc-700 bg-zinc-800/30">
+              <h5 className="text-xs font-medium text-teal-400 uppercase tracking-wide">Configuracao Kimi</h5>
+
+              {/* Modelo: Kimi e full assinatura, o unico modelo e
+                  kimi-code/kimi-for-coding (assinatura via /login). */}
+              <div>
+                <label className="block text-xs text-zinc-400 mb-1">Modelo</label>
+                <select
+                  value={kimiModel}
+                  onChange={(e) => setKimiModel(e.target.value)}
+                  className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-500/50 transition-colors"
+                >
+                  {KIMI_MODELS_BY_AUTH.subscription.map((m) => (
+                    <option key={m.slug} value={m.slug}>
+                      {m.label}: {m.description}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Indicador de status (live via IPC). Espelha o bloco do Codex.
+                  Kimi e full assinatura: o unico estado conectado e 'subscription'. */}
+              <div className="p-2 rounded-lg bg-zinc-800 border border-zinc-700">
+                {kimiStatus === null ? (
+                  <p className="text-xs text-zinc-500">Verificando status do Kimi...</p>
+                ) : !kimiStatus.installed ? (
+                  <div className="flex items-center gap-2">
+                    <span className="w-2 h-2 rounded-full bg-red-500" />
+                    <p className="text-xs text-red-400">Kimi CLI nao instalado</p>
+                  </div>
+                ) : kimiStatus.authMode === 'none' ? (
+                  <div className="flex items-center gap-2">
+                    <span className="w-2 h-2 rounded-full bg-yellow-500" />
+                    <p className="text-xs text-yellow-400">
+                      Kimi instalado{kimiStatus.version ? ` (${kimiStatus.version})` : ''}: nao autenticado
+                    </p>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <span className="w-2 h-2 rounded-full bg-green-500" />
+                    <p className="text-xs text-green-400">
+                      Kimi conectado via assinatura
+                      {kimiStatus.version ? ` (${kimiStatus.version})` : ''}
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              <div className="p-2 rounded-lg bg-zinc-800/50 border border-zinc-700/50">
+                <p className="text-xs text-zinc-500">
+                  Runtime Kimi nativo via CLI, full assinatura. Autentique em Configuracoes &gt; Provedores externos &gt; Kimi CLI (/login). O custo exibido e uma estimativa equivalente pay-as-you-go.
                 </p>
               </div>
             </div>

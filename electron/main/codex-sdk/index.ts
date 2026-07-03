@@ -20,17 +20,30 @@ import { createLogger } from "../logger";
 import {
   createSession,
   getActiveChatSession,
+  getSession,
   getSessionMessages,
   getSetting,
+  getTurnIndexForUserMessage,
+  getLatestUserTurnIndex,
   insertAuditEntry,
   insertMessage,
+  updateSessionTokens,
 } from "../db";
+import type { CodexToolUseMeta } from "../codex-bridge";
 import type { QueryOptions } from "../orchestrator";
 import type { OrchestratorSelection } from "../orchestrator-selection";
 import type { ArtifactData, AuditEntry, StreamChunk } from "../../../src/types";
 import { buildCodexHistoryPreamble } from "./history";
 import { createChatCodexSession } from "./session";
 import { createCodexStreamTranslator } from "./stream-translator";
+import { ensureInitialSessionTitle, generateSessionTitle } from "../title-generator";
+import { calculateCost } from "../pricing";
+// (A3) FINDING-1/AC-6 (linha codex): chat codex repo-aware — RepoChatContext do
+// turno (hook F6), validacao do canonical root (13.2) e baseline prefetch
+// (repo_graph_minimal_context) injetado no turno.
+import { getRepoGraphTurnContext } from "../repo-graph/turn-context";
+import { validateRepoRootPath } from "../repo-graph/validate-root";
+import { prefetchRepoGraphTurnContext } from "../repo-graph/minimal-context";
 import { recordCompletedMainChatTurn } from "../dreaming-turn-engine";
 import {
   completeOnboardingFromPersistedProfile,
@@ -154,14 +167,41 @@ export async function executeCodexSdkQuery(
   // Claude SDK contract: the DB record exists for every user turn even
   // if the model call later errors.
   const displayContent = options.displayMessage ?? message;
-  try {
-    insertMessage(sessionId, "user", displayContent);
-    logger.debug(
-      { queryId, sessionId, displayChars: displayContent.length },
-      "Codex SDK user message persisted",
-    );
-  } catch (err) {
-    logger.warn({ err, queryId, sessionId }, "failed to persist user message");
+  // SPEC K2 v2 (secao 5.2): turnIndex DERIVADO DO DB (fonte unica = backend).
+  // No insert da user message usamos getTurnIndexForUserMessage (posicao 1-based);
+  // numa falha de persistencia, fallback p/ getLatestUserTurnIndex. O codex nao
+  // tem retry/_forceNewSession proprio aqui (sempre insere a user message).
+  // K1/R3 (pipe-control): turno semeado pelo drive do orquestrador NAO vira bolha de
+  // user; so a resposta do assistant streama. Reutiliza o ultimo turno (NAO incrementa).
+  const skipUserPersistence =
+    options.origin === "system-event" || options.skipUserMessagePersistence === true;
+  let currentTurnIndex = 0;
+  if (skipUserPersistence) {
+    try {
+      currentTurnIndex = getLatestUserTurnIndex(sessionId);
+    } catch {
+      currentTurnIndex = 0;
+    }
+  } else {
+    try {
+      const userMessageId = insertMessage(sessionId, "user", displayContent);
+      currentTurnIndex = getTurnIndexForUserMessage(sessionId, userMessageId);
+      // Title parity with the other chat runtimes: set a fallback title from the first user message
+      // immediately (no-op if a title exists or the session is scheduled/telegram). codex-sdk did
+      // neither before, so Codex chat never auto-titled (bridge AND official).
+      ensureInitialSessionTitle(sessionId, displayContent);
+      logger.debug(
+        { queryId, sessionId, displayChars: displayContent.length, turnIndex: currentTurnIndex },
+        "Codex SDK user message persisted",
+      );
+    } catch (err) {
+      logger.warn({ err, queryId, sessionId }, "failed to persist user message");
+      try {
+        currentTurnIndex = getLatestUserTurnIndex(sessionId);
+      } catch {
+        currentTurnIndex = 0;
+      }
+    }
   }
 
   const abort = new AbortController();
@@ -180,6 +220,7 @@ export async function executeCodexSdkQuery(
   const collectedArtifacts: ArtifactData[] = [];
   const translator = createCodexStreamTranslator({
     sessionId,
+    turnIndex: currentTurnIndex,
     emit,
     subagent: options.agentId,
     onArtifact: (artifact) => {
@@ -187,6 +228,28 @@ export async function executeCodexSdkQuery(
     },
     onAuditEntry: (entry) => sendLogEntry(getWindow, entry),
   });
+
+  // ---- (A3) FINDING-1/AC-6: chat codex repo-aware (SPEC 10.4) ----
+  // Com repo ativo + graph ready/stale (RepoChatContext setado pelo hook F6 do
+  // orchestrator): (a) canonical root RE-VALIDADO via validateRepoRootPath
+  // (13.2); (b) sessao codex do CHAT criada com cwd = canonical root via o
+  // `opts.cwd` JA EXISTENTE do bridge (cwdOverride explicito; getAgentCwd
+  // INTOCADO, Y3; codex-bridge.ts nao e reaberto). SEM repo (ou graph
+  // ausente/building): repoCtx e null e o caminho atual segue byte-identico
+  // (sem cwdOverride, sem baseline).
+  const repoCtx = isOnboarding ? null : getRepoGraphTurnContext();
+  let repoCwdOverride: string | undefined;
+  if (repoCtx) {
+    const validated = validateRepoRootPath(repoCtx.canonicalRootPath);
+    if ("error" in validated) {
+      logger.warn(
+        { queryId, sessionId, error: validated.error },
+        "repo-graph: canonical root invalido; sessao codex segue SEM cwdOverride",
+      );
+    } else {
+      repoCwdOverride = validated.canonicalRootPath;
+    }
+  }
 
   let session;
   try {
@@ -199,6 +262,7 @@ export async function executeCodexSdkQuery(
       model: selection.model,
       agentId: options.agentId,
       isOnboarding,
+      cwdOverride: repoCwdOverride,
     });
     logger.info({ queryId, sessionId }, "Chat Codex session created");
   } catch (err) {
@@ -239,9 +303,24 @@ export async function executeCodexSdkQuery(
   const historyTurns = historyPreamble
     ? historyPreamble.split("\n\n").length
     : 0;
-  const prompt = historyPreamble
+  // (A3) FINDING-1 (c)/(d): baseline prefetch do turno. O prefetch consulta
+  // repo_graph_minimal_context e REGISTRA repo_graph_turn_usage com source
+  // 'prefetch' (uso efetivo) ou 'runtime-limited' 1x/turno (falha) — best
+  // effort, nunca lanca. Sem repo ativo retorna null e o prompt fica
+  // byte-identico ao atual. MCP direto no codex so vira primario se o smoke
+  // da A4 validar (10.4); ate la o prefetch e o baseline.
+  let repoBaseline: string | null = null;
+  if (repoCtx) {
+    const prefetched = await prefetchRepoGraphTurnContext(message, {
+      emitChunk: (chunk) =>
+        sendStream(getWindow, options.silent, { ...chunk, sessionId }),
+    });
+    repoBaseline = prefetched?.renderedMarkdown ?? null;
+  }
+  const basePrompt = historyPreamble
     ? `Conversation so far:\n${historyPreamble}\n\nNew user message:\n${message}`
     : message;
+  const prompt = repoBaseline ? `${repoBaseline}\n\n${basePrompt}` : basePrompt;
   logger.info(
     {
       queryId,
@@ -307,16 +386,18 @@ export async function executeCodexSdkQuery(
       }
       translator.callbacks.onReasoning?.(delta);
     },
-    onToolUse: (tool: string) => {
+    onToolUse: (tool: string, meta?: CodexToolUseMeta) => {
       if (!firstToolLogged) {
         firstToolLogged = true;
         logger.info({ queryId, sessionId, tool }, "Codex SDK first tool call");
       }
-      translator.callbacks.onToolUse?.(tool);
+      // SPEC K2 v2 (secao 5.5): repassa `meta` (callId/kind) do bridge ao
+      // translator — sem isso o id estavel da atividade se perderia aqui.
+      translator.callbacks.onToolUse?.(tool, meta);
     },
-    onToolUseComplete: (tool: string, result: unknown) => {
+    onToolUseComplete: (tool: string, result: unknown, meta?: { callId?: string }) => {
       logger.debug({ queryId, sessionId, tool }, "Codex SDK tool completed");
-      translator.callbacks.onToolUseComplete?.(tool, result);
+      translator.callbacks.onToolUseComplete?.(tool, result, meta);
     },
   };
 
@@ -380,6 +461,35 @@ export async function executeCodexSdkQuery(
           messageMetadata,
         );
         recordCompletedMainChatTurn(sessionId, getWindow);
+        // Token + title persistence parity (claude-compat-sdk:1465-1552). codex-sdk persisted
+        // NEITHER, so Codex chat (bridge AND official) showed zero accumulated session tokens and
+        // never generated a real title. updateSessionTokens is additive (per-turn totals).
+        try {
+          const u = response.usage;
+          if (u.inputTokens > 0 || u.outputTokens > 0) {
+            const costUsd = calculateCost(
+              selection.model,
+              u.inputTokens,
+              u.outputTokens,
+              u.cachedInputTokens,
+              0,
+            );
+            updateSessionTokens(sessionId, u.inputTokens, u.outputTokens, costUsd);
+          }
+          const session = getSession(sessionId);
+          if (session && session.type !== "scheduled" && session.type !== "telegram") {
+            const msgs = getSessionMessages(session.id);
+            const assistantCount = msgs.filter((m) => m.role === "assistant").length;
+            const shouldGenerateTitle = !session.title || assistantCount === 1;
+            if (shouldGenerateTitle && msgs.length >= 2) {
+              void generateSessionTitle(session.id).catch((err) =>
+                logger.error({ err, queryId, sessionId }, "Codex: title generation failed"),
+              );
+            }
+          }
+        } catch (err) {
+          logger.warn({ err, queryId, sessionId }, "Codex: token/title persistence failed");
+        }
       } catch (err) {
         logger.warn(
           { err, queryId, sessionId },

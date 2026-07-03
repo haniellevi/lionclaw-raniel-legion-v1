@@ -26,6 +26,8 @@ import {
   getAllAgents,
   getSessionMessages,
   insertMessage,
+  getTurnIndexForUserMessage,
+  getLatestUserTurnIndex,
   getSetting,
 } from '../db';
 import { ensureInitialSessionTitle } from '../title-generator';
@@ -57,7 +59,9 @@ import { createLmStudioAdapter } from './adapters/lmstudio';
 import { createOpenAiCompatibleAdapter } from './adapters/openai-compatible';
 import { createGoogleGenAiAdapter } from './adapters/google-genai';
 import { compactIfNeeded } from './compaction';
-import { buildSystemPrompt } from '../prompt-builder';
+import { buildSystemPrompt, buildPipelineControlSection } from '../prompt-builder';
+// (A2) secao condicional do repo ativo do turno (SPEC spec-chat-repo-codegraph.md).
+import { getRepoGraphPromptSection } from '../prompt-builder-repo-graph';
 import {
   completeOnboardingFromConversationMessages,
   completeOnboardingFromUserProfileMessage,
@@ -184,11 +188,33 @@ export async function executeLionSdkQuery(
   }
 
   const displayContent = options.displayMessage ?? message;
-  try {
-    insertMessage(sessionId, 'user', displayContent);
-    ensureInitialSessionTitle(sessionId, displayContent);
-  } catch (e) {
-    logger.warn({ err: e, sessionId }, 'failed to persist user message');
+  // SPEC K2 v2 (secao 5.2): turnIndex DERIVADO DO DB (fonte unica = backend). No
+  // insert da user message usamos getTurnIndexForUserMessage (posicao 1-based);
+  // numa falha de persistencia, fallback p/ getLatestUserTurnIndex.
+  // K1/R3 (pipe-control): turno semeado pelo drive do orquestrador NAO vira bolha de
+  // user; so a resposta do assistant streama. Reutiliza o ultimo turno (NAO incrementa).
+  const skipUserPersistence =
+    options.origin === 'system-event' || options.skipUserMessagePersistence === true;
+  let currentTurnIndex = 0;
+  if (skipUserPersistence) {
+    try {
+      currentTurnIndex = getLatestUserTurnIndex(sessionId);
+    } catch {
+      currentTurnIndex = 0;
+    }
+  } else {
+    try {
+      const userMessageId = insertMessage(sessionId, 'user', displayContent);
+      currentTurnIndex = getTurnIndexForUserMessage(sessionId, userMessageId);
+      ensureInitialSessionTitle(sessionId, displayContent);
+    } catch (e) {
+      logger.warn({ err: e, sessionId }, 'failed to persist user message');
+      try {
+        currentTurnIndex = getLatestUserTurnIndex(sessionId);
+      } catch {
+        currentTurnIndex = 0;
+      }
+    }
   }
 
   let adapter: LionAdapter;
@@ -273,7 +299,11 @@ export async function executeLionSdkQuery(
 
   // Build catalogs + system prompt. During onboarding, keep Lion-SDK aligned
   // with Claude/Codex paths: plain interview prompt, no tools, no MCP catalog.
-  const toolSchemas = isOnboarding ? [] : LION_TOOL_SCHEMAS;
+  // pipeline-control (I6, cleanup "um MCP so"): as tools `pipeline_*` nao sao
+  // mais nativas no Lion; o orquestrador as invoca via mcp_call no subprocess
+  // `lionclaw-pipeline-control` (anuncio via buildPipelineControlSection abaixo).
+  const orchestratorToolSchemas = [...LION_TOOL_SCHEMAS];
+  const toolSchemas = isOnboarding ? [] : orchestratorToolSchemas;
   const systemPrompt = isOnboarding
     ? buildSystemPrompt(undefined, { mode: 'full', isOnboarding: true })
     : (() => {
@@ -287,13 +317,17 @@ export async function executeLionSdkQuery(
           LION_SDK_SYSTEM_PROMPT_V1,
           buildLionRuntimeContextPrompt(),
           buildLionToolCatalogPrompt(
-            LION_TOOL_SCHEMAS.map((t) => ({ name: t.name, description: t.description })),
+            orchestratorToolSchemas.map((t) => ({ name: t.name, description: t.description })),
           ),
+          buildPipelineControlSection(),
+          // (A2) secao condicional do repo ativo do turno ('' sem repo, AC-1;
+          // filtrada abaixo). Setada pelo hook F6 do orchestrator.
+          getRepoGraphPromptSection(),
           buildLionMcpCatalogPrompt(mcpCatalog),
           buildLionSkillCatalogPrompt(skills),
           buildLionSubagentCatalogPrompt(agents),
         ];
-        return systemPromptParts.join('\n\n---\n\n');
+        return systemPromptParts.filter((part) => part.trim() !== '').join('\n\n---\n\n');
       })();
 
   // Resolver adapter/modelo de compactacao (pode ser diferente do primario).
@@ -404,6 +438,7 @@ export async function executeLionSdkQuery(
 
   const translator = createLionStreamTranslator({
     sessionId,
+    turnIndex: currentTurnIndex,
     emit,
     subagent: options.agentId,
   });

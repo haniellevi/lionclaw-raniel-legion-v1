@@ -34,6 +34,7 @@ vi.mock('../../db', () => ({
   getAllAgents: () => [],
   getActiveAgent: () => undefined,
   getAllMCPServers: () => [],
+  getPermissionBypass: () => false,
 }));
 
 vi.mock('../../paths', () => ({
@@ -44,6 +45,7 @@ vi.mock('../../paths', () => ({
 
 vi.mock('../../prompt-builder', () => ({
   buildSystemPrompt: () => 'lion-system-prompt-stub',
+  loadGeneratedAgentContext: () => 'claude-md-persona-stub',
 }));
 
 vi.mock('which', () => ({

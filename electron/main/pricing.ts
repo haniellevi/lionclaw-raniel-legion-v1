@@ -7,6 +7,10 @@ export const MODEL_PRICING: Record<string, { input: number; output: number; cach
   'sonnet': { input: 3.00, output: 15.00, cacheRead: 0.30, cacheCreation: 3.75 },
   'opus': { input: 5.00, output: 25.00, cacheRead: 0.50, cacheCreation: 6.25 },
   'haiku': { input: 1.00, output: 5.00, cacheRead: 0.10, cacheCreation: 1.25 },
+  // Claude Fable 5 (I7, spec-drive-ux-pack V1): preco publicado oficial.
+  // Entrada explicita obrigatoria: sem ela o fallback por keyword ('claude')
+  // cairia em pricing de sonnet, subestimando o custo.
+  'claude-fable-5': { input: 10.00, output: 50.00, cacheRead: 1.00, cacheCreation: 12.50 },
   'claude-opus-4-8': { input: 5.00, output: 25.00, cacheRead: 0.50, cacheCreation: 6.25 },
   'claude-opus-4-7': { input: 5.00, output: 25.00, cacheRead: 0.50, cacheCreation: 6.25 },
   'claude-opus-4-6': { input: 5.00, output: 25.00, cacheRead: 0.50, cacheCreation: 6.25 },
@@ -51,6 +55,8 @@ export const MODEL_PRICING: Record<string, { input: number; output: number; cach
   'glm-4.7':      { input: 0.38,  output: 1.74,  cacheRead: 0, cacheCreation: 0 },
   'glm-4.5-air':  { input: 0.14,  output: 0.56,  cacheRead: 0, cacheCreation: 0 },
   'glm-5.1':      { input: 1.00,  output: 4.00,  cacheRead: 0, cacheCreation: 0 },
+  // GLM-5.2: preco PLACEHOLDER (espelha o GLM-5.1) ate o dono confirmar o valor real na Z.ai.
+  'glm-5.2':      { input: 1.00,  output: 4.00,  cacheRead: 0, cacheCreation: 0 },
   'glm-5-turbo':  { input: 0.50,  output: 2.00,  cacheRead: 0, cacheCreation: 0 },
 
   // MiniMax (oficial — platform.minimax.io/document/Pricing)
@@ -112,6 +118,22 @@ export const MODEL_PRICING: Record<string, { input: number; output: number; cach
 
   // Gemini 2.5 Pro Preview e Gemini 2.5 Flash Preview ficam com pricingKey: null
   // no catalogo ate pricing oficial ser trazido.
+
+  // Kimi nativo (runtime 'kimi', SPEC-011 §6.4/§7) - Moonshot Platform (oficial).
+  // Kimi e FULL ASSINATURA (via CLI /login). O modelo subjacente do "Kimi for
+  // Coding" e o mesmo kimi-k2.7-code da plataforma Moonshot, cujas rates servem
+  // de base para a estimativa PAYG-equivalente da assinatura (decisao 8).
+  // Rates kimi-k2.7-code: cache miss (input) $0.95, cache hit (cacheRead) $0.16,
+  // output $4.00 (mesma familia k2 do entry 'kimi-k2.6' acima).
+  // NOTA: chaves LOWERCASE porque calculateCost normaliza o modelo para lowercase
+  // antes do lookup. Nenhuma das duas contem 'opus'/'haiku'/'sonnet'/'claude',
+  // entao sem estas entradas calculateCost cairia no fallback zero (L218-220).
+  // - 'kimi-for-coding' (assinatura): custo e estimativa PAYG-equivalente, marcada
+  //   nao-cobrada via costEstimationKind no executor (igual MiniMax TokenPlan).
+  // - 'kimi-k2.7-code': entry de PRECO usado SO como base de custo (KIMI_PRICING_MODEL
+  //   remapeia 'kimi-code/kimi-for-coding' para ele no calculo da estimativa).
+  'kimi-for-coding': { input: 0.95, output: 4.00, cacheRead: 0.16, cacheCreation: 0 },
+  'kimi-k2.7-code':  { input: 0.95, output: 4.00, cacheRead: 0.16, cacheCreation: 0 },
 };
 
 // Pricing para OpenAI-compat presets (lion-sdk, provider openai-compatible).

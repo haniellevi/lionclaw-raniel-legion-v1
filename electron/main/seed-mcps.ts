@@ -9,8 +9,9 @@
  * Os wrappers sao gerados por install (caminho via getLionClawHome dentro de
  * cada *-auth.ts), entao sao portaveis entre maquinas/OS.
  */
-import { ensureHiggsfieldMcpWrapperSync } from './higgsfield-auth';
-import { ensureBlotatoMcpWrapperSync, BLOTATO_API_KEY_SECRET } from './blotato-auth';
+import { getHiggsfieldRemoteMcpDescriptor } from './higgsfield-auth';
+import { getBlotatoRemoteMcpDescriptor, BLOTATO_API_KEY_SECRET } from './blotato-auth';
+import { ensureRemoteMcpWrapperSync } from './remote-mcp-wrapper';
 
 export interface RemoteSeedMcp {
   id: string;
@@ -32,7 +33,7 @@ export function getRemoteSeedMcps(): RemoteSeedMcp[] {
       id: 'higgsfield',
       name: 'Higgsfield (Imagens & Videos)',
       command: 'node',
-      args: [ensureHiggsfieldMcpWrapperSync()],
+      args: [ensureRemoteMcpWrapperSync(getHiggsfieldRemoteMcpDescriptor())],
       envKeys: [],
       isActive: false,
     },
@@ -40,7 +41,7 @@ export function getRemoteSeedMcps(): RemoteSeedMcp[] {
       id: 'blotato',
       name: 'Blotato (Social Posting)',
       command: 'node',
-      args: [ensureBlotatoMcpWrapperSync()],
+      args: [ensureRemoteMcpWrapperSync(getBlotatoRemoteMcpDescriptor())],
       envKeys: [BLOTATO_API_KEY_SECRET],
       isActive: false,
     },

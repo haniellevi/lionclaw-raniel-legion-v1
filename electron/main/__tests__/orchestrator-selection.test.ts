@@ -43,6 +43,7 @@ import { getSetting } from '../db';
 import { getSecret } from '../secrets-vault';
 import {
   resolveOrchestratorSelection,
+  resolveSubscriptionSelectionFor,
   InvalidOrchestratorSelectionError,
   __internal,
 } from '../orchestrator-selection';
@@ -515,5 +516,146 @@ describe('lion-sdk / vertex-ai resolver', () => {
     expect(sel.vertexLocation).toBeUndefined();
     expect(sel.vertexProjectId).toBeUndefined();
     expect(sel.vertexAuthMode).toBeUndefined();
+  });
+});
+
+// ---- SPEC compaction-providers S1: resolveSubscriptionSelectionFor ----
+//
+// Direct tests for the new resolver that builds a subscription selection for a
+// SPECIFIC provider, independent of the active orchestrator. It must never read
+// orchestrator_runtime/provider/model and never call inferRuntimeFromModel.
+
+describe('resolveSubscriptionSelectionFor', () => {
+  it('claude-sdk/anthropic: returns selection without apiKey/baseUrl', async () => {
+    // Active-orchestrator settings are intentionally absent: the resolver must
+    // not read them.
+    setSettings({});
+    const sel = await resolveSubscriptionSelectionFor(
+      'claude-sdk',
+      'anthropic',
+      'claude-opus-4-7',
+    );
+    expect(sel).toEqual({
+      runtime: 'claude-sdk',
+      provider: 'anthropic',
+      model: 'claude-opus-4-7',
+      source: 'request',
+    });
+    expect(sel.apiKey).toBeUndefined();
+    expect(sel.baseUrl).toBeUndefined();
+    expect(mockedGetSecret).not.toHaveBeenCalled();
+  });
+
+  it('claude-compat-sdk/zai: resolves apiKey + preset baseUrl when the ref is in the vault', async () => {
+    setSettings({
+      orchestrator_zai_api_key_ref: 'ORCHESTRATOR_ZAI_API_KEY',
+    });
+    mockedGetSecret.mockResolvedValueOnce('sk-zai-compaction');
+    const sel = await resolveSubscriptionSelectionFor(
+      'claude-compat-sdk',
+      'zai',
+      'glm-4.7',
+    );
+    expect(sel.runtime).toBe('claude-compat-sdk');
+    expect(sel.provider).toBe('zai');
+    expect(sel.model).toBe('glm-4.7');
+    expect(sel.source).toBe('request');
+    expect(sel.apiKey).toBe('sk-zai-compaction');
+    expect(sel.baseUrl).toBe('https://api.z.ai/api/anthropic');
+  });
+
+  it('claude-compat-sdk/minimax: resolves apiKey + preset baseUrl when the ref is in the vault', async () => {
+    setSettings({
+      orchestrator_minimax_api_key_ref: 'ORCHESTRATOR_MINIMAX_API_KEY',
+    });
+    mockedGetSecret.mockResolvedValueOnce('mx-compaction-token');
+    const sel = await resolveSubscriptionSelectionFor(
+      'claude-compat-sdk',
+      'minimax',
+      'MiniMax-M2.7',
+    );
+    expect(sel.runtime).toBe('claude-compat-sdk');
+    expect(sel.provider).toBe('minimax');
+    expect(sel.model).toBe('MiniMax-M2.7');
+    expect(sel.source).toBe('request');
+    expect(sel.apiKey).toBe('mx-compaction-token');
+    expect(sel.baseUrl).toBe('https://api.minimax.io/anthropic');
+  });
+
+  it('claude-compat-sdk/zai: throws when the api key ref is NOT in the vault', async () => {
+    setSettings({});
+    await expect(
+      resolveSubscriptionSelectionFor('claude-compat-sdk', 'zai', 'glm-4.7'),
+    ).rejects.toBeInstanceOf(InvalidOrchestratorSelectionError);
+    await expect(
+      resolveSubscriptionSelectionFor('claude-compat-sdk', 'zai', 'glm-4.7'),
+    ).rejects.toThrowError(/nao configurada/i);
+  });
+
+  it('kimi-sdk/kimi: returns valid selection without apiKey/baseUrl', async () => {
+    setSettings({});
+    const sel = await resolveSubscriptionSelectionFor(
+      'kimi-sdk',
+      'kimi',
+      'kimi-code/kimi-for-coding',
+    );
+    expect(sel).toEqual({
+      runtime: 'kimi-sdk',
+      provider: 'kimi',
+      model: 'kimi-code/kimi-for-coding',
+      source: 'request',
+    });
+    expect(sel.apiKey).toBeUndefined();
+    expect(sel.baseUrl).toBeUndefined();
+    expect(mockedGetSecret).not.toHaveBeenCalled();
+  });
+
+  it('codex-sdk/codex: returns valid selection without apiKey/baseUrl', async () => {
+    setSettings({});
+    const sel = await resolveSubscriptionSelectionFor('codex-sdk', 'codex', 'gpt-5.5');
+    expect(sel).toEqual({
+      runtime: 'codex-sdk',
+      provider: 'codex',
+      model: 'gpt-5.5',
+      source: 'request',
+    });
+    expect(sel.apiKey).toBeUndefined();
+    expect(sel.baseUrl).toBeUndefined();
+    expect(mockedGetSecret).not.toHaveBeenCalled();
+  });
+
+  it('throws for a cross-runtime model id (glm-4.7 under codex-sdk)', async () => {
+    setSettings({});
+    await expect(
+      resolveSubscriptionSelectionFor('codex-sdk', 'codex', 'glm-4.7'),
+    ).rejects.toBeInstanceOf(InvalidOrchestratorSelectionError);
+  });
+
+  it('throws for the non-subscription lion-sdk runtime', async () => {
+    setSettings({});
+    await expect(
+      resolveSubscriptionSelectionFor('lion-sdk', 'ollama', 'llama3.1:8b'),
+    ).rejects.toBeInstanceOf(InvalidOrchestratorSelectionError);
+  });
+
+  it('does NOT read orchestrator_runtime/provider/model from settings', async () => {
+    // Even with a fully populated active orchestrator pointing elsewhere, the
+    // resolver builds the selection strictly from its arguments.
+    setSettings({
+      orchestrator_runtime: 'codex-sdk',
+      orchestrator_provider: 'codex',
+      orchestrator_model: 'gpt-5.5',
+    });
+    const sel = await resolveSubscriptionSelectionFor(
+      'claude-sdk',
+      'anthropic',
+      'claude-opus-4-8',
+    );
+    expect(sel.runtime).toBe('claude-sdk');
+    expect(sel.provider).toBe('anthropic');
+    expect(sel.model).toBe('claude-opus-4-8');
+    expect(mockedGetSetting).not.toHaveBeenCalledWith('orchestrator_runtime');
+    expect(mockedGetSetting).not.toHaveBeenCalledWith('orchestrator_provider');
+    expect(mockedGetSetting).not.toHaveBeenCalledWith('orchestrator_model');
   });
 });

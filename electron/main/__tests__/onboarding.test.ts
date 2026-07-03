@@ -37,7 +37,7 @@ import {
 
 const payload = JSON.stringify({
   user: {
-    nome: 'Breno',
+    nome: 'Alex',
     profissao: 'Developer',
   },
   agent: {
@@ -84,8 +84,8 @@ describe('extractAndProcessOnboardingData', () => {
     const userMessage = `# Sobre o Usuario
 
 ## Dados basicos
-- Nome: Breno
-- Como prefere ser chamado: Poney
+- Nome: Alex
+- Como prefere ser chamado: Lex
 
 ## Perfil profissional
 - Empreendedor tech focado em produtos digitais, IA e e-commerce.
@@ -105,7 +105,7 @@ describe('extractAndProcessOnboardingData', () => {
 ## Ferramentas
 - n8n, Google Sheets, GitHub, Obsidian e Excalidraw.
 
-seu nome Skilar
+seu nome Aria
 
 seu estilo proativo`;
 
@@ -116,7 +116,7 @@ seu estilo proativo`;
 
     expect(completed).toBe(true);
     expect(mocks.saveUser).toHaveBeenCalledWith(expect.stringContaining('# Sobre o Usuario'));
-    expect(mocks.saveSoul).toHaveBeenCalledWith(expect.stringContaining('Skilar'));
+    expect(mocks.saveSoul).toHaveBeenCalledWith(expect.stringContaining('Aria'));
     expect(mocks.setSetting).toHaveBeenCalledWith('onboarding_completed', 'true');
     expect(chunks).toContainEqual({ type: 'onboarding_completed' });
   });
@@ -126,8 +126,8 @@ seu estilo proativo`;
     const userMessage = `# Sobre o Usuario
 
 ## Dados basicos
-- Nome: Breno
-- Como prefere ser chamado: Poney
+- Nome: Alex
+- Como prefere ser chamado: Lex
 - Timezone: America/Sao_Paulo
 
 ## Perfil profissional
@@ -165,8 +165,8 @@ seu estilo proativo`;
     const previousProfile = `# Sobre o Usuario
 
 ## Dados basicos
-- Nome: Breno
-- Como prefere ser chamado: Poney
+- Nome: Alex
+- Como prefere ser chamado: Lex
 - Timezone: America/Sao_Paulo
 
 ## Perfil profissional
@@ -191,7 +191,7 @@ seu estilo proativo`;
       [
         { role: 'user', content: previousProfile },
         { role: 'assistant', content: 'Agora preciso saber quem EU vou ser.' },
-        { role: 'user', content: 'Skilar' },
+        { role: 'user', content: 'Aria' },
         { role: 'assistant', content: 'Agora me fala sobre personalidade.' },
         { role: 'user', content: 'Tecnico e amigavel' },
       ],
@@ -201,7 +201,7 @@ seu estilo proativo`;
 
     expect(completed).toBe(true);
     expect(mocks.saveUser).toHaveBeenCalledWith(expect.stringContaining('# Sobre o Usuario'));
-    expect(mocks.saveSoul).toHaveBeenCalledWith(expect.stringContaining('Skilar'));
+    expect(mocks.saveSoul).toHaveBeenCalledWith(expect.stringContaining('Aria'));
     expect(mocks.saveSoul).toHaveBeenCalledWith(expect.stringContaining('Tecnico e amigavel'));
     expect(mocks.setSetting).toHaveBeenCalledWith('onboarding_completed', 'true');
     expect(chunks).toContainEqual({ type: 'onboarding_completed' });
@@ -212,8 +212,8 @@ seu estilo proativo`;
     const previousProfile = `# Sobre o Usuario
 
 ## Dados basicos
-- Nome: Breno
-- Como prefere ser chamado: Poney
+- Nome: Alex
+- Como prefere ser chamado: Lex
 - Timezone: America/Sao_Paulo
 
 ## Perfil profissional
@@ -238,9 +238,9 @@ seu estilo proativo`;
       [
         { role: 'user', content: previousProfile },
         { role: 'assistant', content: 'Agora preciso saber quem EU vou ser.' },
-        { role: 'user', content: 'Skilar' },
+        { role: 'user', content: 'Aria' },
       ],
-      'Skilar',
+      'Aria',
       { sendStream: (chunk) => chunks.push(chunk) },
     );
 
@@ -252,7 +252,7 @@ seu estilo proativo`;
   it('nao conclui fallback com mensagem curta de onboarding', () => {
     const chunks: StreamChunk[] = [];
     const completed = completeOnboardingFromUserProfileMessage(
-      'Oi, meu nome e Breno e seu nome Skilar',
+      'Oi, meu nome e Alex e seu nome Aria',
       { sendStream: (chunk) => chunks.push(chunk) },
     );
 

@@ -113,6 +113,23 @@ function RuntimeBadge({ agent }: { agent: AgentConfig }) {
     );
   }
 
+  if (agent.runtime === 'kimi') {
+    return (
+      <div className="flex items-center gap-1">
+        <span
+          title={`Kimi / ${agent.model}`}
+          className={`${BADGE_CLASS} bg-teal-600/20 text-teal-400 border border-teal-600/30`}
+          style={undefined}
+        >
+          Kimi
+        </span>
+        <span className="px-1.5 py-0.5 bg-zinc-800 rounded text-[10px] text-zinc-400">
+          {agent.model}
+        </span>
+      </div>
+    );
+  }
+
   return null;
 }
 

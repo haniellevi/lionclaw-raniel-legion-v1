@@ -2,6 +2,9 @@
 Thumbs.db
 
 node_modules/
+# Worktrees compartilham o node_modules do repo principal via symlink; o padrao
+# com barra acima nao casa symlink, entao ignoramos a entrada exata tambem.
+/node_modules
 dist/
 out/
 release/
@@ -20,6 +23,12 @@ electron.vite.config.*.mjs
 AUDIT-*.md
 BUGS_PENDENTES.md
 PIPELINE_REFACTOR_SPEC.md
+# SPEC-010 Workflows Dinamicos: doc de trabalho local (ainda em discussao, nao versionar)
+spec-010-dynamic-workflow-pipe.md
+# Specs de trabalho local (nao versionar)
+spec-handoff-orchestrator.md
+spec-codex-official-only.md
+lionclaw-workflow-architecture.html
 graphify-out/
 
 .lionclaw/data/
@@ -47,3 +56,10 @@ vendor/open-design/**/logs/
 .cache/native-runtimes/
 resources/whisper.cpp/
 resources/ffmpeg/
+
+# Indice local do CodeGraph (repo-mode do chat; regeneravel, por-maquina)
+.codegraph/
+
+# Backups de estudos recuperados de workflows (material de trabalho, nao versionar)
+readme-v35-estudo-recuperado.md
+repo-cleanup-audit-recuperado.md

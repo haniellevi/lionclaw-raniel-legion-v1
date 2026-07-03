@@ -6,6 +6,7 @@ import which from 'which';
 import { createLogger } from './logger';
 import { getDb, getSetting } from './db';
 import { getAppVersion } from './app-version';
+import { getPipelineCodexSpawnExtras, CodexSpawnExtras } from './codex-pipeline-config';
 
 const logger = createLogger('codex-bridge');
 
@@ -95,11 +96,23 @@ export interface CodexBridgeOptions {
   ownerId?: string;
 }
 
+/**
+ * SPEC K2 v2 (secao 5.5): metadata aditivo nos callbacks de tool do bridge.
+ * Carrega o `call_id` que o bridge JA conhece (mas nao repassava) para o
+ * translator usar como id estavel (correlaciona begin/end sob concorrencia) e
+ * a taxonomia (`kind`) p/ classificar a tool. Campos opcionais = nao-breaking;
+ * nao altera control-flow nem a iteracao de eventos do bridge.
+ */
+export interface CodexToolUseMeta {
+  callId?: string;
+  kind?: 'bash' | 'file' | 'mcp' | 'web' | 'image';
+}
+
 export interface CodexStreamCallbacks {
   onText?: (delta: string) => void;
   onReasoning?: (delta: string) => void;
-  onToolUse?: (tool: string) => void;
-  onToolUseComplete?: (tool: string, result: unknown) => void;
+  onToolUse?: (tool: string, meta?: CodexToolUseMeta) => void;
+  onToolUseComplete?: (tool: string, result: unknown, meta?: { callId?: string }) => void;
   /**
    * Sinal generico: bridge chama em TODO evento Codex recebido (incluindo
    * eventos nao tratados explicitamente pelo switch, como `plan_update`).
@@ -190,6 +203,11 @@ interface InFlightEntry {
   idleTimeoutMs: number;
   hardTimeoutHandle: ReturnType<typeof setTimeout> | null;
   idleTimeoutHandle: ReturnType<typeof setTimeout> | null;
+  /**
+   * B5: check unico de natimorto agendado no session_configured (3min).
+   * Cancelado por qualquer evento real posterior ou no settle do entry.
+   */
+  stillbornCheckHandle: ReturnType<typeof setTimeout> | null;
   abortCleanup: (() => void) | null;
 }
 
@@ -224,6 +242,19 @@ interface ProcessSlot {
    * SPEC-001 Sprint 3 (SP-3.7): ownerId opcional (informativo, sem filtro).
    */
   ownerId?: string;
+  /**
+   * B4 (warm-up do gate-kill): dreno do child anterior. Quando nao-null, o
+   * slot ainda tem um processo MORRENDO e NAO aceita novo spawn/dispatch ate
+   * o exit REAL (ou SIGKILL apos timeout). Dispatches aguardam esta promise.
+   */
+  drainPromise: Promise<void> | null;
+  /**
+   * FINDING-2 (afinidade de slot): fingerprint dos spawn-extras usados no
+   * spawn do child atual (JSON estavel de args + chaves de env). `undefined`
+   * quando o slot nao tem child. Reuso de child vivo NUNCA cruza ownerKind
+   * com extras divergentes - ensureSlotAlive drena e respawna nesse caso.
+   */
+  spawnExtrasKey?: string;
 }
 
 type JsonRpcId = string | number;
@@ -260,6 +291,15 @@ const DEFAULT_IDLE_PROGRESS_TIMEOUT_MS = 1_800_000;
 // progresso desconhecidos continuam resetando; so o ruido conhecido e excluido.
 const NON_PROGRESS_EVENT_TYPES = new Set<string>(['skills_update_available']);
 
+// B4: tempo maximo aguardando o exit REAL de um child killado antes de
+// escalar pra SIGKILL e liberar o slot pra novo spawn.
+const SLOT_DRAIN_TIMEOUT_MS = 3_000;
+
+// B5: janela do check unico de natimorto apos session_configured. Sessao
+// saudavel cria o rollout ~no mesmo segundo do task_started; 3min da margem
+// folgada sem segurar uma fase quebrada por 30min (idle timeout).
+const STILLBORN_CHECK_DELAY_MS = 180_000;
+
 // ---- Singleton pool ----
 
 const pool: ProcessSlot[] = [];
@@ -285,13 +325,22 @@ for (let i = 0; i < MAX_POOL_SIZE; i++) {
     // Rule #2 invariant #1).
     ownerKind: undefined,
     ownerId: undefined,
+    drainPromise: null,
+    spawnExtrasKey: undefined,
   });
 }
+
+// B4: children que ja emitiram exit REAL. Consultado pelo dreno pra nao
+// aguardar exit de processo que ja morreu (ex: killSlot chamado pelo proprio
+// handler de exit).
+const exitedChildren = new WeakSet<ChildProcess>();
 
 // Queue for sessions waiting for an available slot
 interface QueuedSession {
   resolve: (slotIndex: number) => void;
   reject: (e: Error) => void;
+  /** FINDING-2: ownerKind da sessao na fila, pra escolha de slot compativel. */
+  ownerKind?: 'chat' | 'pipeline';
 }
 const sessionQueue: QueuedSession[] = [];
 
@@ -399,21 +448,51 @@ function writeJson(slot: ProcessSlot, msg: unknown): void {
 async function ensureSlotAlive(slotIndex: number): Promise<void> {
   const slot = pool[slotIndex];
 
-  if (!slot.dead && slot.initialized) {
-    return;
-  }
+  // FINDING-2: fingerprint dos spawn-extras desejados pro ownerKind atual do
+  // slot. Com o stub no-op do seam (B6 entra na onda 2) o fingerprint e
+  // identico pra todos os ownerKinds e nada abaixo muda de comportamento.
+  const desiredExtras = getPipelineCodexSpawnExtras(slot.ownerKind ?? 'pipeline');
+  const desiredKey = computeSpawnExtrasKey(desiredExtras);
 
-  if (slot.initStarted && !slot.dead) {
-    // Wait for ongoing initialization
-    return new Promise<void>((resolve, reject) => {
-      slot.pendingInit.push(() => resolve());
-      // Also need to handle rejection if init fails
-      const origRejecter = slot.initRejecter;
-      slot.initRejecter = (e) => {
-        reject(e);
-        origRejecter?.(e);
-      };
-    });
+  // Estados transitorios sao resolvidos em sequencia ate o slot estar
+  // utilizavel ou pronto pra fresh spawn (dreno B4, afinidade FINDING-2,
+  // init em andamento).
+  for (;;) {
+    // B4: nunca reusar/spawnar enquanto o child anterior nao deu exit REAL.
+    // Dispatches que chegam durante o dreno aguardam aqui (fila implicita).
+    if (slot.drainPromise) {
+      await slot.drainPromise;
+      continue;
+    }
+
+    if (!slot.dead && slot.initialized) {
+      if (slot.spawnExtrasKey === desiredKey) {
+        return;
+      }
+      // FINDING-2: child vivo foi spawnado com extras de OUTRO ownerKind.
+      // Reuso nunca cruza ownerKind com extras divergentes: drena (mecanismo
+      // do B4) e respawna com os extras certos.
+      killSlot(
+        slotIndex,
+        new CodexUnavailableError('codex slot drenado: spawn-extras divergentes do ownerKind entrante'),
+      );
+      continue;
+    }
+
+    if (slot.initStarted && !slot.dead) {
+      // Wait for ongoing initialization
+      return new Promise<void>((resolve, reject) => {
+        slot.pendingInit.push(() => resolve());
+        // Also need to handle rejection if init fails
+        const origRejecter = slot.initRejecter;
+        slot.initRejecter = (e) => {
+          reject(e);
+          origRejecter?.(e);
+        };
+      });
+    }
+
+    break;
   }
 
   // Fresh spawn
@@ -434,12 +513,17 @@ async function ensureSlotAlive(slotIndex: number): Promise<void> {
 
   // On Windows, .cmd files must be spawned with shell:true; elsewhere shell:false is preferred.
   const useShell = process.platform === 'win32' && binary.toLowerCase().endsWith('.cmd');
-  const child = spawn(binary, ['mcp-server'], {
+  // Seam B6: extras de spawn por ownerKind do slot (stub no-op nesta onda:
+  // args vazios + env ausente -> spawn byte-identico ao anterior).
+  const child = spawn(binary, [...desiredExtras.args, 'mcp-server'], {
     shell: useShell,
     stdio: ['pipe', 'pipe', 'pipe'],
+    env: desiredExtras.env ?? process.env,
   });
 
   slot.child = child;
+  // FINDING-2: registra o fingerprint dos extras usados NESTE spawn.
+  slot.spawnExtrasKey = desiredKey;
 
   child.stderr?.on('data', (chunk: Buffer) => {
     if (pool[slotIndex].child !== child) return;
@@ -469,6 +553,8 @@ async function ensureSlotAlive(slotIndex: number): Promise<void> {
   });
 
   child.on('exit', (code) => {
+    // B4: marca o exit REAL (consultado pelo dreno antes de aguardar).
+    exitedChildren.add(child);
     if (pool[slotIndex].child !== child) {
       logger.debug({ slotIndex, code }, 'Ignoring stale codex mcp-server exit');
       return;
@@ -940,6 +1026,13 @@ function handleCodexEvent(slotIndex: number, msg: Record<string, unknown>): void
 
   if (entry.accumulator.settled) return;
   entry.accumulator.eventsSeen++;
+  // B5: QUALQUER evento real apos o session_configured prova que a sessao
+  // esta viva (mesmo silenciosa) e cancela o watchdog de natimorto - nao
+  // matar pensamento longo legitimo.
+  if (entry.stillbornCheckHandle !== null && eventType !== 'session_configured') {
+    clearTimeout(entry.stillbornCheckHandle);
+    entry.stillbornCheckHandle = null;
+  }
   if (entry.accumulator.eventsSeen === 1) {
     logger.info(
       {
@@ -1027,7 +1120,6 @@ function handleCodexEvent(slotIndex: number, msg: Record<string, unknown>): void
     case 'item_completed':
     case 'raw_response_item':
     case 'user_message':
-    case 'session_configured':
     case 'task_started':
     case 'mcp_startup_update':
     case 'mcp_startup_complete':
@@ -1039,6 +1131,16 @@ function handleCodexEvent(slotIndex: number, msg: Record<string, unknown>): void
     // tipado. Tratamos explicitamente so pra evitar log "Unhandled codex event type".
     case 'plan_update':
       break;
+
+    case 'session_configured': {
+      // B5: watchdog de natimorto. Sessao saudavel cria o rollout
+      // ~/.codex/sessions/<dia>/rollout-*-<threadId>.jsonl no mesmo segundo
+      // do task_started; natimorto ACKa o configured e nunca cria o arquivo.
+      // Check UNICO em 3min; qualquer evento real posterior cancela (ver topo
+      // desta funcao).
+      scheduleStillbornCheck(slotIndex, entry, entry.accumulator.threadId || threadId);
+      break;
+    }
 
     case 'exec_command_begin': {
       const callId = eventMsg['call_id'] as string | undefined;
@@ -1055,7 +1157,7 @@ function handleCodexEvent(slotIndex: number, msg: Record<string, unknown>): void
         { slotIndex, requestId: entry.requestId, callId, command: command?.join(' ') ?? '' },
         'codex exec_command_begin',
       );
-      entry.callbacks.onToolUse?.('Bash');
+      entry.callbacks.onToolUse?.('Bash', { callId, kind: 'bash' });
       break;
     }
 
@@ -1090,7 +1192,7 @@ function handleCodexEvent(slotIndex: number, msg: Record<string, unknown>): void
         command: cmd,
         exitCode: exitCode ?? -1,
         durationMs: elapsed,
-      });
+      }, { callId });
       break;
     }
 
@@ -1111,7 +1213,7 @@ function handleCodexEvent(slotIndex: number, msg: Record<string, unknown>): void
         entry.accumulator.pendingPatches.set(callId, toolType);
       }
 
-      entry.callbacks.onToolUse?.(toolType);
+      entry.callbacks.onToolUse?.(toolType, { callId, kind: 'file' });
       break;
     }
 
@@ -1147,7 +1249,14 @@ function handleCodexEvent(slotIndex: number, msg: Record<string, unknown>): void
         }
       }
 
-      entry.callbacks.onToolUseComplete?.(toolType, { filesChanged: changes ? Object.keys(changes) : [] });
+      // SPEC K2 v2 (secao 5.5): incluir `success` no result (o bridge JA detecta a
+      // falha em isFailure) p/ o translator mapear o status do patch — sem isso
+      // o status do Edit/Write sairia sempre `done`.
+      entry.callbacks.onToolUseComplete?.(
+        toolType,
+        { filesChanged: changes ? Object.keys(changes) : [], success: !isFailure },
+        { callId },
+      );
       break;
     }
 
@@ -1160,7 +1269,7 @@ function handleCodexEvent(slotIndex: number, msg: Record<string, unknown>): void
       if (label === 'mcp:unknown') {
         logUnknownMcpToolLabel(slotIndex, eventType, eventMsg);
       }
-      entry.callbacks.onToolUse?.(label);
+      entry.callbacks.onToolUse?.(label, { callId, kind: 'mcp' });
       break;
     }
 
@@ -1174,27 +1283,31 @@ function handleCodexEvent(slotIndex: number, msg: Record<string, unknown>): void
       if (label === 'mcp:unknown') {
         logUnknownMcpToolLabel(slotIndex, eventType, eventMsg);
       }
-      entry.callbacks.onToolUseComplete?.(label, extractMcpToolResult(eventMsg));
+      entry.callbacks.onToolUseComplete?.(label, extractMcpToolResult(eventMsg), { callId });
       break;
     }
 
     case 'image_generation_begin': {
-      entry.callbacks.onToolUse?.('ImageGeneration');
+      const callId = getToolCallId(eventMsg);
+      entry.callbacks.onToolUse?.('ImageGeneration', { callId, kind: 'image' });
       break;
     }
 
     case 'image_generation_end': {
-      entry.callbacks.onToolUseComplete?.('ImageGeneration', extractImageGenerationResult(eventMsg));
+      const callId = getToolCallId(eventMsg);
+      entry.callbacks.onToolUseComplete?.('ImageGeneration', extractImageGenerationResult(eventMsg), { callId });
       break;
     }
 
     case 'web_search_begin': {
-      entry.callbacks.onToolUse?.('WebSearch');
+      const callId = getToolCallId(eventMsg);
+      entry.callbacks.onToolUse?.('WebSearch', { callId, kind: 'web' });
       break;
     }
 
     case 'web_search_end': {
-      entry.callbacks.onToolUseComplete?.('WebSearch', {});
+      const callId = getToolCallId(eventMsg);
+      entry.callbacks.onToolUseComplete?.('WebSearch', {}, { callId });
       break;
     }
 
@@ -1351,14 +1464,140 @@ function killSlot(slotIndex: number, err: Error): void {
   }
   slot.inflight.clear();
 
-  // Kill process
+  // Kill process + B4: registra o dreno do child morrendo. O slot so volta
+  // a aceitar spawn novo apos o exit REAL (ou SIGKILL apos timeout).
   if (slot.child) {
-    try { slot.child.kill('SIGTERM'); } catch { /* ignore */ }
+    const dying = slot.child;
     slot.child = null;
+    slot.spawnExtrasKey = undefined;
+    beginSlotDrain(slotIndex, dying);
+    try { dying.kill('SIGTERM'); } catch { /* ignore */ }
   }
 
   // Release queued sessions
   drainSessionQueue();
+}
+
+/**
+ * B4 (warm-up do gate-kill): registra o dreno do child anterior no slot.
+ * O slot so fica DISPONIVEL pra novo spawn (ensureSlotAlive) depois do exit
+ * REAL do processo morrendo; apos SLOT_DRAIN_TIMEOUT_MS sem exit, manda
+ * SIGKILL e prossegue. Dispatches que chegarem durante o dreno aguardam o
+ * drainPromise (fila implicita por await) - nunca spawnam por cima de
+ * processo morrendo. Camada interna do slot: API publica inalterada.
+ */
+function beginSlotDrain(slotIndex: number, dying: ChildProcess): void {
+  const slot = pool[slotIndex];
+  if (exitedChildren.has(dying)) {
+    return; // exit real ja aconteceu -> nada a drenar
+  }
+
+  let resolveDrain: () => void = () => { /* substituido pelo executor abaixo */ };
+  const drainPromise = new Promise<void>((resolve) => {
+    resolveDrain = resolve;
+  });
+  slot.drainPromise = drainPromise;
+
+  let settled = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const finish = (): void => {
+    if (settled) return;
+    settled = true;
+    if (timer !== null) clearTimeout(timer);
+    // So limpa se este ainda for o dreno corrente (um kill subsequente pode
+    // ter registrado um dreno mais novo no mesmo slot).
+    if (slot.drainPromise === drainPromise) {
+      slot.drainPromise = null;
+    }
+    resolveDrain();
+    drainSessionQueue();
+  };
+
+  timer = setTimeout(() => {
+    logger.warn({ slotIndex }, 'codex slot drain timeout: SIGKILL no child anterior');
+    try { dying.kill('SIGKILL'); } catch { /* ignore */ }
+    finish();
+  }, SLOT_DRAIN_TIMEOUT_MS);
+
+  dying.once('exit', finish);
+}
+
+/**
+ * FINDING-2: fingerprint estavel dos spawn-extras (args + CHAVES de env).
+ * Usado pra afinidade de slot: reuso de child vivo exige fingerprint igual.
+ */
+function computeSpawnExtrasKey(extras: CodexSpawnExtras): string {
+  const envKeys = extras.env ? Object.keys(extras.env).sort() : [];
+  return JSON.stringify({ args: extras.args, envKeys });
+}
+
+/**
+ * B5: procura o rollout `rollout-*-<threadId>.jsonl` nas pastas do dia local
+ * e do dia anterior (virada de meia-noite) em ~/.codex/sessions/YYYY/MM/DD.
+ * Qualquer erro de leitura (pasta ausente etc) conta como "sem rollout".
+ */
+function rolloutFileExists(threadId: string): boolean {
+  const sessionsRoot = path.join(os.homedir(), '.codex', 'sessions');
+  const now = new Date();
+  const days = [now, new Date(now.getTime() - 24 * 60 * 60 * 1000)];
+  const suffix = `-${threadId}.jsonl`;
+
+  for (const day of days) {
+    const dir = path.join(
+      sessionsRoot,
+      String(day.getFullYear()),
+      String(day.getMonth() + 1).padStart(2, '0'),
+      String(day.getDate()).padStart(2, '0'),
+    );
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      continue; // dia sem pasta = sem rollouts naquele dia
+    }
+    if (names.some((n) => n.startsWith('rollout-') && n.endsWith(suffix))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * B5: agenda o check UNICO de natimorto 3min apos o session_configured.
+ * No disparo: se nenhum evento real chegou apos o configured E o rollout da
+ * sessao nao existe em disco -> natimorto (sessao nunca iniciou de verdade):
+ * mata o child e falha o inflight com CodexUnavailableError. Fases auto
+ * recuperam pelo auto-retry existente do pipeline-engine; conversacionais
+ * escalam pelo fluxo atual do coordinator (em 3min em vez de 30).
+ */
+function scheduleStillbornCheck(slotIndex: number, entry: InFlightEntry, threadId: string | undefined): void {
+  if (!threadId) {
+    logger.debug({ slotIndex, requestId: entry.requestId }, 'session_configured sem threadId: watchdog de natimorto nao agendado');
+    return;
+  }
+  if (entry.stillbornCheckHandle !== null) {
+    clearTimeout(entry.stillbornCheckHandle);
+    entry.stillbornCheckHandle = null;
+  }
+
+  // Baseline INCLUI o proprio session_configured (ja contado no topo do
+  // handleCodexEvent); so eventos posteriores cancelam.
+  const eventsSeenAtConfigured = entry.accumulator.eventsSeen;
+
+  entry.stillbornCheckHandle = setTimeout(() => {
+    entry.stillbornCheckHandle = null;
+    if (entry.accumulator.settled) return;
+    // Cinto e suspensorio: o cancelamento explicito acontece no topo do
+    // handleCodexEvent, mas re-checamos aqui contra corridas.
+    if (entry.accumulator.eventsSeen > eventsSeenAtConfigured) return;
+    if (rolloutFileExists(threadId)) return;
+
+    logger.warn(
+      { slotIndex, requestId: entry.requestId, threadId },
+      'codex natimorto detectado: session_configured sem rollout e sem eventos posteriores',
+    );
+    failInflight(slotIndex, entry, new CodexUnavailableError('codex natimorto: sessao nunca iniciou'));
+  }, STILLBORN_CHECK_DELAY_MS);
 }
 
 function clearInflightTimers(entry: InFlightEntry): void {
@@ -1369,6 +1608,10 @@ function clearInflightTimers(entry: InFlightEntry): void {
   if (entry.idleTimeoutHandle !== null) {
     clearTimeout(entry.idleTimeoutHandle);
     entry.idleTimeoutHandle = null;
+  }
+  if (entry.stillbornCheckHandle !== null) {
+    clearTimeout(entry.stillbornCheckHandle);
+    entry.stillbornCheckHandle = null;
   }
   entry.abortCleanup?.();
   entry.abortCleanup = null;
@@ -1449,32 +1692,47 @@ function recordPatchFailure(entry: InFlightEntry, source: 'tool-output' | 'stder
 
 function drainSessionQueue(): void {
   while (sessionQueue.length > 0) {
-    const slot = pickAvailableSlot();
+    const next = sessionQueue[0];
+    const slot = pickAvailableSlot(next.ownerKind);
     if (slot === -1) break;
-    const queued = sessionQueue.shift();
-    queued?.resolve(slot);
+    sessionQueue.shift();
+    next.resolve(slot);
   }
 }
 
-function pickAvailableSlot(): number {
+function pickAvailableSlot(ownerKind?: 'chat' | 'pipeline'): number {
   // Return the first slot whose session count is below the per-slot cap.
   // Returns -1 when every slot already holds MAX_INFLIGHT_PER_SLOT sessions.
+  //
+  // FINDING-2: first-fit entre slots com capacidade cujo estado seja
+  // COMPATIVEL com o ownerKind entrante: sem child vivo (fresh spawn ja sai
+  // com os extras certos) OU child spawnado com o MESMO fingerprint de
+  // spawn-extras. Com o stub no-op do seam (fingerprints identicos pra todos
+  // os ownerKinds) todo slot e compativel e isto degenera no first-fit
+  // original - comportamento atual preservado byte-identico, zero respawn.
+  const desiredKey = computeSpawnExtrasKey(getPipelineCodexSpawnExtras(ownerKind ?? 'pipeline'));
+  let firstFit = -1;
   for (let i = 0; i < MAX_POOL_SIZE; i++) {
-    if (pool[i].sessionCount < MAX_INFLIGHT_PER_SLOT) {
+    const slot = pool[i];
+    if (slot.sessionCount >= MAX_INFLIGHT_PER_SLOT) continue;
+    if (firstFit === -1) firstFit = i;
+    if (!slot.child || slot.spawnExtrasKey === desiredKey) {
       return i;
     }
   }
-  return -1;
+  // Fallback: nenhum slot compativel com capacidade -> first-fit; o slot
+  // divergente sera drenado e respawnado pelo ensureSlotAlive (FINDING-2).
+  return firstFit;
 }
 
-async function acquireSlot(): Promise<number> {
+async function acquireSlot(ownerKind?: 'chat' | 'pipeline'): Promise<number> {
   // First pass: find a slot (dead or alive) with capacity
-  const slot = pickAvailableSlot();
+  const slot = pickAvailableSlot(ownerKind);
   if (slot !== -1) return slot;
 
   // All slots busy — queue
   return new Promise<number>((resolve, reject) => {
-    sessionQueue.push({ resolve, reject });
+    sessionQueue.push({ resolve, reject, ownerKind });
   });
 }
 
@@ -1601,8 +1859,15 @@ export function resetCodexPool(projectId?: string): void {
       }
     }
     slot.inflight.clear();
-    try { slot.child.kill('SIGTERM'); } catch { /* ignore */ }
+    // B4 (warm-up do gate-kill): este e o caminho usado pelo kill no gate
+    // (maybeKillIdleCodexOnGate -> resetCodexPool). O kill continua
+    // acontecendo aqui; o que muda e o TIMING do slot - registra o dreno e o
+    // slot so aceita novo spawn apos o exit REAL do child (ensureSlotAlive).
+    const dying = slot.child;
     slot.child = null;
+    slot.spawnExtrasKey = undefined;
+    beginSlotDrain(i, dying);
+    try { dying.kill('SIGTERM'); } catch { /* ignore */ }
     slot.dead = true;
     slot.sessionCount = 0;
     slot.projectId = undefined;
@@ -1699,6 +1964,7 @@ async function executeRequest(
       idleTimeoutMs: Math.min(timeoutMs, idleTimeoutMs ?? DEFAULT_IDLE_PROGRESS_TIMEOUT_MS),
       hardTimeoutHandle: null,
       idleTimeoutHandle: null,
+      stillbornCheckHandle: null,
       abortCleanup: null,
     };
 
@@ -1749,7 +2015,9 @@ async function executeRequest(
 // ---- Public API ----
 
 export async function createCodexSession(opts: CodexBridgeOptions): Promise<CodexSession> {
-  const slotIndex = await acquireSlot();
+  // FINDING-2: o acquire prefere slot compativel com o ownerKind entrante
+  // (default 'pipeline', Rule #2 invariant #1).
+  const slotIndex = await acquireSlot(opts.ownerKind ?? 'pipeline');
   pool[slotIndex].sessionCount++;
   // S4.3: marca o slot com o projectId da sessao para suportar reset filtrado.
   // Como cada slot suporta apenas 1 sessao concorrente (MAX_INFLIGHT_PER_SLOT=1),
@@ -1840,6 +2108,9 @@ export function _resetPoolForTesting(): void {
     slot.projectId = undefined;
     slot.ownerKind = undefined;
     slot.ownerId = undefined;
+    // B4/FINDING-2: descarta dreno pendente e fingerprint do spawn anterior.
+    slot.drainPromise = null;
+    slot.spawnExtrasKey = undefined;
   }
   // Clear session queue
   sessionQueue.splice(0).forEach((q) => q.reject(new CodexUnavailableError('Test reset')));

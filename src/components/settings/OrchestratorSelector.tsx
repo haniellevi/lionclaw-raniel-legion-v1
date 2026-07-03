@@ -31,7 +31,7 @@ import { useChatStore } from '@/stores/chat-store';
 
 // ---------- UI-side taxonomy -------------------------------------------------
 
-type UiTabId = 'claude' | 'codex' | 'lion';
+type UiTabId = 'claude' | 'codex' | 'kimi' | 'lion';
 
 interface UiProviderDescriptor {
   /** Identifier used internally by the UI (stable, decoupled from backend). */
@@ -92,6 +92,19 @@ const UI_TABS: UiTabDescriptor[] = [
         label: 'Codex OAuth',
         runtime: 'codex-sdk',
         provider: 'codex',
+      },
+    ],
+  },
+  {
+    id: 'kimi',
+    label: 'Kimi SDK',
+    emptyMessage: 'Kimi nao conectado. Conecte em Provedores externos.',
+    providers: [
+      {
+        uiProviderId: 'kimi',
+        label: 'Kimi',
+        runtime: 'kimi-sdk',
+        provider: 'kimi',
       },
     ],
   },

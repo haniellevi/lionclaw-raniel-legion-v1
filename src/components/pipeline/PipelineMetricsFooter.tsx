@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { BarChart2 } from 'lucide-react';
 import { useActiveProjectState } from '@/hooks/useActiveProjectState';
 import type { PipelinePhaseMetrics } from '@/types';
@@ -114,41 +114,27 @@ export function PipelineMetricsFooter({ onExpandMetrics }: PipelineMetricsFooter
   const metrics = useActiveProjectState(s => s.metrics) ?? null;
   const currentToolCalls = useActiveProjectState(s => s.currentToolCalls) ?? [];
   const livePhaseMetrics = useActiveProjectState(s => s.phaseMetrics) ?? null;
+  const streamTurnStartedAt = useActiveProjectState(s => s.streamTurnStartedAt) ?? null;
 
   // ---- Live timer ----
-  // Track when streaming started so we can show elapsed H:MM:SS
-  const streamStartRef = useRef<number | null>(null);
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  // I4 (drive-ux): o inicio do stream vem do store (streamTurnStartedAt, por
+  // projeto), nao de ref local capturada no mount — navegar pra outra pagina e
+  // voltar nao zera o relogio. O tick de 1s so forca re-render; o elapsed e
+  // DERIVADO do timestamp persistido. O store limpa o marcador no done/erro e
+  // na troca de fase (finalize), entao nao ha mais reset local por currentPhase.
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
-    if (isStreaming) {
-      // Record start time if not already set
-      if (streamStartRef.current === null) {
-        streamStartRef.current = Date.now();
-        setElapsedSeconds(0);
-      }
-
-      const id = setInterval(() => {
-        const start = streamStartRef.current;
-        if (start !== null) {
-          setElapsedSeconds(Math.floor((Date.now() - start) / 1000));
-        }
-      }, 1000);
-
-      return () => clearInterval(id);
-    } else {
-      // Reset when streaming stops
-      streamStartRef.current = null;
-      setElapsedSeconds(0);
-      return undefined;
-    }
+    if (!isStreaming) return undefined;
+    setNowMs(Date.now());
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
   }, [isStreaming]);
 
-  // Also reset timer when the phase changes
-  useEffect(() => {
-    streamStartRef.current = null;
-    setElapsedSeconds(0);
-  }, [currentPhase]);
+  const elapsedSeconds =
+    isStreaming && streamTurnStartedAt !== null
+      ? Math.max(0, Math.floor((nowMs - streamTurnStartedAt) / 1000))
+      : 0;
 
   // ---- Resolve metrics to display ----
 

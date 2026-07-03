@@ -577,22 +577,15 @@ function collectRecentTurns(
 /**
  * Resolve o invoker LLM default para o turn-based.
  *
- * Regra inequivoca (SPEC §4.3.2):
- *   - Setting proprio `dreaming_turn_based_model` preenchido:
- *     forca Claude API direto com providerOverride: 'claude'.
- *     Sem isso, modelo 'claude-haiku-...' iria para o provider atual
- *     (ex: LM Studio) e falharia.
- *   - Setting vazio: usa runStructuredMemoryLlm sem overrides
- *     (herda resolveCompactionSelection).
+ * Regra (SPEC-008 D7-a):
+ *   O turn-based herda a mesma selecao baseada em assinatura da
+ *   compactacao/dreaming normal, chamando runStructuredMemoryLlm(p)
+ *   sem nenhum override. O antigo caminho dedicado que forcava
+ *   providerOverride: 'claude' a partir do setting `dreaming_turn_based_model`
+ *   foi removido (era o maior buraco da migracao: roteava para a API key
+ *   crua da Anthropic em vez da assinatura do orquestrador).
  */
 function resolveDefaultInvoker(): LlmInvoker {
-  const turnModel = (getSetting('dreaming_turn_based_model') || '').trim();
-  if (turnModel) {
-    return (p: string) => runStructuredMemoryLlm(p, {
-      modelOverride: turnModel,
-      providerOverride: 'claude',
-    });
-  }
   return (p: string) => runStructuredMemoryLlm(p);
 }
 

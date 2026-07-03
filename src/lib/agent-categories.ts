@@ -3,12 +3,12 @@
  *
  * FONTE UNICA DE VERDADE para labels e ordem de exibicao das categorias, usada
  * por toda a UI (SubAgentsPage tabs, AgentFormModal). Viaja no codigo, entao e
- * identica em qualquer instalacao do LionClaw — nao depende do estado do banco.
+ * identica em qualquer instalacao do LionClaw - nao depende do estado do banco.
  *
  * O `value` (lowercase, kebab) e o que fica armazenado em `agents.squad`. O
  * `label` e so exibicao. Squads desconhecidos (ex: categorias custom de um
  * usuario) continuam funcionando via fallback (categoryLabel capitaliza, e
- * sortCategories joga pro fim) — nada quebra, so nao ganham label/ordem fixos.
+ * sortCategories joga pro fim) - nada quebra, so nao ganham label/ordem fixos.
  *
  * Para adicionar uma categoria nova: inclua uma entrada aqui. Seed agents
  * referenciam o mesmo `value` no campo squad dos arquivos .ts.
@@ -29,6 +29,7 @@ export const AGENT_CATEGORIES: AgentCategory[] = [
   { value: 'feature', label: 'Feature', kind: 'workflow' },
   { value: 'enrich', label: 'Enrich', kind: 'workflow' },
   { value: 'security', label: 'Segurança', kind: 'workflow' },
+  { value: 'dynamic-workflow', label: 'Workflow Dinamico', kind: 'workflow' },
   // ---- Biblioteca (especialistas genericos por dominio) ----
   { value: 'backend', label: 'Backend', kind: 'library' },
   { value: 'frontend', label: 'Frontend', kind: 'library' },

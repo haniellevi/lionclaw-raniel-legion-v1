@@ -1,4 +1,5 @@
 const ANTHROPIC_ALIASES: Record<string, string> = {
+  'claude-fable-5': 'fable',
   'claude-sonnet-4-6': 'sonnet',
   'claude-sonnet-4-5': 'sonnet',
   'claude-sonnet-4': 'sonnet',
@@ -12,6 +13,7 @@ const ANTHROPIC_ALIASES: Record<string, string> = {
   'sonnet': 'sonnet',
   'haiku': 'haiku',
   'opus': 'opus',
+  'fable': 'fable',
 };
 
 const GEMINI_ALIASES: Record<string, string> = {
@@ -87,12 +89,14 @@ const TIER_LABEL: Record<string, string> = {
   opus: 'Opus',
   sonnet: 'Sonnet',
   haiku: 'Haiku',
+  fable: 'Fable',
 };
 
 /**
  * Friendly model label for the orchestrator badge.
  * Examples:
  *   'claude-opus-4-8'              -> 'Opus 4.8'
+ *   'claude-fable-5'               -> 'Fable 5'
  *   'claude-haiku-4-5-20251001'    -> 'Haiku 4.5'
  *   'anthropic/claude-opus-4-8'    -> 'Opus 4.8'
  *   'gpt-5.5'                      -> 'GPT 5.5'
@@ -105,11 +109,14 @@ export function formatModelLabel(model: string | null | undefined): string {
   if (EXTERNAL_DISPLAY[model]) return EXTERNAL_DISPLAY[model].name;
   if (GEMINI_ALIASES[model]) return GEMINI_ALIASES[model];
 
-  // Anthropic ids (bare or anthropic/ prefixed): claude-<tier>-<maj>-<min>[-date]
-  const anthropic = model.match(/claude-(opus|sonnet|haiku)-(\d+)-(\d+)/i);
+  // Anthropic ids (bare or anthropic/ prefixed): claude-<tier>-<maj>[-<min>][-date]
+  // O minor e opcional para cobrir ids de versao unica como 'claude-fable-5' (I7).
+  const anthropic = model.match(/claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?/i);
   if (anthropic) {
     const tier = TIER_LABEL[anthropic[1].toLowerCase()] ?? anthropic[1];
-    return `${tier} ${anthropic[2]}.${anthropic[3]}`;
+    return anthropic[3] !== undefined
+      ? `${tier} ${anthropic[2]}.${anthropic[3]}`
+      : `${tier} ${anthropic[2]}`;
   }
 
   // OpenAI / GPT family: gpt-5.5 / gpt-4o / o3 etc.

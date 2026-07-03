@@ -17,7 +17,9 @@
 
 import { useState, useEffect, useCallback } from 'react';
 import { CheckCircle, XCircle, RefreshCw, Plug, KeyRound, Server, AlertTriangle } from 'lucide-react';
+import { ClaudeCodeSection } from '@/components/settings/ClaudeCodeSection';
 import { CodexSection } from '@/components/settings/CodexSection';
+import { KimiSection } from '@/components/settings/KimiSection';
 import { OPENAI_COMPATIBLE_PRESETS } from '@/constants/openai-compatible-presets';
 import { VERTEX_MODEL_CATALOG, VERTEX_DEFAULT_MODEL } from '@/constants/vertex-gemini-models';
 import { getAgentsUsingVaultKey } from '@/lib/credential-usage';
@@ -177,13 +179,20 @@ export function ExternalProvidersPanel() {
       </div>
 
       <p className="text-xs text-zinc-500">
-        Configure provedores que requerem credenciais ou URL local. Claude (Anthropic) e
-        gerenciado pelo Vault e nao aparece aqui.
+        Configure os runtimes via CLI e os provedores que requerem credenciais ou URL local.
+        A auth do Claude (Anthropic) continua no Vault; a secao abaixo e diagnostico e config
+        do binario do Claude Code CLI.
       </p>
 
       <div className="space-y-4">
+        {/* Claude Code CLI: runtime nativo (diagnostico/config do binario do SDK). */}
+        <ClaudeCodeSection />
+
         {/* Codex OAuth: delegated to existing CodexSection. */}
         <CodexSection />
+
+        {/* Kimi nativo (assinatura via CLI): SPEC-011 §10. */}
+        <KimiSection />
 
         <ClaudeCompatSection
           provider="zai"

@@ -8,11 +8,7 @@ const state = vi.hoisted(() => ({
   lionHome: '',
   lmStudioRequests: [] as Array<{ config: { baseUrl: string }; req: { model: string } }>,
   googleRequests: [] as Array<{ config: { apiKey?: string }; req: { model: string } }>,
-  anthropicRequests: [] as Array<{ model: string }>,
   anthropicConstructed: 0,
-  agentSdkRequests: [] as Array<{ model: string }>,
-  oauthAvailable: false,
-  fakeCliPath: '',
 }));
 
 const compactionJson = JSON.stringify({
@@ -88,48 +84,19 @@ vi.mock('../mgraph-engine', () => ({
   getExistingVaultFilesList: vi.fn(() => ''),
 }));
 
-vi.mock('../ollama-client', () => ({
-  ollamaChat: vi.fn(async () => {
-    throw new Error('legacy Ollama compaction should not be called');
-  }),
-}));
+// SPEC-008 D9: legacy Ollama compaction (ollama-client) was removed; no mock needed.
 
 vi.mock('../secrets-vault', () => ({
-  getApiKey: vi.fn(async () => 'anthropic-key'),
+  getApiKey: vi.fn(async () => {
+    throw new Error('Anthropic compaction should not be called');
+  }),
   getSecret: vi.fn(async () => 'compat-key'),
 }));
 
 vi.mock('@anthropic-ai/sdk', () => ({
-  default: vi.fn(function MockAnthropic() {
+  default: vi.fn(() => {
     state.anthropicConstructed += 1;
-    return {
-      messages: {
-        create: vi.fn(async (req: { model: string }) => {
-          state.anthropicRequests.push({ model: req.model });
-          return { content: [{ type: 'text', text: compactionJson }] };
-        }),
-      },
-    };
-  }),
-}));
-
-// Auth bootstrap: hasClaudeOAuth controla qual caminho runClaudePrompt toma.
-// Default false -> caminho legado (API key). True -> caminho Agent SDK (OAuth/Max).
-vi.mock('../pipeline-shared/sdk-bootstrap', () => ({
-  hasClaudeOAuth: vi.fn(() => state.oauthAvailable),
-  ensureAuthForSDK: vi.fn(async () => {}),
-  ensureNodeInPath: vi.fn(() => {}),
-  getClaudeCodeExecutablePath: vi.fn(() => state.fakeCliPath),
-}));
-
-// Agent SDK query() one-shot: emite uma mensagem 'assistant' + 'result' com o JSON.
-vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
-  query: vi.fn((args: { options: { model: string } }) => {
-    state.agentSdkRequests.push({ model: args.options.model });
-    return (async function* () {
-      yield { type: 'assistant', message: { content: [{ type: 'text', text: compactionJson }] } };
-      yield { type: 'result', result: compactionJson };
-    })();
+    return { messages: { create: vi.fn() } };
   }),
 }));
 
@@ -184,14 +151,8 @@ describe('memory pipeline Lion-SDK compaction routing', () => {
     vi.clearAllMocks();
     state.lmStudioRequests = [];
     state.googleRequests = [];
-    state.anthropicRequests = [];
     state.anthropicConstructed = 0;
-    state.agentSdkRequests = [];
-    state.oauthAvailable = false;
     state.lionHome = await fs.mkdtemp(path.join(os.tmpdir(), 'lion-memory-pipeline-'));
-    // cli.js fake real para o fs.existsSync de runClaudePromptViaSDK passar.
-    state.fakeCliPath = path.join(state.lionHome, 'cli.js');
-    await fs.writeFile(state.fakeCliPath, '// fake cli');
     state.settings = {
       orchestrator_runtime: 'lion-sdk',
       orchestrator_provider: 'lmstudio',
@@ -241,56 +202,5 @@ describe('memory pipeline Lion-SDK compaction routing', () => {
     expect(state.googleRequests[0].req.model).toBe('gemini-3.1-pro-preview');
     expect(state.lmStudioRequests).toHaveLength(0);
     expect(state.anthropicConstructed).toBe(0);
-  });
-
-  it('uses the Anthropic API key (no OAuth) with the chat model when Claude SDK compaction is Auto(chat)', async () => {
-    state.oauthAvailable = false;
-    state.settings = {
-      ...state.settings,
-      orchestrator_runtime: 'claude-sdk',
-      orchestrator_provider: 'anthropic',
-      orchestrator_model: 'claude-opus-4-8',
-      orchestrator_compaction_provider: '',
-      orchestrator_compaction_model: '',
-    };
-
-    await runCompaction(
-      new Date('2026-05-18T00:00:00.000Z'),
-      new Date('2026-05-18T10:30:00.000Z'),
-      'session-1',
-    );
-
-    expect(state.anthropicRequests).toHaveLength(1);
-    expect(state.anthropicRequests[0].model).toBe('claude-opus-4-8');
-    expect(state.agentSdkRequests).toHaveLength(0);
-    expect(state.lmStudioRequests).toHaveLength(0);
-    expect(state.googleRequests).toHaveLength(0);
-  });
-
-  it('uses the Claude subscription (OAuth via Agent SDK) with the chat model when ~/.claude exists', async () => {
-    state.oauthAvailable = true;
-    state.settings = {
-      ...state.settings,
-      orchestrator_runtime: 'claude-sdk',
-      orchestrator_provider: 'anthropic',
-      orchestrator_model: 'claude-opus-4-8',
-      orchestrator_compaction_provider: '',
-      orchestrator_compaction_model: '',
-    };
-
-    await runCompaction(
-      new Date('2026-05-18T00:00:00.000Z'),
-      new Date('2026-05-18T10:30:00.000Z'),
-      'session-1',
-    );
-
-    // Compactacao usa o Agent SDK (assinatura Max) com o modelo do chat,
-    // e NAO o cliente HTTP da API key paga.
-    expect(state.agentSdkRequests).toHaveLength(1);
-    expect(state.agentSdkRequests[0].model).toBe('claude-opus-4-8');
-    expect(state.anthropicConstructed).toBe(0);
-    expect(state.anthropicRequests).toHaveLength(0);
-    expect(state.lmStudioRequests).toHaveLength(0);
-    expect(state.googleRequests).toHaveLength(0);
   });
 });

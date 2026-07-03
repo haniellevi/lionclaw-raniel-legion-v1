@@ -46,6 +46,18 @@ vi.mock('../codex-bridge', () => ({
   isCodexAvailable: vi.fn(),
 }));
 
+// checkKimiSdk dynamically imports this module; mock it so the test stays
+// hermetic (no real `which kimi` spawn, no kimi-agent-sdk load). The default
+// keeps Kimi not-connected, which is fine for the pair-presence assertions.
+vi.mock('../agent-runtime/kimi-availability', () => ({
+  isKimiAvailable: vi.fn(async () => ({
+    installed: false,
+    version: null,
+    authenticated: false,
+    authMode: 'none' as const,
+  })),
+}));
+
 import { getSetting } from '../db';
 import { getSecret } from '../secrets-vault';
 import { isCodexAvailable } from '../codex-bridge';
@@ -691,13 +703,18 @@ describe('listProviderStatuses: 60s TTL cache and invalidation', () => {
     const pairs = statuses.map(s => `${s.runtime}/${s.provider}`).sort();
 
     // SPEC-004 §5.5: claude-compat-sdk now has 2 entries (Z.ai + MiniMax) and
-    // the list iterates over every CLAUDE_COMPAT_PRESETS entry. Total = 8.
+    // the list iterates over every CLAUDE_COMPAT_PRESETS entry.
+    // SPEC-011 S2: kimi-sdk/kimi added as the CLI-native Kimi orchestrator probe.
+    // SPEC-011 S9: codex-sdk/codex-official added ALONGSIDE codex-sdk/codex (the
+    // official-driver health probe coexists with the bridge probe). Total = 10.
     expect(pairs).toEqual(
       [
         'claude-sdk/anthropic',
         'claude-compat-sdk/zai',
         'claude-compat-sdk/minimax',
         'codex-sdk/codex',
+        'codex-sdk/codex-official',
+        'kimi-sdk/kimi',
         'lion-sdk/ollama',
         'lion-sdk/lmstudio',
         'lion-sdk/openai-compatible',

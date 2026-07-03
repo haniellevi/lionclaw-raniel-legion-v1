@@ -262,6 +262,19 @@ export function mapOrchestratorToAgentPatch(
         codexConfig: null,
       };
 
+    // SPEC-011 §4.3: the orchestrator->agent bridge. Orchestrator runtime
+    // 'kimi-sdk' maps to agent runtime 'kimi'. The lynchpin: without this case
+    // the default throws InvalidOrchestratorMappingError when syncing agents to
+    // a Kimi orchestrator.
+    case 'kimi-sdk|kimi':
+      return {
+        runtime: 'kimi',
+        model: sel.model,
+        localConfig: null,
+        externalConfig: null,
+        codexConfig: null,
+      };
+
     default:
       throw new InvalidOrchestratorMappingError(sel.runtime, sel.provider);
   }

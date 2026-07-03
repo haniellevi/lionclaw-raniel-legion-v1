@@ -388,14 +388,100 @@ export const PIPE2_SEED_AGENTS = [
   pipe2DesignPlanValidator,
 ];
 
+// ---- Dynamic Workflow Agents (SPEC-010, squad seed por papel - spec 6.4) ----
+
+export { dynamicWorkflowBuilder, DYNAMIC_WORKFLOW_BUILDER_ID } from './dynamic-workflow-builder';
+export {
+  dynamicWorkflowMaestro,
+  DYNAMIC_WORKFLOW_MAESTRO_ID,
+  DYNAMIC_WORKFLOW_MCP_SERVER_ID,
+} from './dynamic-workflow-builder';
+export { dynamicWorkflowScout, DYNAMIC_WORKFLOW_SCOUT_ID } from './dynamic-workflow-scout';
+export { dynamicWorkflowCoder, DYNAMIC_WORKFLOW_CODER_ID } from './dynamic-workflow-coder';
+export { dynamicWorkflowFixer, DYNAMIC_WORKFLOW_FIXER_ID } from './dynamic-workflow-fixer';
+export { dynamicWorkflowValidatorSpec, DYNAMIC_WORKFLOW_VALIDATOR_SPEC_ID } from './dynamic-workflow-validator-spec';
+export { dynamicWorkflowValidatorRegression, DYNAMIC_WORKFLOW_VALIDATOR_REGRESSION_ID } from './dynamic-workflow-validator-regression';
+export { dynamicWorkflowValidatorTests, DYNAMIC_WORKFLOW_VALIDATOR_TESTS_ID } from './dynamic-workflow-validator-tests';
+export { dynamicWorkflowCloser, DYNAMIC_WORKFLOW_CLOSER_ID } from './dynamic-workflow-closer';
+export { dynamicWorkflowNarrator, DYNAMIC_WORKFLOW_NARRATOR_ID } from './dynamic-workflow-narrator';
+export { dynamicWorkflowSprintPlanner, DYNAMIC_WORKFLOW_SPRINT_PLANNER_ID } from './dynamic-workflow-sprint-planner';
+export { dynamicWorkflowPlanValidatorCoverage, DYNAMIC_WORKFLOW_PLAN_VALIDATOR_COVERAGE_ID } from './dynamic-workflow-plan-validator-coverage';
+export { dynamicWorkflowPlanValidatorTopology, DYNAMIC_WORKFLOW_PLAN_VALIDATOR_TOPOLOGY_ID } from './dynamic-workflow-plan-validator-topology';
+export { dynamicWorkflowPlanValidatorCriteria, DYNAMIC_WORKFLOW_PLAN_VALIDATOR_CRITERIA_ID } from './dynamic-workflow-plan-validator-criteria';
+export { dynamicWorkflowRefuter, DYNAMIC_WORKFLOW_REFUTER_ID } from './dynamic-workflow-refuter';
+
+import { dynamicWorkflowBuilder, DYNAMIC_WORKFLOW_BUILDER_ID } from './dynamic-workflow-builder';
+import { dynamicWorkflowMaestro } from './dynamic-workflow-builder';
+import { dynamicWorkflowScout, DYNAMIC_WORKFLOW_SCOUT_ID } from './dynamic-workflow-scout';
+import { dynamicWorkflowCoder, DYNAMIC_WORKFLOW_CODER_ID } from './dynamic-workflow-coder';
+import { dynamicWorkflowFixer, DYNAMIC_WORKFLOW_FIXER_ID } from './dynamic-workflow-fixer';
+import { dynamicWorkflowValidatorSpec, DYNAMIC_WORKFLOW_VALIDATOR_SPEC_ID } from './dynamic-workflow-validator-spec';
+import { dynamicWorkflowValidatorRegression, DYNAMIC_WORKFLOW_VALIDATOR_REGRESSION_ID } from './dynamic-workflow-validator-regression';
+import { dynamicWorkflowValidatorTests, DYNAMIC_WORKFLOW_VALIDATOR_TESTS_ID } from './dynamic-workflow-validator-tests';
+import { dynamicWorkflowCloser, DYNAMIC_WORKFLOW_CLOSER_ID } from './dynamic-workflow-closer';
+import { dynamicWorkflowNarrator } from './dynamic-workflow-narrator';
+import { dynamicWorkflowSprintPlanner, DYNAMIC_WORKFLOW_SPRINT_PLANNER_ID } from './dynamic-workflow-sprint-planner';
+import { dynamicWorkflowPlanValidatorCoverage, DYNAMIC_WORKFLOW_PLAN_VALIDATOR_COVERAGE_ID } from './dynamic-workflow-plan-validator-coverage';
+import { dynamicWorkflowPlanValidatorTopology, DYNAMIC_WORKFLOW_PLAN_VALIDATOR_TOPOLOGY_ID } from './dynamic-workflow-plan-validator-topology';
+import { dynamicWorkflowPlanValidatorCriteria, DYNAMIC_WORKFLOW_PLAN_VALIDATOR_CRITERIA_ID } from './dynamic-workflow-plan-validator-criteria';
+import { dynamicWorkflowRefuter, DYNAMIC_WORKFLOW_REFUTER_ID } from './dynamic-workflow-refuter';
+
+export const DYNAMIC_WORKFLOW_AGENT_IDS = [
+  DYNAMIC_WORKFLOW_BUILDER_ID,
+  DYNAMIC_WORKFLOW_SCOUT_ID,
+  DYNAMIC_WORKFLOW_CODER_ID,
+  DYNAMIC_WORKFLOW_FIXER_ID,
+  DYNAMIC_WORKFLOW_VALIDATOR_SPEC_ID,
+  DYNAMIC_WORKFLOW_VALIDATOR_REGRESSION_ID,
+  DYNAMIC_WORKFLOW_VALIDATOR_TESTS_ID,
+  DYNAMIC_WORKFLOW_CLOSER_ID,
+  // Sprint redesign (SPEC-010 sec 4.1): planner + 3 validadores de PLANO.
+  DYNAMIC_WORKFLOW_SPRINT_PLANNER_ID,
+  DYNAMIC_WORKFLOW_PLAN_VALIDATOR_COVERAGE_ID,
+  DYNAMIC_WORKFLOW_PLAN_VALIDATOR_TOPOLOGY_ID,
+  DYNAMIC_WORKFLOW_PLAN_VALIDATOR_CRITERIA_ID,
+  // Fase 2 (rigor do Claude Code, F2-S6): refuter por evidencia do dev-loop.
+  // Entra no roster por PAPEL porque F2-S7 materializa o no via buildRefuterNode
+  // (manifestNodes.push + executableIds); nao e AUX nem primitiva de sandbox.
+  DYNAMIC_WORKFLOW_REFUTER_ID,
+] as const;
+
+export const DYNAMIC_WORKFLOW_SEED_AGENTS = [
+  dynamicWorkflowBuilder,
+  dynamicWorkflowScout,
+  dynamicWorkflowCoder,
+  dynamicWorkflowFixer,
+  dynamicWorkflowValidatorSpec,
+  dynamicWorkflowValidatorRegression,
+  dynamicWorkflowValidatorTests,
+  dynamicWorkflowCloser,
+  // Sprint redesign (SPEC-010 sec 4.1): planner + 3 validadores de PLANO.
+  dynamicWorkflowSprintPlanner,
+  dynamicWorkflowPlanValidatorCoverage,
+  dynamicWorkflowPlanValidatorTopology,
+  dynamicWorkflowPlanValidatorCriteria,
+  // Fase 2 (F2-S6): refuter por evidencia (no por papel, materializado em F2-S7).
+  dynamicWorkflowRefuter,
+];
+
+// Auxiliares do squad dynamic-workflow que NAO sao node por papel do grafo (nao
+// entram em DYNAMIC_WORKFLOW_SEED_AGENTS, que e a lista canonica dos papeis).
+// Sao invocados FORA do grafo: o narrador (Inc2) narra marcos do cockpit; o
+// Maestro (SPEC-010 sec 4.1/D-4/D-5) orquestra o run inteiro pelo executor
+// DEDICADO do dominio. Ambos vao para ALL_SEED_AGENTS para serem semeados no boot.
+export const DYNAMIC_WORKFLOW_AUX_SEED_AGENTS = [
+  dynamicWorkflowNarrator,
+  dynamicWorkflowMaestro,
+];
+
 // ---- Consolidated seed registry (Sprint 1 / SPEC 2.4.bis) ----
 //
 // Single source of truth para lookup de seed agents por id. Antes existiam 11
-// arrays separados e o `ensure.ts` remontava localmente — drift garantido.
+// arrays separados e o `ensure.ts` remontava localmente - drift garantido.
 // Agora `ensure.ts` consome `ALL_SEED_AGENTS` daqui.
 //
 // `getSeedAgentById`/`isSeedAgent` sao consumidos pelo motor de sync (Sprint 4)
-// na logica de "restore from seed" — restore so dispara em agents que o registry
+// na logica de "restore from seed" - restore so dispara em agents que o registry
 // reconhece, agents custom criados pelo user nao sao tocados.
 
 import type { AgentConfig } from '../../../src/types';
@@ -414,6 +500,8 @@ export const ALL_SEED_AGENTS: readonly SeedAgent[] = [
   ...FEATURE_SEED_AGENTS,
   ...ARCHITECTURE_REVIEW_SEED_AGENTS,
   ...PIPE2_SEED_AGENTS,
+  ...DYNAMIC_WORKFLOW_SEED_AGENTS,
+  ...DYNAMIC_WORKFLOW_AUX_SEED_AGENTS,
 ];
 
 const SEED_AGENT_BY_ID = new Map<string, SeedAgent>(

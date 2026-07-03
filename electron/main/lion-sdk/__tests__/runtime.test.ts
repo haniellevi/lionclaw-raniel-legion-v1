@@ -10,6 +10,8 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../db', () => ({
   insertAuditEntry: vi.fn(),
+  // SPEC K2 v2 (S4): recordActivity persiste via upsertActivityLog (no-op aqui).
+  upsertActivityLog: vi.fn(),
 }));
 vi.mock('../../artifact-detector', () => ({
   captureToolUse: vi.fn(() => null),
@@ -294,7 +296,7 @@ describe('Lion-SDK runtime loop', () => {
   });
 
   it('preserves native tool call payloads in transcript for strict OpenAI-compatible providers', async () => {
-    const rawArguments = '{ "server_id": "memory-search", "tool": "memory_search", "args": { "query": "breno" } }';
+    const rawArguments = '{ "server_id": "memory-search", "tool": "memory_search", "args": { "query": "projeto" } }';
     const { adapter } = makeAdapter((turn) => turn === 0 ? [
       { type: 'reasoning', delta: 'preciso consultar a memoria' },
       {

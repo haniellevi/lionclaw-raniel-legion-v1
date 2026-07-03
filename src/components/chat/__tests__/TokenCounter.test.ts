@@ -8,6 +8,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { shouldShowCompactionBadge } from '../TokenCounter';
 
 // Replica a logica de formatCostDisplay e a logica de decisao de costDisplay
 // exatamente como esta em TokenCounter.tsx -- testa o contrato da prop.
@@ -57,6 +58,28 @@ describe('TokenCounter costUsd display logic', () => {
     // Garante que quando costUsd nao e passado (undefined), o display e null
     // e nao usa preco hardcoded de Sonnet.
     expect(resolveCostDisplay(undefined)).toBeNull();
+  });
+});
+
+describe('shouldShowCompactionBadge (SPEC-008 §13.5 — discrimina origem)', () => {
+  it("('lionclaw', 'GLM-4.6') -> true (badge da compactacao propria do LionClaw)", () => {
+    expect(shouldShowCompactionBadge('lionclaw', 'GLM-4.6')).toBe(true);
+  });
+
+  it("('sdk', 'GLM-4.6') -> false (compactacao nativa do SDK nunca tem badge)", () => {
+    expect(shouldShowCompactionBadge('sdk', 'GLM-4.6')).toBe(false);
+  });
+
+  it("('lionclaw', '') -> false (sem label ainda)", () => {
+    expect(shouldShowCompactionBadge('lionclaw', '')).toBe(false);
+  });
+
+  it("(null, 'GLM-4.6') -> false (sem origem)", () => {
+    expect(shouldShowCompactionBadge(null, 'GLM-4.6')).toBe(false);
+  });
+
+  it('(undefined, undefined) -> false (estado default)', () => {
+    expect(shouldShowCompactionBadge(undefined, undefined)).toBe(false);
   });
 });
 

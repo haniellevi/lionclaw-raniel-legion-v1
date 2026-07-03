@@ -23,6 +23,7 @@ import { externalExecutor } from './external-executor';
 import { codexExecutor } from './codex-executor';
 import { zaiExecutor } from './zai-executor';
 import { minimaxTokenplanExecutor } from './minimax-tokenplan-executor';
+import { kimiExecutor } from './kimi-executor';
 import type { AgentExecutionRequest, AgentExecutionResult } from './types';
 
 const logger = createLogger('execute-agent');
@@ -93,6 +94,9 @@ export async function executeAgent(req: AgentExecutionRequest): Promise<AgentExe
 
       case 'minimax-tp':
         return await minimaxTokenplanExecutor.run(wrappedReq, config);
+
+      case 'kimi':
+        return await kimiExecutor.run(wrappedReq, config);
 
       default: {
         // Exhaustiveness guard: if a new runtime is added to AgentConfig['runtime']
