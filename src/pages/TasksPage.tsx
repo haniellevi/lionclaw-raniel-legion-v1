@@ -227,7 +227,7 @@ function TaskFormModal({
               <label className="block text-xs text-zinc-400 mb-1.5">Prioridade</label>
               <select
                 value={priority}
-                onChange={e => setPriority(e.target.value)}
+                onChange={e => setPriority(e.target.value as 'low' | 'normal' | 'high')}
                 className="w-full px-3 py-2 rounded-lg bg-zinc-800 border border-zinc-700 text-sm text-zinc-200 outline-none focus:border-amber-500/50"
               >
                 <option value="low">Baixa</option>
@@ -502,7 +502,7 @@ export function TasksPage() {
       window.lionclaw.tasks.getCategories(),
     ]);
     // Map snake_case from backend to camelCase
-    const mapped = taskList.map((t: Record<string, unknown>) => ({
+    const mapped = taskList.map((t: any) => ({
       id: t.id as string,
       title: t.title as string,
       description: (t.description as string) || null,

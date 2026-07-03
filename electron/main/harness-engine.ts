@@ -916,6 +916,8 @@ export class HarnessEngine {
     costStatus?: 'known' | 'unknown';
     /** SPEC-006: marca custo como estimativa PAYG para subscription runtimes. */
     costEstimationKind?: 'subscription-equivalent-payg';
+    /** SPEC Camada 4: propaga telemetria de apply_patch failures. */
+    codexPatchFailures?: number;
   }> {
     const project = getHarnessProject(projectId);
     if (!project) throw new Error(`Project ${projectId} not found`);

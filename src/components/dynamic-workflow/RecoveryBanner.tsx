@@ -112,8 +112,8 @@ export function deriveRecoveryView(
   const none: RecoveryView = { scenario: 'none', title: '', reason: '', nodeId: null };
   if (!run) return none;
 
-  const pd = readPendingDecision(run);
-  const snapPd = snapshot?.pendingDecision ?? null;
+  const pd = readPendingDecision(run) as any;
+  const snapPd = (snapshot?.pendingDecision ?? null) as any;
 
   // Provider (limite/auth/policy) chega como pendingDecision type 'provider'.
   if (pd?.type === 'provider' || snapPd?.type === 'provider') {

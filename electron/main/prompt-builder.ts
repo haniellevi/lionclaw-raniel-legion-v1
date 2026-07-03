@@ -160,7 +160,7 @@ function buildSubagentsSection(): string {
     for (const agent of cloudAgents) {
       let desc = agent.description;
       const kbCount = getCompletedDocsCount(agent.id);
-      const agentRec = agent as Record<string, unknown>;
+      const agentRec = agent as unknown as Record<string, unknown>;
       if (agentRec['kb_enabled'] !== 0 && kbCount > 0) {
         desc += ` [Base de Conhecimento: ${kbCount} documento(s) indexado(s) - use este agente para consultas RAG]`;
       }
@@ -243,7 +243,7 @@ function buildKnowledgeBaseSection(agentId: string, target: 'orchestrator' | 'su
     const kbAgents: Array<{ id: string; name: string; docCount: number }> = [];
     for (const agent of allAgents) {
       const docCount = getCompletedDocsCount(agent.id);
-      const rec = agent as Record<string, unknown>;
+      const rec = agent as unknown as Record<string, unknown>;
       if (rec['kb_enabled'] !== 0 && docCount > 0) {
         kbAgents.push({ id: agent.id, name: agent.name, docCount });
       }
@@ -269,7 +269,7 @@ function buildKnowledgeBaseSection(agentId: string, target: 'orchestrator' | 'su
   if (docCount === 0) return '';
 
   const agentData = getAgent(agentId);
-  const agentRecord = agentData as Record<string, unknown> | null;
+  const agentRecord = agentData as unknown as Record<string, unknown> | null;
   const kbEnabled = agentRecord?.['kb_enabled'] !== 0;
   if (!kbEnabled) return '';
 

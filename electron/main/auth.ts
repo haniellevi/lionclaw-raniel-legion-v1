@@ -1,7 +1,7 @@
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import { toDataURL } from 'qrcode';
-import { getAuthRow, createAuthRow, updateAuthSession, clearAuthSession, setTotpSecret } from './db';
+import { getAuthRow, updateAuthSession, clearAuthSession, setTotpSecret } from './db';
 import { createLogger } from './logger';
 
 const logger = createLogger('auth');

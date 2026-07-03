@@ -193,7 +193,20 @@ function buildSprintsSection(projectId: string): string {
 
     let rounds: RoundRow[] = [];
     try {
-      rounds = getHarnessRounds(sprint.id) as RoundRow[];
+      const rawRounds = getHarnessRounds(sprint.id);
+      rounds = rawRounds.map(r => ({
+        id: r.id,
+        sprintId: r.sprintId,
+        roundNumber: r.roundNumber,
+        status: r.verdict || 'running',
+        inputTokens: (r.coderInputTokens ?? 0) + (r.evaluatorInputTokens ?? 0),
+        outputTokens: (r.coderOutputTokens ?? 0) + (r.evaluatorOutputTokens ?? 0),
+        cacheTokens: (r.coderCacheTokens ?? 0) + (r.evaluatorCacheTokens ?? 0),
+        costUsd: (r.coderCostUsd ?? 0) + (r.evaluatorCostUsd ?? 0),
+        durationMs: (r.coderDurationMs ?? 0) + (r.evaluatorDurationMs ?? 0),
+        toolUses: (r.coderToolUses ?? 0) + (r.evaluatorToolUses ?? 0),
+        apiRequests: (r.coderApiRequests ?? 0) + (r.evaluatorApiRequests ?? 0)
+      }));
     } catch {
       // rounds table may be empty for pipeline-only projects
     }

@@ -27,7 +27,7 @@
 
 import type { AgentConfig } from '../../../../src/types';
 import type { OllamaChatMessage, OllamaToolCallRecord } from '../../ollama-client';
-import type { getPipelinePhaseMessagesAsChatHistory, getHarnessProject } from '../../db';
+import type { getHarnessProject } from '../../db';
 import type { SecurityAuditRunner } from '../../security-audit-runner';
 import type { HarnessEngine } from '../../harness-engine';
 import type { FailPhaseOptions } from '../lifecycle';
@@ -97,9 +97,7 @@ export interface SpawnAgentOptions {
  * relocate from index.ts into the handler module (the 37-error conjunto is
  * preserved, not grown).
  */
-export type PriorMessages =
-  | ReturnType<typeof getPipelinePhaseMessagesAsChatHistory>
-  | undefined;
+export type PriorMessages = OllamaChatMessage[] | undefined;
 
 /**
  * The PhaseState fields the extracted handlers touch DIRECTLY (abortController +

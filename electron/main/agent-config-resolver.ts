@@ -154,7 +154,7 @@ export async function resolveAgentQueryConfig(agentId: string): Promise<AgentQue
   // --- Auto-inject Knowledge-Base MCP ---
 
   const kbDocCount = getCompletedDocsCount(agent.id);
-  const agentRecord = agent as Record<string, unknown>;
+  const agentRecord = agent as unknown as Record<string, unknown>;
   const kbEnabled = agentRecord['kb_enabled'] !== 0;
 
   if (kbEnabled && kbDocCount > 0) {

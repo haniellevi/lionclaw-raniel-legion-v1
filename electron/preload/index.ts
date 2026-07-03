@@ -667,22 +667,22 @@ const api: LionClawAPI = {
     grantSkipConsent: (repoRoot: string) =>
       ipcRenderer.invoke('codex:grant-consent', { repoRoot, action: 'skip' }),
     // SPEC Camada 3: subscribe a warnings de pre-flight (canal proprio, NUNCA via stream do agente).
-    onWindowsHealthWarning: (handler: (payload: unknown) => void) => {
-      const wrapped = (_event: unknown, payload: unknown): void => handler(payload);
+    onWindowsHealthWarning: (handler: (payload: any) => void) => {
+      const wrapped = (_event: unknown, payload: any): void => handler(payload);
       ipcRenderer.on('codex:windows-health-warning', wrapped);
-      return () => ipcRenderer.removeListener('codex:windows-health-warning', wrapped);
+      return () => { ipcRenderer.removeListener('codex:windows-health-warning', wrapped); };
     },
     // SPEC Camada 4: subscribe a apply_patch failure threshold warnings.
-    onPatchFailureWarning: (handler: (payload: unknown) => void) => {
-      const wrapped = (_event: unknown, payload: unknown): void => handler(payload);
+    onPatchFailureWarning: (handler: (payload: any) => void) => {
+      const wrapped = (_event: unknown, payload: any): void => handler(payload);
       ipcRenderer.on('codex:patch-failure-warning', wrapped);
-      return () => ipcRenderer.removeListener('codex:patch-failure-warning', wrapped);
+      return () => { ipcRenderer.removeListener('codex:patch-failure-warning', wrapped); };
     },
     // SPEC Camada 2 Fluxo B: prep silencioso pulado (working tree sujo, etc).
-    onWindowsPrepSkipped: (handler: (payload: unknown) => void) => {
-      const wrapped = (_event: unknown, payload: unknown): void => handler(payload);
+    onWindowsPrepSkipped: (handler: (payload: any) => void) => {
+      const wrapped = (_event: unknown, payload: any): void => handler(payload);
       ipcRenderer.on('codex:windows-prep-skipped', wrapped);
-      return () => ipcRenderer.removeListener('codex:windows-prep-skipped', wrapped);
+      return () => { ipcRenderer.removeListener('codex:windows-prep-skipped', wrapped); };
     },
   },
   // SPEC-011 §10: namespace kimi:* (runtime Kimi nativo). Espelha codex:* nos 4

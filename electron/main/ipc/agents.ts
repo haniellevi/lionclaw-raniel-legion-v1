@@ -87,7 +87,7 @@ export function registerAgentsHandlers(ctx: IpcContext): void {
 
   ipcMain.handle('agents:create', (_event, agent) => {
     const withKbInstruction = injectKbInstruction(agent.id, agent);
-    return insertAgent(withKbInstruction);
+    return insertAgent(withKbInstruction as any);
   });
 
   ipcMain.handle('agents:update', (_event, id: string, updates) => {

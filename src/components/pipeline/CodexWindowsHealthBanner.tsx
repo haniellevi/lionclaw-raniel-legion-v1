@@ -31,7 +31,7 @@ export function CodexWindowsHealthBanner({
   onOpenHealthCheck,
 }: {
   onOpenHealthCheck?: (payload: CodexWindowsHealthWarning) => void;
-}): JSX.Element | null {
+}) {
   const [state, setState] = useState<BannerState | null>(null);
 
   useEffect(() => {

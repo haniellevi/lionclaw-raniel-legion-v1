@@ -11,6 +11,5 @@ export function useActiveProjectState<T>(
       const ps = store.projectStates.get(id);
       return ps ? selector(ps) : null;
     },
-    Object.is,
   );
 }

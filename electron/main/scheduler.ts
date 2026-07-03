@@ -172,7 +172,7 @@ async function runTaskAsync(
 }
 
 export function claimScheduledTaskForRun(
-  db: { prepare: (sql: string) => { run: (...params: unknown[]) => { changes?: number } } },
+  db: any,
   taskId: string,
   scheduledFor: string,
 ): boolean {
@@ -219,12 +219,7 @@ export function calculateNextRun(
 }
 
 export function reconcileActiveCronNextRuns(
-  db: {
-    prepare: (sql: string) => {
-      all?: (...params: unknown[]) => Array<Record<string, unknown>>;
-      run?: (...params: unknown[]) => unknown;
-    };
-  },
+  db: any,
   currentDate = new Date(),
 ): number {
   const select = db.prepare(`

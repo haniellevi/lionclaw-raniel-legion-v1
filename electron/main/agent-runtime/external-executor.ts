@@ -16,7 +16,6 @@ import { createLogger } from '../logger';
 import {
   resolveExternalAuth,
   ollamaChatWithRetry,
-  computePricingKey,
   mapReasoningParams,
   isContextLengthError,
   resolveExternalPricing,

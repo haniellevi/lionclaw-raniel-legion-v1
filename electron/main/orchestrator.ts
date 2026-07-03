@@ -608,7 +608,7 @@ export async function executeClaudeSdkQuery(
   }
 
   // Resolve MCP server config for this agent (or all active servers if no agentId)
-  let mcpServers = await getMCPConfigForAgent(options.agentId);
+  let mcpServers: any = await getMCPConfigForAgent(options.agentId);
 
   // Auto-inject local-agents MCP server when any agent uses local or external runtime
   const allAgents = getAllAgents();
@@ -779,7 +779,7 @@ export async function executeClaudeSdkQuery(
               permissionMode: 'default' as const,
               settingSources: ['project', 'user'],
               canUseTool: (tool: string, input: Record<string, unknown>) => permissionGuard(tool, input),
-              agents: agentDefinitions,
+              agents: agentDefinitions as any,
               hooks: {
                 SubagentStart: [{
                   hooks: [async (input: Record<string, unknown>) => {
@@ -822,7 +822,7 @@ export async function executeClaudeSdkQuery(
 
     for await (const sdkMessage of q) {
       if (sdkMessage.type === 'stream_event') {
-        const event = sdkMessage.event as Record<string, unknown>;
+        const event = sdkMessage.event as unknown as Record<string, unknown>;
 
         if (event.type === 'content_block_start') {
           const contentBlock = event.content_block as Record<string, unknown>;
@@ -970,11 +970,11 @@ export async function executeClaudeSdkQuery(
       } else if (sdkMessage.type === 'assistant') {
         // Complete assistant message - use for audit log and tool call details
         // Log all block types for debugging
-        const blockTypes = sdkMessage.message.content.map((b: Record<string, unknown>) => b.type);
+        const blockTypes = sdkMessage.message.content.map((b: any) => b.type);
         logger.info({ blockTypes }, 'Assistant message block types');
 
         for (const block of sdkMessage.message.content) {
-          const blockAny = block as Record<string, unknown>;
+          const blockAny = block as unknown as Record<string, unknown>;
 
           // Capture both tool_use and mcp_tool_use for artifact detection
           if (block.type === 'tool_use' || blockAny.type === 'mcp_tool_use') {
@@ -1079,7 +1079,7 @@ export async function executeClaudeSdkQuery(
         // Tool results arrive in user-role messages, not assistant messages.
         // This is where mcp_tool_result and tool_result blocks actually live.
         // The SDK shape mirrors the assistant message: sdkMessage.message.content[].
-        const userMsg = sdkMessage.message as { content?: Array<Record<string, unknown>> };
+        const userMsg = sdkMessage.message as unknown as { content?: Array<Record<string, unknown>> };
         const userContent = Array.isArray(userMsg?.content) ? userMsg.content : [];
         for (const block of userContent) {
           if (block.type === 'mcp_tool_result' || block.type === 'tool_result') {

@@ -1,5 +1,5 @@
 import { app } from 'electron';
-import packageJson from '../../package.json';
+const packageJson = require('../../package.json');
 
 const PACKAGE_VERSION = packageJson.version;
 

@@ -532,7 +532,7 @@ export async function executeClaudeCompatSdkQuery(
 
   // Resolve MCP server config with the compat surface filter (excludes
   // helpers tagged `visible_to='codex-lion-only'`).
-  let mcpServers = await getMCPConfigForAgent(options.agentId, {
+  let mcpServers: any = await getMCPConfigForAgent(options.agentId, {
     surface: 'claude-compat-sdk',
   });
 
@@ -734,7 +734,7 @@ export async function executeClaudeCompatSdkQuery(
               settingSources: ['project', 'user'],
               canUseTool: (tool: string, input: Record<string, unknown>) =>
                 permissionGuard(tool, input),
-              agents: agentDefinitions,
+              agents: agentDefinitions as any,
               hooks: {
                 SubagentStart: [
                   {
@@ -798,7 +798,7 @@ export async function executeClaudeCompatSdkQuery(
     for await (const sdkMessage of q) {
       metrics.sdkMessages += 1;
       if (sdkMessage.type === 'stream_event') {
-        const event = sdkMessage.event as Record<string, unknown>;
+        const event = sdkMessage.event as unknown as Record<string, unknown>;
 
         if (event.type === 'content_block_start') {
           const contentBlock = event.content_block as Record<string, unknown>;
@@ -972,12 +972,12 @@ export async function executeClaudeCompatSdkQuery(
         }
       } else if (sdkMessage.type === 'assistant') {
         const blockTypes = sdkMessage.message.content.map(
-          (b: Record<string, unknown>) => b.type,
+          (b: any) => b.type,
         );
         logger.info({ blockTypes }, 'Assistant message block types');
 
         for (const block of sdkMessage.message.content) {
-          const blockAny = block as Record<string, unknown>;
+          const blockAny = block as unknown as Record<string, unknown>;
 
           if (block.type === 'tool_use' || blockAny.type === 'mcp_tool_use') {
             const toolName = (blockAny.name as string) || '';
@@ -1123,7 +1123,7 @@ export async function executeClaudeCompatSdkQuery(
           assistantContent = fullText;
         }
       } else if (sdkMessage.type === 'user') {
-        const userMsg = sdkMessage.message as {
+        const userMsg = sdkMessage.message as unknown as {
           content?: Array<Record<string, unknown>>;
         };
         const userContent = Array.isArray(userMsg?.content)

@@ -15,7 +15,7 @@ interface GraphControlsProps {
 export function GraphControls({ onFilterChange, onSearchChange, onRefresh, onZoomIn, onZoomOut }: GraphControlsProps) {
   const [activeTypes, setActiveTypes] = useState<Set<string>>(new Set(NOTE_TYPES));
   const [searchText, setSearchText] = useState('');
-  const debounceRef = useRef<ReturnType<typeof setTimeout>>();
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const toggleType = (type: string) => {
     setActiveTypes(prev => {

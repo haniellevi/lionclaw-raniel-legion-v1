@@ -88,7 +88,7 @@ export async function startTelegramBot(
     try {
       const cleanupBot = new TelegramBot(token, { polling: false });
       await Promise.race([
-        cleanupBot.deleteWebHook({ drop_pending_updates: true }),
+        (cleanupBot as any).deleteWebHook({ drop_pending_updates: true }),
         new Promise<void>((_, reject) =>
           setTimeout(() => reject(new Error('deleteWebHook timed out')), 5_000),
         ),

@@ -25,7 +25,7 @@ interface Props {
   onDone?: (result: CodexPrepApplyResult | null) => void;
 }
 
-export function CodexWindowsPrepDialog({ check, onClose, onDone }: Props): JSX.Element | null {
+export function CodexWindowsPrepDialog({ check, onClose, onDone }: Props) {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<CodexPrepApplyResult | null>(null);
   const [error, setError] = useState<string | null>(null);

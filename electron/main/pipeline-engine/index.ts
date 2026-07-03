@@ -2319,14 +2319,17 @@ export class PipelineEngine {
   private buildPriorMessagesForPhase(
     projectId: string,
     phaseNumber: number,
-  ): ReturnType<typeof getPipelinePhaseMessagesAsChatHistory> | undefined {
+  ): OllamaChatMessage[] | undefined {
     try {
       const history = getPipelinePhaseMessagesAsChatHistory(projectId, phaseNumber);
       return history.length > 0
         ? history.map((m) => ({
-            ...m,
+            role: m.role,
+            content: m.content,
+            tool_call_id: m.tool_call_id,
             tool_calls: m.tool_calls?.map((tc) => ({
               id: tc.id,
+              type: 'function' as const,
               function: {
                 name: tc.function.name,
                 arguments: (() => {
